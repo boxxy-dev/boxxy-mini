@@ -9,7 +9,7 @@ priv const OWN_FILES: [str; 9] = ["settings.json", "state.json", bx.telemetry.FI
 /// What the About page tells.
 priv fn about_us() -> bx.prefs_ui.Product {
     bx.prefs_ui.Product {
-        name: APP_NAME, short_name: APP_NAME, version: VERSION, developer: "Mii", license: "MIT"
+        name: APP_NAME, short_name: APP_NAME, version: about().full_version(), developer: "Mii", license: "MIT"
         website: "https://boxxy.dev", changes: "https://github.com/boxxy-dev/boxxy-mini/releases", issues: "https://github.com/boxxy-dev/boxxy-mini/issues", numbers: "https://boxxy.dev/live/#mini"
     }
 }

@@ -7,8 +7,10 @@ priv const REPOSITORY: str = "boxxy-dev/boxxy-mini"
 /// The release with the newest build.
 priv const TAG: str = "nightly"
 priv const ARCHIVE: str = "boxxy-mini-linux-x86_64.tar.gz"
-/// Only builds that are published there replace themselves.
-priv const UPDATED_CHANNEL: str = "nightly"
+/// Packages of a system are updated by the system.
+priv const PACKAGE_CHANNEL: str = "system-package"
+/// Ends the commit of a build with changes that are not committed.
+priv const DIRTY: str = "-dirty"
 priv const INSTALLED_IN: str = ".local/boxxy-mini"
 priv const HOUR: u64 = 3_600_000_000_000
 /// How often to see whether the second process is done.
@@ -39,15 +41,21 @@ priv fn origin() -> Option<Origin> needs { std.sys.Env } {
     // Tests put a server on this computer in the place of GitHub.
     let other = std.sys.Env.var_non_empty("BOXXY_MINI_UPDATE_API") ?? ""
     let api = if other.starts_with("http://127.0.0.1:") { other } else { "https://api.github.com/repos/$REPOSITORY" }
-    .Some(Origin { source: bx.updater.Source { api, tag: TAG, archive: ARCHIVE, program: NAME, commit: COMMIT, trial_args: ["+version"] }, dir: std.path.join(home, INSTALLED_IN) })
+    .Some(Origin { source: bx.updater.Source { api, tag: TAG, archive: ARCHIVE, program: NAME, commit: base_of(COMMIT), trial_args: ["+version"] }, dir: std.path.join(home, INSTALLED_IN) })
 }
 
-/// Whether this copy looks for new versions: only published builds that were installed, and only as
-/// themselves, not with `--dev`.
+/// The commit that a build is based on, without the mark for changes.
+priv fn base_of(commit: str) -> str { if commit.ends_with(DIRTY) { commit[..commit.len() - DIRTY.len()].clone() } else { commit.clone() } }
+
+/// Whether such a build may replace itself. Not with `--dev`.
+priv fn may_update(channel: str, place: bx.core.Place) -> bool { channel != PACKAGE_CHANNEL && place.slug is .None }
+
+/// Whether this copy looks for new versions: only those that were installed for this user, also with
+/// `./dev install`.
 priv fn updates_itself(place: bx.core.Place) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let .Some(o) = origin() else { return false }
     let own = std.sys.Process.self_path() ?? ""
-    CHANNEL == UPDATED_CHANNEL && place.slug is .None && bx.updater.is_installed(o.dir, own)
+    may_update(CHANNEL, place) && bx.updater.is_installed(o.dir, own)
 }
 
 fn open_updates(place: bx.core.Place) -> Updates needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
@@ -86,7 +94,8 @@ priv fn Updates.hear(mut u: Updates, now: u64) -> Option<bx.updater.News> needs 
 
 /// How the window tells about a release.
 priv fn offer_of(r: bx.updater.Release, state: bx.shell.UpdateState) -> bx.shell.UpdateOffer needs { std.sys.Clock } {
-    let can_compare = bx.updater.is_commit(COMMIT) && bx.updater.is_commit(r.commit)
+    let base = base_of(COMMIT)
+    let can_compare = bx.updater.is_commit(base) && bx.updater.is_commit(r.commit)
     let day = r.date.clone()
     if (try std.time.parse_rfc3339(r.date)) is .Ok(t) {
         let d = (try std.time.local(t)).ok() ?? std.time.utc(t)
@@ -95,7 +104,7 @@ priv fn offer_of(r: bx.updater.Release, state: bx.shell.UpdateState) -> bx.shell
     }
     bx.shell.UpdateOffer {
         app: APP_NAME, current: COMMIT, new: r.commit.clone(), released: day, state
-        changes: if can_compare { "https://github.com/$REPOSITORY/compare/$COMMIT...${r.commit}" } else { "" }
+        changes: if can_compare { "https://github.com/$REPOSITORY/compare/$base...${r.commit}" } else { "" }
         page: "https://github.com/$REPOSITORY/releases/tag/$TAG"
     }
 }

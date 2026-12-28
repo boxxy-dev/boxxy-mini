@@ -9,7 +9,7 @@ The `boxxy-mini` program. It puts the packages together and does little else.
 - Only read Boxxy's folder. Its `settings.json` holds passwords too, so take out what Mini knows (`bx.settings.parse`) and never copy the file.
 - The first start is one without `settings.json`. The page doesn't show when a program was given with `-e`.
 - `build.blood` says which build this is. `tools/release/stamp.sh` fills it in.
-- Only a `nightly` build in `~/.local/boxxy-mini` that runs without `--dev` updates itself. `BOXXY_MINI_UPDATE_API` puts a server on this computer in the place of GitHub, for tests.
+- Every copy in `~/.local/boxxy-mini` that runs without `--dev` updates itself to the newest `nightly`, also one of `./dev install`, as in Boxxy. Only the channel `system-package` never does. `BOXXY_MINI_UPDATE_API` puts a server on this computer in the place of GitHub, for tests.
 - `BOXXY_MINI_STORE` does the same for the theme store. Only copies without `--dev` look for theme updates by themselves.
 - The second process for the store is started through `/proc/self/exe`. The path of the program is wrong once a package update or a build has replaced the file.
 - After an update, the old copy closes its door and saves everything, then starts the new one as its last act. So the two never run side by side.

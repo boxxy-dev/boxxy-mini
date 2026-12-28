@@ -6,6 +6,12 @@ test "a start arrives in the other copy as it was asked for" {
     assert std.json.encode(back) == std.json.encode(q) && back.launch.command == q.launch.command && back.launch.target == .NewTab && back.launch.hold
 }
 
+test "installed copies update themselves, packages of a system and --dev don't" {
+    let real = bx.core.Place { slug: .None, ..at("/x") }
+    assert may_update("nightly", real) && may_update("source", real) && !may_update("system-package", real) && !may_update("nightly", at("/x"))
+    assert base_of("abc1234-dirty") == "abc1234" && base_of("abc1234") == "abc1234" && base_of("") == ""
+}
+
 test "the folder keeps the name that the user knows it by, unless that is an old one" {
     for named in ["", "/usr/lib", "relative"] {
         let env = std.sys.EnvMap.from([("PWD", named.clone())])?

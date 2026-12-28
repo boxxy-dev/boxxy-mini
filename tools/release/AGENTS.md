@@ -9,12 +9,12 @@ Builds what users download, and installs it.
 - `package.sh`: `./dev package` runs it. For packages of a system: built with the libraries of that system, and without self-update.
 - `install.sh`: the script for users. `--uninstall` removes what it installed and leaves the settings. `--back` returns to the version before the last update.
 - `two.sh`: builds two releases with different commits, for `tools/headless-gnome/update.py`.
-- `local.sh`: `./dev install` runs it. Builds the current files on this system and installs them with `install.sh`.
+- `local.sh`: `./dev install` runs it. Builds a stamped copy of the current files on this system and installs them with `install.sh`.
 - `boxxy-mini.desktop`: the entry among the apps.
 
 ## Rules
 - The names of the archive and its folders are fixed once the first version is out, because installed copies will update themselves with them.
-- **Only the channel `nightly` updates itself.** Packages of a system have `system-package`, as in Boxxy, and other builds have `source`.
+- **Packages of a system never update themselves.** They have the channel `system-package`, as in Boxxy. Installed builds with `nightly` or `source` do.
 - `nix/package.nix` builds with `./dev package`. It takes versions and checksums out of `tools/setup.sh`, and brings the downloads because Nix builds have no network. After a new Blood, set the one hash in it again, as its comment tells. It replaces a few lines of `dev` and `tools/setup.sh`, and stops if they have changed.
 - `.github/workflows/nightly.yml` publishes. It is started by hand, as in Boxxy. It builds, installs in clean systems, uploads to a draft, and only then replaces the old release.
 - Published as the release with the tag `nightly`, as Boxxy does. Its target has to be the commit, or a date and the tag are all that the updater knows. Put the archive and its `.sha256` in it.

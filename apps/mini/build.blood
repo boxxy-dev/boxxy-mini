@@ -1,5 +1,5 @@
-/// Which build this is. `tools/release/stamp.sh` fills in the commit and the channel for a release.
-/// Only the channel `nightly` updates itself.
+/// Which build this is. `tools/release/stamp.sh` fills in the commit and the channel for
+/// everything that gets installed. The channel `system-package` never updates itself.
 namespace bx.mini
 
 priv const VERSION: str = "0.1.0"
