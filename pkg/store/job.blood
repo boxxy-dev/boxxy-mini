@@ -1,0 +1,70 @@
+/// Lets a second process do what needs the network, so that no window has to wait for it.
+namespace bx.store
+
+/// What the second process does.
+@derive(std.Json, std.Eq, std.Show)
+pub enum Task {
+    /// Brings the kept catalog up to date.
+    Load { refresh: bool }
+    Install { slug: str, sum: str, replace_edits: bool }
+}
+
+/// What it says at the end. The catalog itself is in the cache then.
+@derive(std.Json, std.Eq, std.Show)
+pub enum News {
+    Loaded
+    Installed { local: str }
+    /// `offline` tells that nobody answered.
+    Failed { why: str, offline: bool }
+}
+
+/// The second process.
+pub linear struct Job { priv child: std.sys.IoChild }
+
+/// Does the work, and waits for it.
+pub fn work(s: Source, t: Task) -> News needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    try {
+        match t {
+            .Load { refresh } => {
+                load(s, refresh)?
+                .Loaded
+            }
+            .Install { slug, sum, replace_edits } => .Installed { local: install(s, slug, sum, replace_edits)? }
+        }
+    } catch { e => .Failed { why: e.why.text(), offline: e.why is .Fetch(.Network(_)) } }
+}
+
+/// Starts `program` with `args` and the task behind them. It has to call `run_job` then.
+pub fn start(program: str, args: [str], t: Task) -> Option<Job> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, std.json.encode(t))
+    let started = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() })
+    match move started {
+        .Ok(child) => .Some(Job { child: move child })
+        .Err(_) => .None
+    }
+}
+
+/// The second process: does the `task` it was started with and prints what came out.
+pub fn run_job(s: Source, task: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let .Ok(t) = try std.json.decode<Task>(task) else { return 2 }
+    if (try std.sys.Stdio.write_out(std.json.encode(work(s, t)))).is_ok() { 0 } else { 1 }
+}
+
+/// Whether it is done. Never waits.
+pub fn Job.is_done(mut j: Job) -> bool { match try j.child.try_wait() { .Ok(exit) => exit is .Some(_), .Err(_) => true } }
+
+/// Takes what it said, once it is done.
+pub fn Job.finish(move j: Job) -> News needs { std.sys.Process } {
+    let Job { child } = move j
+    let stopped: News = .Failed { why: "The download stopped", offline: false }
+    let .Ok(out) = try child.close() else { return stopped }
+    (try std.json.decode<News>(out.stdout)).ok() ?? stopped
+}
+
+/// Ends it early. The next one cleans up.
+pub fn Job.stop(move j: Job) needs { std.sys.Process } {
+    let Job { child } = move j
+    child.abort()
+}

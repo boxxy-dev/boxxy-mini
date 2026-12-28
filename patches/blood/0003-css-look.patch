@@ -1,0 +1,621 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Boxxy Mini <boxxy@localhost>
+Date: Sat, 26 Dec 2026 20:15:24 +0200
+Subject: [PATCH] ui.linux: sRGB blending, fading outlines, frost saturation
+ and centered wrapped text
+
+---
+ pkg/ui/android/android_tests.blood      |  4 +-
+ pkg/ui/frame_buffers_phase1_tests.blood |  2 +-
+ pkg/ui/gpu/abi.blood                    | 10 ++++
+ pkg/ui/gpu/encode.blood                 | 22 ++++++--
+ pkg/ui/linux/shaders.wgsl.inc           | 49 ++++++++++++++----
+ pkg/ui/linux/text_linux.c               |  8 ++-
+ pkg/ui/linux/wayland_stubs.c            | 11 ++++
+ pkg/ui/linux/wgpu_linux.c               | 31 +++++++++---
+ pkg/ui/linux_shell_tests.blood          | 67 +++++++++++++++++++++++++
+ pkg/ui/phase0_contract_tests.blood      |  2 +-
+ pkg/ui/routing/overscroll_tests.blood   |  2 +-
+ pkg/ui/routing/scale_xy_tests.blood     |  2 +-
+ pkg/ui/slab_tests.blood                 |  2 +-
+ pkg/ui/style.blood                      |  6 +++
+ pkg/ui/window/chrome.blood              |  9 ++++
+ pkg/ui/window/live_box.blood            |  2 +-
+ 16 files changed, 201 insertions(+), 28 deletions(-)
+
+diff --git a/pkg/ui/android/android_tests.blood b/pkg/ui/android/android_tests.blood
+index d9d8a81..5a70a52 100644
+--- a/pkg/ui/android/android_tests.blood
++++ b/pkg/ui/android/android_tests.blood
+@@ -150,8 +150,8 @@ priv fn find_rot_marker(fb: ui.engine.FrameBuffers) -> Option<(f32, f32)> {
+     .None
+ }
+ 
+-test "Android routes group_opacity subtrees through ROT card marker and keeps Style at 456 bytes" {
+-    assert std.mem.size_of<ui.Style>() == 456u64
++test "Android routes group_opacity subtrees through ROT card marker and keeps Style at 480 bytes" {
++    assert std.mem.size_of<ui.Style>() == 480u64
+     let app = DummyApp { clicks: 0u64 }
+     let s = ui.android.Surface.new<DummyMsg>(32u64, .Light)
+     s.inner.window.input_with(mut app, .Resize { width: 240.0, height: 240.0 }, group_opacity_draw, dummy_app_on)
+diff --git a/pkg/ui/frame_buffers_phase1_tests.blood b/pkg/ui/frame_buffers_phase1_tests.blood
+index 2efbe8b..63b0a73 100644
+--- a/pkg/ui/frame_buffers_phase1_tests.blood
++++ b/pkg/ui/frame_buffers_phase1_tests.blood
+@@ -127,7 +127,7 @@ test "txc WGSL quad_fs uses 0.5 half-width AA and stroke_fs keeps 0.75 full-widt
+         assert wgsl.contains("fn stroke_fs(in: StrokeVOut) -> @location(0) vec4<f32> {\n    let s = strokes[in.iid];")
+         assert wgsl.contains("let hw = s.end_w.z;\n    let len = s.end_w.w;\n    let aa = 0.75 / max(u.scale, 1.0);")
+         assert wgsl.contains("clip_coverage(clips[cix], pt, 0.5 / max(u.scale, 1.0))")
+-        assert wgsl.contains("let fill = f16x4(q.fill);\n    let aa = 0.5 / max(u.scale, 1.0);")
++        assert wgsl.contains("let fill = paint(f16x4(q.fill));\n    let aa = 0.5 / max(u.scale, 1.0);")
+         let msl: str = std.sys.Fs.read_text("pkg/ui/mac/shaders.metal.inc")?
+         let hlsl: str = std.sys.Fs.read_text("pkg/ui/win/shaders.hlsl")?
+         let mac: str = std.sys.Fs.read_text("pkg/ui/mac/metal_mac.m")?
+diff --git a/pkg/ui/gpu/abi.blood b/pkg/ui/gpu/abi.blood
+index 016814f..62b9b1a 100644
+--- a/pkg/ui/gpu/abi.blood
++++ b/pkg/ui/gpu/abi.blood
+@@ -39,6 +39,8 @@ pub const QUAD_GLASS_PILL: u32 = 3u32
+ pub const QUAD_GLOW: u32 = 4u32
+ /// Rounded 2-stop linear gradient quad (`fill` -> `second_ink`, `shadow.x > 0.5` vertical, `border.x` + `shadow.y` optional inner rim).
+ pub const QUAD_GRADIENT: u32 = 5u32
++/// An outline alone, `border.x` wide, from `fill` at the top to `second_ink` at the bottom (Linux).
++pub const QUAD_EDGE: u32 = 6u32
+ /// Base `QuadInst.kind` for user-registered per-material fragment pipelines (`1..=MAX_MATERIALS`).
+ pub const QUAD_MATERIAL_BASE: u32 = 64u32
+ /// Maximum custom per-material fragment pipeline slots (`1..=8`).
+@@ -625,6 +627,14 @@ pub fn frosted(q: ui.engine.QuadInst, frost: f32) -> ui.engine.QuadInst {
+     ui.engine.QuadInst { flags: q.flags | ui.engine.QUAD_FROST, border: std.simd.f16x4.from_array([b[0u64], b[1u64], b[2u64], k.to_f16()]), ..q }
+ }
+ 
++/// Sets how colorful the blur under a frosted plain quad is (`Style.frost_saturation`).
++@budget(max_heap_allocs: 0)
++pub fn frost_saturated(q: ui.engine.QuadInst, saturation: f32) -> ui.engine.QuadInst {
++    let b = std.simd.f16x4.to_array(q.border)
++    let s: f32 = if saturation > 0.001 { std.num.min<f32>(saturation, 4.0) } else { 0.001 }
++    ui.engine.QuadInst { border: std.simd.f16x4.from_array([b[0u64], b[1u64], s.to_f16(), b[3u64]]), ..q }
++}
++
+ /// Replaces `q.radii` with per-corner radii `[tl, tr, br, bl]` in points (`QUAD_FROST` blur uses `tl`).
+ @budget(max_heap_allocs: 0)
+ pub fn QuadInst.with_radii(q: ui.engine.QuadInst, tl: f32, tr: f32, br: f32, bl: f32) -> ui.engine.QuadInst {
+diff --git a/pkg/ui/gpu/encode.blood b/pkg/ui/gpu/encode.blood
+index 7002283..24b689a 100644
+--- a/pkg/ui/gpu/encode.blood
++++ b/pkg/ui/gpu/encode.blood
+@@ -277,6 +277,14 @@ priv fn has_gradient_border(st: ui.Style) -> bool {
+     border_visible(st.border) || border_visible(st.hover_border) || border_visible(st.pressed_border)
+ }
+ 
++/// The bottom color of an outline that fades (`Style.border_end`), which takes a quad of its own.
++@inline
++@budget(max_heap_allocs: 0)
++priv fn fading_border(st: ui.Style) -> Option<ui.Color> {
++    if std.os.target_os() != 0 || st.vibrancy || st.gradient is .Some(_) || is_glass_style(st) || !(ui.nonneg_f32(st.border_w) > 0.0) { return .None }
++    st.border_end
++}
++
+ /// Matches the f16-quantized shadow visibility thresholds used by every quad backend.
+ @inline
+ @budget(max_heap_allocs: 0)
+@@ -309,7 +317,7 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
+             && !ui.engine.is_no_clip(shown.clip[i]) {
+             ax_run_clips += 1
+         }
+-        if i < shown.style.len() && has_gradient_border(shown.style[i]) { grad_borders += 1 }
++        if i < shown.style.len() && (has_gradient_border(shown.style[i]) || fading_border(shown.style[i]) is .Some(_)) { grad_borders += 1 }
+         if i < shown.style.len() && has_gradient_shadow(shown.style[i]) { grad_shadows += 1 }
+     }
+     // +2 for active/fading focus rings, +MAX_CARDS for optional rotation/stretch card markers.
+@@ -1037,8 +1045,9 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
+             .Some(bc) => bc
+             .None => if border_w > 0.0 { theme_palette(theme).border } else { clear }
+         }
++        let fades_to = fading_border(shown.style[i])
+         let q = if !is_glass {
+-            ui.engine.quad(at, clip, ui.engine.QUAD_RECT, flags, eff_radius, border_w, fill, b_col, shown.style[i].shadow_blur, shown.style[i].shadow_dy, shadow_alpha, alpha)
++            ui.engine.quad(at, clip, ui.engine.QUAD_RECT, flags, eff_radius, if fades_to is .None { border_w } else { 0.0 }, fill, b_col, shown.style[i].shadow_blur, shown.style[i].shadow_dy, shadow_alpha, alpha)
+         } else {
+             let kind: u32 = if shown.style[i].glass is ui.Glass.Pill { ui.engine.QUAD_GLASS_PILL } else { ui.engine.QUAD_GLASS }
+             let rim_ink = if state_border is .Some(_) || border_w > 0.0 {
+@@ -1058,10 +1067,17 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
+         }
+         let q2 = if asym { q.with_radii(eff_radii[0u64], eff_radii[1u64], eff_radii[2u64], eff_radii[3u64]) } else { q }
+         if frost > 0.0 {
+-            fb.quads.push(apply_quad_clip(ui.engine.frosted(q2, frost), clip, clip_r, mut fb))
++            let fq = ui.engine.frosted(q2, frost)
++            let fq2 = if shown.style[i].frost_saturation is .Some(s) && !is_glass { ui.engine.frost_saturated(fq, s) } else { fq }
++            fb.quads.push(apply_quad_clip(fq2, clip, clip_r, mut fb))
+         } else {
+             fb.quads.push(apply_quad_clip(q2, clip, clip_r, mut fb))
+         }
++        if fades_to is .Some(bottom) {
++            let eq = ui.engine.quad(at, clip, ui.engine.QUAD_EDGE, flags, eff_radius, border_w, b_col, bottom, 0.0, 0.0, 0.0, alpha)
++            let eq2 = if asym { eq.with_radii(eff_radii[0u64], eff_radii[1u64], eff_radii[2u64], eff_radii[3u64]) } else { eq }
++            fb.quads.push(apply_quad_clip(eq2, clip, clip_r, mut fb))
++        }
+     }
+     true
+ }
+diff --git a/pkg/ui/linux/shaders.wgsl.inc b/pkg/ui/linux/shaders.wgsl.inc
+index 042f0ab..09f614c 100644
+--- a/pkg/ui/linux/shaders.wgsl.inc
++++ b/pkg/ui/linux/shaders.wgsl.inc
+@@ -85,6 +85,17 @@ fn f16x4(v: vec2<u32>) -> vec4<f32> {
+     return vec4<f32>(unpack2x16float(v.x), unpack2x16float(v.y));
+ }
+ 
++// Set by ui.blend_in_srgb: the target holds encoded colors, so blending mixes them as CSS does.
++override srgb_blend: bool = false;
++
++// A premultiplied linear color, ready for the target.
++fn paint(c: vec4<f32>) -> vec4<f32> {
++    if (!srgb_blend || c.a <= 0.0) { return c; }
++    let l = clamp(c.rgb / c.a, vec3<f32>(0.0), vec3<f32>(1.0));
++    let e = select(1.055 * pow(max(l, vec3<f32>(0.0031308)), vec3<f32>(1.0 / 2.4)) - 0.055, l * 12.92, l <= vec3<f32>(0.0031308));
++    return vec4<f32>(e * c.a, c.a);
++}
++
+ fn to_ndc(pt: vec2<f32>) -> vec4<f32> {
+     let vp = max(u.viewport_pt, vec2<f32>(1.0));
+     return vec4<f32>((pt.x / vp.x) * 2.0 - 1.0, 1.0 - (pt.y / vp.y) * 2.0, 0.0, 1.0);
+@@ -228,6 +239,7 @@ fn ign_dither(pixel_pos: vec2<f32>) -> f32 {
+ // stays within +-0.5 sRGB LSB across the ramp instead of amplifying by 12.92x near black.
+ fn ign_dither_srgb(pixel_pos: vec2<f32>, premul: vec4<f32>) -> vec3<f32> {
+     let d = ign_dither(pixel_pos);
++    if (srgb_blend) { return max(premul.rgb + d * premul.a, vec3<f32>(0.0)); }
+     let unpre = premul.rgb / max(premul.a, 1e-6);
+     let slope = clamp(2.27488 * pow(max(unpre, vec3<f32>(0.0031308)), vec3<f32>(7.0 / 12.0)),
+                       vec3<f32>(1.0 / 12.92), vec3<f32>(1.0));
+@@ -262,7 +274,7 @@ fn quad_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -
+ @fragment
+ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
+     let q = quads[in.iid];
+-    let fill = f16x4(q.fill);
++    let fill = paint(f16x4(q.fill));
+     let aa = 0.5 / max(u.scale, 1.0);
+     let pt = frag_pt(in.pos.xy);
+     var clip_cov = 1.0;
+@@ -310,7 +322,7 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
+         if (fill_cov <= 0.0005) { discard; }
+         let rim = f16x4(q.border);
+         let lit = f16x4(q.shadow);
+-        let rim_ink = f16x4(q.second_ink);
++        let rim_ink = paint(f16x4(q.second_ink));
+         let pill = q.kind == 3u;
+         // A C-infinity smooth two-sided outward normal inside the rounded rect (max_rad prevents midline steps on asymmetric radii).
+         let k = min(vec2<f32>(max(max_rad * 1.25, 12.0)), max(half_sz * 0.85, vec2<f32>(2.0)));
+@@ -366,7 +378,7 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
+         let tx = clamp((pt.x - q.rect.x) / max(q.rect.z, 1.0), 0.0, 1.0);
+         let ty = clamp((pt.y - q.rect.y) / max(q.rect.w, 1.0), 0.0, 1.0);
+         let t = select(tx, ty, gsh.x > 0.5);
+-        let grad = mix(fill, f16x4(q.second_ink), t);
++        let grad = mix(fill, paint(f16x4(q.second_ink)), t);
+         var ra = 0.0;
+         if (gb.x > 0.01 && gsh.y > 0.001) {
+             let ring = clamp(fill_cov - clamp(0.5 - (d + gb.x) / (2.0 * aa), 0.0, 1.0), 0.0, 1.0);
+@@ -376,6 +388,14 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
+         if (gcol.a <= 0.0005) { discard; }
+         return vec4<f32>(ign_dither_srgb(in.pos.xy, gcol), gcol.a);
+     }
++    // An outline alone (kind 6), from fill at the top to second_ink at the bottom.
++    if (q.kind == 6u) {
++        let t = clamp((pt.y - q.rect.y) / max(q.rect.w, 1.0), 0.0, 1.0);
++        let inner_cov = clamp(0.5 - (d + f16x4(q.border).x) / (2.0 * aa), 0.0, 1.0);
++        let edge = mix(fill, paint(f16x4(q.second_ink)), t) * (clamp(fill_cov - inner_cov, 0.0, 1.0) * clip_cov);
++        if (edge.a <= 0.0005) { discard; }
++        return edge;
++    }
+     // 1. Wallace analytical Gaussian box shadow (exterior only; box covers its own shadow).
+     var out_col = vec4<f32>(0.0);
+     let shadow = f16x4(q.shadow);
+@@ -388,7 +408,7 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
+     //    shadow so outer AA is never double-counted and translucent fills stay unshadowed.
+     var bc = vec4<f32>(0.0);
+     let bw = f16x4(q.border).x;
+-    let ink = f16x4(q.second_ink);
++    let ink = paint(f16x4(q.second_ink));
+     if (bw > 0.01 && ink.w > 0.001) {
+         let inner_cov = clamp(0.5 - (d + bw) / (2.0 * aa), 0.0, 1.0);
+         bc = ink * clamp(fill_cov - inner_cov, 0.0, 1.0);
+@@ -543,9 +563,9 @@ fn glyph_fs(in: GlyphVOut) -> @location(0) vec4<f32> {
+     let lin = in.color;
+     let alpha = max(lin.a, 1e-6);
+     let luminance = clamp(dot(lin.rgb / alpha, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+-    let boosted = txb_text_coverage(cov, luminance, pol) * coverage_scale;
++    let boosted = select(txb_text_coverage(cov, luminance, pol), clamp(cov, 0.0, 1.0), srgb_blend) * coverage_scale;
+     if (boosted <= 0.002) { discard; }
+-    return lin * boosted;
++    return paint(lin) * boosted;
+ }
+ 
+ struct StrokeVOut {
+@@ -763,7 +783,7 @@ fn stroke_fs(in: StrokeVOut) -> @location(0) vec4<f32> {
+         let duty = f32(s.info.y) / 255.0;
+         if (fract(t * len / period) > duty) { discard; }
+     }
+-    let ink = f16x4(s.ink);
++    let ink = paint(f16x4(s.ink));
+     let a = ink.a * cov * fade;
+     if (a <= 0.0005) { discard; }
+     var out_col = vec4<f32>(ink.rgb * cov * fade, a);
+@@ -808,7 +828,7 @@ fn image_fs(in: ImageVOut) -> @location(0) vec4<f32> {
+         discard;
+     }
+     let c = textureSampleLevel(image_tex, image_samp, in.uv, 0.0);
+-    let out_col = vec4<f32>(c.rgb * c.a, c.a) * f16x4(m.tint) * clip_cov;
++    let out_col = paint(vec4<f32>(c.rgb * c.a, c.a)) * paint(f16x4(m.tint)) * clip_cov;
+     if (out_col.a <= 0.0005) { discard; }
+     return out_col;
+ }
+@@ -897,12 +917,21 @@ fn frost_cut_fs(in: QuadVOut) -> @location(0) vec4<f32> {
+ }
+ 
+ // Bent toward the centre near the rim as a thick pane refracts, a little less colorful, lifted
+-// toward the top, with a thin light along the rim.
++// toward the top, with a thin light along the rim. With a saturation of its own (border.z) it is
++// only blurred and as colorful as asked.
+ @fragment
+ fn frost_fs(in: QuadVOut) -> @location(0) vec4<f32> {
+     let q = quads[in.iid];
+     let cov = frost_coverage(q, in.pt);
+     if (cov.x <= 0.0005) { discard; }
++    let saturation = f16x4(q.border).z;
++    if (saturation > 0.0) {
++        let plain = textureSampleLevel(image_tex, image_samp, in.pt / max(u.viewport_pt, vec2<f32>(1.0)), 0.0);
++        let gray = vec3<f32>(dot(plain.rgb, vec3<f32>(0.2126390, 0.7151687, 0.0721923)));
++        let vivid = clamp(mix(gray, plain.rgb, saturation), vec3<f32>(0.0), vec3<f32>(plain.a));
++        let tinted = vec4<f32>(vivid, plain.a) * cov.x;
++        return vec4<f32>(ign_dither_srgb(in.pos.xy, tinted), tinted.a);
++    }
+     let half_sz = q.rect.zw * 0.5;
+     let across = (in.pt - (q.rect.xy + half_sz)) / max(half_sz, vec2<f32>(1.0));
+     let edge = exp(-max(-cov.y, 0.0) / 5.0);
+@@ -940,5 +969,5 @@ fn tri_fs(in: TriVOut) -> @location(0) vec4f {
+         clip_cov = clip_coverage(clips[slot], frag_pt(in.pos.xy), 0.5 / max(u.scale, 1.0));
+         if (clip_cov <= 0.0005) { discard; }
+     }
+-    return in.color * clip_cov;
++    return paint(in.color) * clip_cov;
+ }
+diff --git a/pkg/ui/linux/text_linux.c b/pkg/ui/linux/text_linux.c
+index 24f5fe3..1050f23 100644
+--- a/pkg/ui/linux/text_linux.c
++++ b/pkg/ui/linux/text_linux.c
+@@ -671,7 +671,13 @@ static uint32_t emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, c
+             }
+             uint32_t end = i, next = i;
+             if (i < n && brk != UINT32_MAX && brk > start) { end = brk; next = brk + 1; }
+-            if (em) emit_range(t, em, f, fb, shaped, start, end, box_x, base);
++            if (em) {
++                float ox = box_x, lw = 0.0f;
++                uint8_t al = tr->align & 0x03u;
++                for (uint32_t k = start; al != 0u && k < end; k++) lw += shaped[k].adv;
++                if (al != 0u && lw < box_w) ox += (box_w - lw) * (al == 1u ? 0.5f : 1.0f);
++                emit_range(t, em, f, fb, shaped, start, end, ox, base);
++            }
+             if (!explicit_pitch) base += pitch;
+             line_idx++;
+             start = next;
+diff --git a/pkg/ui/linux/wayland_stubs.c b/pkg/ui/linux/wayland_stubs.c
+index 107ac65..9c5cf4b 100644
+--- a/pkg/ui/linux/wayland_stubs.c
++++ b/pkg/ui/linux/wayland_stubs.c
+@@ -13,6 +13,9 @@ uint64_t blood_linux_layer_active(uint64_t handle) {
+     (void)handle;
+     return 0;
+ }
++void blood_linux_stage_app_id(const uint8_t *id, uint64_t len) { (void)id; (void)len; }
++void blood_linux_stage_snapshot(const uint8_t *path, uint64_t len, uint64_t frames) { (void)path; (void)len; (void)frames; }
++void blood_linux_own_chords(uint64_t on) { (void)on; }
+ void blood_linux_stage_chrome(uint64_t flags, uint64_t corner_pt) { (void)flags; (void)corner_pt; }
+ uint64_t blood_linux_chrome_request(uint64_t handle, uint64_t request) {
+     (void)handle; (void)request;
+@@ -22,4 +25,12 @@ uint64_t blood_linux_chrome_state(uint64_t handle) {
+     (void)handle;
+     return 0;
+ }
++uint64_t blood_linux_activate(uint64_t handle, const uint8_t *token, uint64_t len) {
++    (void)handle; (void)token; (void)len;
++    return 0;
++}
++uint64_t blood_linux_drag_state(uint64_t handle) {
++    (void)handle;
++    return 0;
++}
+ #endif
+diff --git a/pkg/ui/linux/wgpu_linux.c b/pkg/ui/linux/wgpu_linux.c
+index f138fb9..70f358b 100644
+--- a/pkg/ui/linux/wgpu_linux.c
++++ b/pkg/ui/linux/wgpu_linux.c
+@@ -163,6 +163,7 @@ struct UiGpu {
+     // The swapchain's own format, and the sRGB format the pipelines draw through views of it.
+     WGPUTextureFormat   surface_fmt;
+     WGPUTextureFormat   view_fmt;
++    bool                srgb_blend; // see ui.blend_in_srgb
+     WGPUCompositeAlphaMode alpha_mode;
+     WGPUCompositeAlphaMode panel_alpha_mode;
+     bool                surface_ok;
+@@ -193,6 +194,10 @@ static uint64_t now_ns(void) {
+     return (uint64_t)ts.tv_sec * 1000000000uLL + (uint64_t)ts.tv_nsec;
+ }
+ 
++static bool blend_srgb;
++
++void blood_linux_blend_srgb(uint64_t on) { blend_srgb = on != 0; }
++
+ static float srgb_to_lin(uint8_t c) {
+     float s = (float)c / 255.0f;
+     return s <= 0.04045f ? s / 12.92f : powf((s + 0.055f) / 1.055f, 2.4f);
+@@ -305,7 +310,12 @@ static WGPURenderPipeline make_pso_for(UiGpu *g, WGPUPipelineLayout pl, const ch
+     target.format = format;
+     target.blend = blend;
+     target.writeMask = WGPUColorWriteMask_All;
++    WGPUConstantEntry srgb = WGPU_CONSTANT_ENTRY_INIT;
++    srgb.key = sv("srgb_blend");
++    srgb.value = g->srgb_blend ? 1.0 : 0.0;
+     WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
++    frag.constantCount = 1;
++    frag.constants = &srgb;
+     frag.module = g->shader;
+     frag.entryPoint = sv(fs);
+     frag.targetCount = 1;
+@@ -348,6 +358,12 @@ static WGPUTextureFormat srgb_of(WGPUTextureFormat f) {
+     return f;
+ }
+ 
++static WGPUTextureFormat plain_of(WGPUTextureFormat f) {
++    if (f == WGPUTextureFormat_BGRA8UnormSrgb) return WGPUTextureFormat_BGRA8Unorm;
++    if (f == WGPUTextureFormat_RGBA8UnormSrgb) return WGPUTextureFormat_RGBA8Unorm;
++    return f;
++}
++
+ // Picks the swapchain format (an sRGB one, or an 8-bit one drawn through an sRGB view of it) and
+ // the supported alpha modes before any pipeline is made for that format.
+ static void choose_surface_format(UiGpu *g, UiSurfaceKind kind) {
+@@ -363,7 +379,7 @@ static void choose_surface_format(UiGpu *g, UiSurfaceKind kind) {
+     if (pick == WGPUTextureFormat_Undefined && caps.formatCount > 0) pick = caps.formats[0];
+     if (pick != WGPUTextureFormat_Undefined) {
+         g->surface_fmt = pick;
+-        g->view_fmt = srgb_of(pick);
++        g->view_fmt = g->srgb_blend ? plain_of(pick) : srgb_of(pick);
+     }
+     g->alpha_mode = WGPUCompositeAlphaMode_Auto;
+     g->panel_alpha_mode = WGPUCompositeAlphaMode_Auto;
+@@ -805,7 +821,8 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
+     g->scale = (isfinite(scale) && scale >= 0.25f) ? scale : 1.0f;
+     g->headless = !surf || surf->kind == UI_SURFACE_HEADLESS;
+     g->surface_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
+-    g->view_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
++    g->srgb_blend = blend_srgb;
++    g->view_fmt = g->srgb_blend ? WGPUTextureFormat_BGRA8Unorm : WGPUTextureFormat_BGRA8UnormSrgb;
+ 
+     g->instance = acquire_instance();
+     if (!g->instance) { free(g); return NULL; }
+@@ -1705,10 +1722,10 @@ uint64_t ui_gpu_render_scene(
+ 
+     bool transparent = g->alpha_mode == WGPUCompositeAlphaMode_Premultiplied ||
+                        g->alpha_mode == WGPUCompositeAlphaMode_Inherit;
++    const uint8_t back[3] = { g->theme_light ? 236 : 22, g->theme_light ? 236 : 22, g->theme_light ? 236 : 24 };
+     WGPUColor clear = (transparent || g->post_next) ? (WGPUColor){0}
+-        : g->theme_light
+-            ? (WGPUColor){ srgb_to_lin(236), srgb_to_lin(236), srgb_to_lin(236), 1.0 }
+-            : (WGPUColor){ srgb_to_lin(22), srgb_to_lin(22), srgb_to_lin(24), 1.0 };
++        : g->srgb_blend ? (WGPUColor){ back[0] / 255.0, back[1] / 255.0, back[2] / 255.0, 1.0 }
++                        : (WGPUColor){ srgb_to_lin(back[0]), srgb_to_lin(back[1]), srgb_to_lin(back[2]), 1.0 };
+     begin_frost(g, base_q, ov_q);
+     bool via_scene = g->frost.on && !g->headless;
+     g->frost.enc = enc;
+@@ -2149,7 +2166,7 @@ bool ui_gpu_save_png(UiGpu *g, const char *path) {
+     // is *_sRGB, or raw linear when unorm). Un-premultiply in linear space and encode to straight
+     // gamma-sRGB RGBA8 so translucent pixels are neither darkened nor blown out.
+     bool is_srgb = g->view_fmt == WGPUTextureFormat_BGRA8UnormSrgb ||
+-                   g->view_fmt == WGPUTextureFormat_RGBA8UnormSrgb;
++                   g->view_fmt == WGPUTextureFormat_RGBA8UnormSrgb || g->srgb_blend;
+     for (size_t i = 0; i < (size_t)total; i += 4u) {
+         uint8_t bl = px[i + 0u];
+         uint8_t gr = px[i + 1u];
+@@ -2226,6 +2243,8 @@ void ui_gpu_destroy(UiGpu *g) {
+ #else
+ #include <errno.h>
+ 
++void blood_linux_blend_srgb(uint64_t on) { (void)on; }
++
+ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale) {
+     (void)surf; (void)width_pt; (void)height_pt; (void)scale;
+     errno = ENOSYS;
+diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
+index df9c828..90d4b44 100644
+--- a/pkg/ui/linux_shell_tests.blood
++++ b/pkg/ui/linux_shell_tests.blood
+@@ -8142,6 +8142,73 @@ int main(void) {
+     }
+ }
+ 
++test "Linux windows that blend in sRGB mix colors as CSS does, keep shadows out of their box, and fade outlines and blur as asked" {
++    if std.os.target_os() != 0 { return }
++    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
++        let probe = r##"#define _POSIX_C_SOURCE 200809L
++#include <assert.h>
++#include <webgpu/webgpu.h>
++#include "pkg/ui/linux/wgpu_linux.c"
++
++enum { W = 96, H = 64, EDGE = 6, OVERLAY = 4, FROST = 16 };
++static uint8_t px[W * H * 4];
++static int at(int x, int y, int c) { return px[(y * W + x) * 4 + c]; }
++static bool near(int a, int b) { return abs(a - b) <= 2; }
++static void frame(UiGpu *g, const QuadInst *q, uint32_t n) {
++    assert(ui_gpu_render_scene(g, NULL, 0, q, n, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 0.0f) > 0);
++    assert(ui_gpu_read_pixels(g, px, sizeof(px)) == sizeof(px));
++}
++
++int main(void) {
++    const _Float16 half = (_Float16)0.5f;
++    QuadInst mix[2] = {
++        { .rect = { 0, 0, W, H }, .fill = { 1, 1, 1, 1 } },
++        { .rect = { 16, 16, 32, 32 }, .fill = { 0, 0, 0, half } },
++    };
++    QuadInst glow[2] = {
++        { .rect = { 0, 0, W, H }, .fill = { 1, 1, 1, 1 } },
++        { .rect = { 32, 16, 32, 32 }, .border = { 0, 0, 0, 1 }, .shadow = { 8, 0, 0, 1 } },
++    };
++    // Black at the top to white at the bottom, 4 wide.
++    QuadInst edge = { .rect = { 16, 0, 64, H }, .fill = { 0, 0, 0, 1 }, .second_ink = { 1, 1, 1, 1 }, .border = { 4, 0, 0, 1 }, .kind = EDGE };
++
++    UiGpu *linear = ui_gpu_create(NULL, W, H, 1.0f);
++    blood_linux_blend_srgb(1);
++    UiGpu *g = ui_gpu_create(NULL, W, H, 1.0f);
++    assert(linear && g);
++    frame(linear, mix, 2);
++    assert(near(at(32, 32, 1), 188) && at(4, 4, 1) == 255);
++    frame(g, mix, 2);
++    assert(near(at(32, 32, 1), 128) && at(4, 4, 1) == 255);
++
++    frame(g, glow, 2);
++    assert(at(48, 32, 1) == 255 && at(30, 32, 1) < 250);
++
++    frame(g, &edge, 1);
++    assert(at(18, 4, 1) < 24 && near(at(18, 32, 1), 129) && at(18, 60, 1) > 230);
++    assert(near(at(77, 32, 1), at(18, 32, 1)) && near(at(48, 32, 1), at(4, 32, 1)));
++
++    // The same red behind three panels: as it is, gray, and livelier.
++    QuadInst q[4] = { { .rect = { 0, 0, W, H }, .fill = { half, (_Float16)0.1f, (_Float16)0.1f, 1 } } };
++    const _Float16 lively[3] = { 1, (_Float16)0.001f, (_Float16)1.6f };
++    for (int i = 0; i < 3; i++) {
++        q[i + 1] = (QuadInst){ .rect = { (float)i * 32 + 4, 8, 24, 48 }, .border = { 0, 0, lively[i], 1 }, .flags = OVERLAY | FROST };
++    }
++    frame(g, q, 4);
++    assert(near(at(16, 32, 2), at(1, 1, 2)) && near(at(16, 32, 1), at(1, 1, 1)));
++    assert(near(at(48, 32, 2), at(48, 32, 1)));
++    assert(at(80, 32, 2) > at(1, 1, 2) + 8 && at(80, 32, 1) + 8 < at(1, 1, 1));
++    ui_gpu_destroy(g);
++    ui_gpu_destroy(linear);
++    return 0;
++}
++"##
++        let .Some(ran) = run_gpu_probe(probe)? else { return }
++        assert ran.status is .Code(0)
++        assert !ran.stderr.contains("ui wgpu error")
++    }
++}
++
+ test "opening a Linux window with no Vulkan adapter returns NULL before creating a surface" {
+     if std.os.target_os() != 0 { return }
+     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+diff --git a/pkg/ui/phase0_contract_tests.blood b/pkg/ui/phase0_contract_tests.blood
+index 5ee7b9f..cd8ac13 100644
+--- a/pkg/ui/phase0_contract_tests.blood
++++ b/pkg/ui/phase0_contract_tests.blood
+@@ -613,5 +613,5 @@ test "phase0: core struct sizes remain pinned" {
+     assert std.mem.size_of<ui.Capabilities>() == 8u64
+     assert std.mem.size_of<ui.ImeCursor>() == 32u64
+     assert std.mem.size_of<ui.LayoutLintConfig>() == 64u64
+-    assert std.mem.size_of<ui.Style>() == 456u64
++    assert std.mem.size_of<ui.Style>() == 480u64
+ }
+diff --git a/pkg/ui/routing/overscroll_tests.blood b/pkg/ui/routing/overscroll_tests.blood
+index 5475139..e667592 100644
+--- a/pkg/ui/routing/overscroll_tests.blood
++++ b/pkg/ui/routing/overscroll_tests.blood
+@@ -823,7 +823,7 @@ priv fn outset_draw(s: OutsetApp, mut v: ui.View<u64>) {
+ }
+ 
+ test "overscroll: stretch outset expands span and card stretch_rect while keeping clip and Style size" {
+-    assert std.mem.size_of<ui.Style>() == 456u64
++    assert std.mem.size_of<ui.Style>() == 480u64
+     let app = OutsetApp {}
+     let w = ui.Scene.open<u64>(128, 200.0, 400.0)
+     let sh = ui.FakeShell {}
+diff --git a/pkg/ui/routing/scale_xy_tests.blood b/pkg/ui/routing/scale_xy_tests.blood
+index 02fc4cf..0cc0502 100644
+--- a/pkg/ui/routing/scale_xy_tests.blood
++++ b/pkg/ui/routing/scale_xy_tests.blood
+@@ -31,7 +31,7 @@ priv fn near(a: f32, b: f32) -> bool {
+ }
+ 
+ test "scale_xy: keeps ui.Style at 456 bytes and scales X independently" {
+-    assert std.mem.size_of<ui.Style>() == 456u64
++    assert std.mem.size_of<ui.Style>() == 480u64
+     let app = BoxApp {}
+     let w = ui.Scene.open<u64>(64, 400.0, 800.0)
+     let sh = ui.FakeShell {}
+diff --git a/pkg/ui/slab_tests.blood b/pkg/ui/slab_tests.blood
+index 6989d20..c4dc499 100644
+--- a/pkg/ui/slab_tests.blood
++++ b/pkg/ui/slab_tests.blood
+@@ -1422,7 +1422,7 @@ test "Style.with_* chains preserve base immutability, Insets.unset, literal equa
+     let san_nan = v.lookup_style(v.style(ui.Style { hover_opacity: .Some(nan_bits), pressed_opacity: .Some(nan_bits) }))
+     assert san_nan.hover_opacity == .Some(0.0) && san_nan.pressed_opacity == .Some(0.0)
+     assert v.style(ui.Style {}).is_none()
+-    assert std.mem.size_of<ui.Style>() == 456u64 && std.mem.size_of<ui.StyleId>() == 4u64
++    assert std.mem.size_of<ui.Style>() == 480u64 && std.mem.size_of<ui.StyleId>() == 4u64
+ }
+ 
+ test "OpacityWindow maps presence opacity, guards degenerate bounds, and interns distinct StyleIds" {
+diff --git a/pkg/ui/style.blood b/pkg/ui/style.blood
+index 74d5d81..04be821 100644
+--- a/pkg/ui/style.blood
++++ b/pkg/ui/style.blood
+@@ -275,6 +275,9 @@ pub struct Style {
+     pressed_bg: Option<ui.Color> = Option.None
+     /// Optional direct border / glass rim color; falls back to `ui.Theme.border` (when `border_w > 0`) or the glass default.
+     border: Option<ui.Color> = Option.None
++    /// Fades the outline from `border` at the top to this color at the bottom. Linux only: elsewhere,
++    /// and on glass, gradient and vibrancy surfaces, it is `border` all around.
++    border_end: Option<ui.Color> = Option.None
+     /// Optional explicit border / glass rim color used on the Paint-only path while hovered (and while pressed/focused when `pressed_border` is `.None`).
+     hover_border: Option<ui.Color> = Option.None
+     /// Optional explicit border / glass rim color used on the Paint-only path while pressed or keyboard-focused.
+@@ -346,6 +349,9 @@ pub struct Style {
+     /// On an `overlay` box on the Mac, the opacity (0..1) of a blur of what lies under it, laid
+     /// inside its rounded rect before it draws (`ui.QUAD_FROST`); 0 none, and none off the overlay.
+     frost: f32 = 0.0
++    /// How colorful that blur is: 1 as it was, 0 gray, above 1 livelier. `.None` keeps the lit and
++    /// slightly faded look of the Mac. Linux only.
++    frost_saturation: Option<f32> = Option.None
+     /// Its surface on the Mac: flat, or lit glass (`ui.QUAD_GLASS`, `ui.QUAD_GLASS_PILL`) whose rim
+     /// is its border, or a faint white one.
+     glass: ui.Glass = ui.Glass.Flat
+diff --git a/pkg/ui/window/chrome.blood b/pkg/ui/window/chrome.blood
+index f24b43a..707cffd 100644
+--- a/pkg/ui/window/chrome.blood
++++ b/pkg/ui/window/chrome.blood
+@@ -34,6 +34,7 @@ pub extern service ChromeHost {
+     priv fn stage(flags: u64, corner_pt: u64) = "blood_linux_stage_chrome"
+     priv fn request(handle: u64, request: u64) -> u64 = "blood_linux_chrome_request"
+     priv fn state(handle: u64) -> u64 = "blood_linux_chrome_state"
++    priv fn blend_srgb(on: u64) = "blood_linux_blend_srgb"
+ }
+ 
+ priv fn chrome_flags(chrome: ui.WindowChrome) -> u64 {
+@@ -58,6 +59,14 @@ pub fn window_chrome(chrome: ui.WindowChrome) needs { ui.ChromeHost } {
+     ui.ChromeHost.stage(chrome_flags(chrome), chrome.corner_radius.to_u64())
+ }
+ 
++/// Mixes see-through colors and the edges of text in sRGB, as CSS and most toolkits do, in every
++/// window opened from now on. Otherwise they mix in linear light, where the same `Color.a` looks
++/// different: half black over white is lighter. Shadows then stay outside their box, as in CSS, so
++/// they do not show through a see-through fill. Linux only.
++pub fn blend_in_srgb(on: bool) needs { ui.ChromeHost } {
++    ui.ChromeHost.blend_srgb(if on { 1 } else { 0 })
++}
++
+ /// Lets the pointer drag the window once it travels 4 points from the current press. Call it when
+ /// the title bar is pressed: a press released in place is still an ordinary click. False when no
+ /// button is down or the system draws the title bar.
+diff --git a/pkg/ui/window/live_box.blood b/pkg/ui/window/live_box.blood
+index a9b5dda..9a6d4e3 100644
+--- a/pkg/ui/window/live_box.blood
++++ b/pkg/ui/window/live_box.blood
+@@ -30,7 +30,7 @@ fn live_bindings_ok(d: ui.engine.Decl, s: ui.engine.Shown) -> bool {
+         if i < next || i >= d.len() || i >= s.id.len() || item.node >= s.exiting_from { return false }
+         if d.id[i] != s.id[i] || d.kind[i] != s.kind[i] || !ui.engine.live_group(s.kind[i]) { return false }
+         let st = s.style[i]
+-        if st.vibrancy || st.gradient is .Some(_) || is_glass_style(st) || st.frost != 0.0 {
++        if st.vibrancy || st.gradient is .Some(_) || is_glass_style(st) || st.frost != 0.0 || st.border_end is .Some(_) {
+             return false
+         }
+         if !ui.paint_bounds_ok(s.presented[i]) || !ui.paint_bounds_ok(s.clip[i]) || !(s.alpha[i] >= 0.0 && s.alpha[i] <= 1.0) {
+-- 
+2.98.0
+

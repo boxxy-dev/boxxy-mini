@@ -1,0 +1,117 @@
+/// Color math: sRGB colors as themes write them, and the linear ones that are drawn.
+namespace bx.theme
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Rgb { pub r: u8, pub g: u8, pub b: u8 }
+
+/// Linear light, with straight alpha. Every part of it lies between 0 and 1.
+@derive(Copy, std.Eq, std.Show)
+pub struct Color { pub r: f32, pub g: f32, pub b: f32, pub a: f32 }
+
+pub const TRANSPARENT: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+pub const BLACK: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+pub const WHITE: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+
+/// What is written on light and on dark fills when a theme doesn't say.
+pub const INK: Rgb = Rgb { r: 0x11, g: 0x14, b: 0x18 }
+pub const PAPER: Rgb = Rgb { r: 0xff, g: 0xff, b: 0xff }
+
+/// `0xRRGGBB`.
+pub fn Rgb.from_u32(code: u32) -> Rgb {
+    Rgb { r: (code >> 16).to_u8(), g: (code >> 8).to_u8(), b: code.to_u8() }
+}
+
+/// Reads `#RRGGBB`, and `#RRGGBBFF` as design tools copy it. A see-through color could make a
+/// window or its text invisible, so it is refused.
+pub fn Rgb.parse(text: str) -> Option<Rgb> {
+    let text = text.trim()
+    if !text.starts_with("#") || (text.len() != 7 && text.len() != 9) { return .None }
+    let code: u32 = 0
+    for i in 1..text.len() {
+        let digit = hex_digit(text.byte(i))?
+        if i < 7 { code = (code << 4) | digit.to_u32() } else if digit != 15 { return .None }
+    }
+    .Some(Rgb.from_u32(code))
+}
+
+/// Reads `#rrggbb` and the `rgb(r,g,b)` that the settings hold.
+pub fn Rgb.parse_css(text: str) -> Option<Rgb> {
+    let t = text.trim()
+    let .Some(open) = (try std.text.find(t, "(")).ok() else { return Rgb.parse(t) }
+    if !t.starts_with("rgb") || !t.ends_with(")") { return .None }
+    let parts = t[open + 1..t.len() - 1].clone().split(",")
+    if parts.len() < 3 { return .None }
+    let c = [0u8; 3]
+    for i in 0..3 {
+        let .Some(n) = (try std.text.parse_u64(parts[i].trim())).ok() else { return .None }
+        c[i] = std.num.min(n, 255).to_u8()
+    }
+    .Some(Rgb { r: c[0], g: c[1], b: c[2] })
+}
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    let b = std.text.ascii_lower(b)
+    if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) } else { .None }
+}
+
+/// `#rrggbb`.
+pub fn Rgb.hex(c: Rgb) -> str {
+    let code = (c.r.to_u64() << 16) | (c.g.to_u64() << 8) | c.b.to_u64()
+    "#${std.text.fmt_hex_u64(code, 6)}"
+}
+
+pub fn Rgb.color(c: Rgb) -> Color { Color { r: decode_u8(c.r), g: decode_u8(c.g), b: decode_u8(c.b), a: 1.0 } }
+
+/// Whether white text reads better on it than ink. The limit lies a little above the middle, so
+/// that deep reds still get white text.
+pub fn Rgb.is_dark(c: Rgb) -> bool { c.color().luminance() < 0.22 }
+
+/// A readable color for text on this one.
+pub fn Rgb.text_on(c: Rgb) -> Rgb { if c.is_dark() { PAPER } else { INK } }
+
+pub fn Color.alpha(c: Color, a: f32) -> Color { Color { a, ..c } }
+
+/// `t` of the way from `a` to `b`, in linear light.
+pub fn Color.mix(a: Color, b: Color, t: f32) -> Color {
+    Color { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: a.a + (b.a - a.a) * t }
+}
+
+/// `amount` of `top` over this color, mixed as CSS does. Linear light would lift dark colors far more.
+pub fn Color.tint(c: Color, top: Color, amount: f32) -> Color {
+    Color { r: tint_part(c.r, top.r, amount), g: tint_part(c.g, top.g, amount), b: tint_part(c.b, top.b, amount), a: c.a }
+}
+
+priv fn tint_part(below: f32, top: f32, amount: f32) -> f32 {
+    let from = encode(below)
+    decode(from + (encode(top) - from) * amount)
+}
+
+pub fn Color.luminance(c: Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+
+/// The contrast of WCAG, from 1 to 21.
+pub fn contrast(a: Color, b: Color) -> f32 {
+    let x = a.luminance() + 0.05
+    let y = b.luminance() + 0.05
+    if x > y { x / y } else { y / x }
+}
+
+/// Whether white shows better on it than black.
+pub fn Color.is_dark(c: Color) -> bool { contrast(WHITE, c) > contrast(BLACK, c) }
+
+/// The largest difference in one sRGB channel.
+pub fn gap(a: Color, b: Color) -> f32 {
+    let red = std.f32.abs(encode(a.r) - encode(b.r))
+    let green = std.f32.abs(encode(a.g) - encode(b.g))
+    let blue = std.f32.abs(encode(a.b) - encode(b.b))
+    std.f32.max(std.f32.max(red, green), blue)
+}
+
+/// The nearest sRGB color, without the alpha.
+pub fn Color.rgb(c: Color) -> Rgb { Rgb { r: encode_u8(c.r), g: encode_u8(c.g), b: encode_u8(c.b) } }
+
+pub fn encode(c: f32) -> f32 { if c <= 0.0031308 { c * 12.92 } else { 1.055 * std.f32.pow(c, 1.0 / 2.4) - 0.055 } }
+pub fn decode(c: f32) -> f32 { if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) } }
+
+priv fn decode_u8(c: u8) -> f32 { decode(c.to_f32() / 255.0) }
+priv fn encode_u8(c: f32) -> u8 { std.f32.round(encode(std.f32.clamp(c, 0.0, 1.0)) * 255.0).to_u8() }

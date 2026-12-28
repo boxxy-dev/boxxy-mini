@@ -1,0 +1,147 @@
+/// Carries out what the preferences ask for.
+namespace bx.mini
+
+priv const BACKGROUNDS: str = "backgrounds"
+priv const PICTURES: [str; 4] = ["png", "jpg", "jpeg", "webp"]
+/// What a reset deletes. Not the whole folder, because `--config-dir` may name one with other files.
+priv const OWN_FILES: [str; 9] = ["settings.json", "state.json", bx.telemetry.FILE, "keybindings.toml", "themes", "bookmarks", "backgrounds", "cache", "nautilus-python"]
+
+/// What the About page tells.
+priv fn about_us() -> bx.prefs_ui.Product {
+    bx.prefs_ui.Product {
+        name: APP_NAME, short_name: APP_NAME, version: VERSION, developer: "Mii", license: "MIT"
+        website: "https://boxxy.dev", changes: "https://github.com/boxxy-dev/boxxy-mini/releases", issues: "https://github.com/boxxy-dev/boxxy-mini/issues", numbers: "https://boxxy.dev/live/#mini"
+    }
+}
+
+priv fn preferences() -> bx.prefs_ui.Prefs { bx.prefs_ui.Prefs.new(about_us(), bx.settings.Settings {}, bx.keys.keymap(bx.keys.actions(), [])) }
+
+priv fn note(mut f: bx.shell.Frame<Features>, title: str, text: str = "") {
+    f.toasts.push(if text.is_empty() { bx.shell.Message { text: title.clone(), key: "preferences" } } else { bx.shell.Message { title: title.clone(), text: text.clone(), key: "preferences" } })
+}
+
+/// Loads the icon of the app for the About page, the first time that the preferences open.
+priv fn load_logo(mut f: bx.shell.Frame<Features>, mut w: ui.Window) needs { ui.WindowHost } {
+    if !f.ext.prefs.open || f.ext.prefs.logo is .Some(_) { return }
+    let .Some(bytes) = (try std.enc.base64_decode_vec(LOGO, .Standard)).ok() else { return }
+    let .Some(i) = (try image.decode(bytes.view_of(), image.Caps { max_pixels: 1_000_000 })).ok() else { return }
+    f.ext.prefs.logo = .Some(w.upload_image(i.pixels.view_of(), i.w.to_u64(), i.h.to_u64()))
+}
+
+/// Tells the preferences what is in use.
+fn Memory.show_in(k: Memory, mut f: bx.shell.Frame<Features>) {
+    f.ext.set_look(k.settings)
+    f.ext.prefs.set_themes(k.themes, k.desktop.dark)
+}
+
+/// Returns whether the window has to be drawn again.
+priv fn serve_preferences(id: u64, mut f: bx.shell.Frame<Features>, mut shelf: Option<Shelf>, mut k: Memory, place: bx.core.Place, mut watch: bx.desktop.Watch) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, bx.desktop.Fonts, bx.desktop.Portal } {
+    let done = false
+    if (k.picker ?? id) == id && watch.take_answer() is .Some(answer) {
+        done = true
+        k.picker = .None
+        let copied: Option<str> = match answer { .File(path) => keep_picture(k.dir, path), .Failed => .None }
+        if copied is .Some(path) { f.ext.prefs.set_image(path) } else { note(mut f, "Could not use this picture") }
+    }
+    while !f.ext.prefs.asks.is_empty() {
+        done = true
+        let asks: Vec<bx.prefs_ui.Ask> = std.mem.replace(mut f.ext.prefs.asks, [])
+        for ask in asks { match ask {
+            .Apply { done: is_final } => {
+                let had_files_menu = k.settings.nautilus_integration
+                k.settings = f.ext.prefs.settings.clone()
+                k.is_new = true
+                if is_final { k.save() }
+                if k.dir is .Some(_) && k.settings.nautilus_integration != had_files_menu { sync_files_menu(place, k.settings.nautilus_integration) }
+            }
+            .Keys => {
+                k.keymap = f.ext.prefs.keymap.clone()
+                if !k.save_keys() { note(mut f, "Could not save the shortcuts") }
+                k.has_new_lists = true
+            }
+            .LoadFonts => f.ext.prefs.set_families(bx.desktop.families())
+            .PickImage => {
+                k.picker = .Some(id)
+                if !watch.pick_file("Select Background Image", "Images", std.text.join(["*.$p" for p in PICTURES], " ")) {
+                    k.picker = .None
+                    note(mut f, "Could not open the file picker")
+                }
+            }
+            .ForgetImage(path) => drop_picture(k.dir, path)
+            .RemoveTheme(id) => if k.dir is .Some(dir) {
+                if (try remove_theme(dir, id)).is_err() { note(mut f, "Could not remove the theme") }
+                k.themes = read_themes(dir)
+                k.is_new = true
+            }
+            .ShowColors => {
+                f.ext.prefs.close()
+                let _ = f.act<Features, FeatureEvent>(.Colors)
+            }
+            .OpenThemes => if k.dir is .Some(dir) {
+                write_themes_guide(dir)
+                open_or_say(mut f, themes_dir(dir))
+            }
+            .BrowseStore => { let _ = f.ext.show_store(.Themes) }
+            .CheckAssets => { let _ = f.ext.show_store(.Updates) }
+            .OpenConfig => if k.dir is .Some(dir) { open_or_say(mut f, dir) }
+            .OpenKeysFile => if k.dir is .Some(dir) {
+                let path = std.path.join(dir, bx.keys.FILE)
+                if bx.core.stamp(path) is .None { let _ = k.save_keys() }
+                open_or_say(mut f, path)
+            }
+            .OpenAddress(address) => if !bx.desktop.open_address(address) { note(mut f, "Could not open this link") }
+            .Copy(text) => {
+                f.with_terminal() { mut p => p.copy_this(text) }
+                note(mut f, "Version copied to clipboard")
+            }
+            .ResetEverything => if k.dir is .Some(dir) {
+                if (try delete_own_files(dir)).is_ok() { note(mut f, "All settings and configuration reset to defaults.") } else { note(mut f, "Could not reset everything") }
+                let sends = k.settings.enable_telemetry
+                let fresh = read_memory(place, k.desktop)
+                shelf = std.mem.replace(mut fresh.shelf, .None)
+                k = move fresh
+                // Who switched this off has not asked for it again.
+                if !sends {
+                    k.settings.enable_telemetry = false
+                    k.save()
+                }
+                k.is_new = true
+                k.has_new_lists = true
+                sync_files_menu(place, k.settings.nautilus_integration)
+            }
+            .Extra(_) => {}
+        } }
+    }
+    done
+}
+
+priv fn open_or_say(mut f: bx.shell.Frame<Features>, path: str) needs { std.sys.Process } { if !bx.desktop.open_path(path) { note(mut f, "Could not open $path") } }
+
+/// Copies a picture into the settings folder, so that it stays when the user moves the original.
+priv fn keep_picture(dir: Option<str>, path: str) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+    let folder = std.path.join(dir?, BACKGROUNDS)
+    let kind = std.text.lower(std.path.extension(path) ?? "")
+    if !PICTURES.any({ p => p == kind }) { return .None }
+    let name = (try std.sys.Random.bytes(16)).ok()?
+    let to = std.path.join(folder, "bg_${std.enc.hex_str(name)}.$kind")
+    let bytes = (try std.sys.Fs.read(path)).ok()?
+    if (try std.sys.Fs.make_dir_all(folder)).is_err() || (try bx.core.save(to, bytes)).is_err() { return .None }
+    .Some(to)
+}
+
+/// Deletes such a copy, and nothing outside of its folder.
+priv fn drop_picture(dir: Option<str>, path: str) needs { std.sys.Fs } {
+    let .Some(d) = dir else { return }
+    let .Some(real) = (try std.sys.Fs.resolve(path)).ok() else { return }
+    let .Some(folder) = (try std.sys.Fs.resolve(std.path.join(d, BACKGROUNDS))).ok() else { return }
+    if std.path.is_under_in(.Posix, real, folder) { let _ = try std.sys.Fs.remove(real) }
+}
+
+priv fn delete_own_files(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in OWN_FILES {
+        let path = std.path.join(dir, name)
+        let found = (try std.sys.Fs.lstat(path)).ok()
+        if found is .Some(it) { if it.kind == .Dir { std.sys.Fs.remove_tree(path)? } else { std.sys.Fs.remove(path)? } }
+    }
+}

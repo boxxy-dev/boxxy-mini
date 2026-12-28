@@ -1,0 +1,170 @@
+/// These start real programs and check that none is left.
+namespace bx.launch
+
+/// Starts `line` in `sh` and waits until it says `ready`.
+priv fn start_line(line: str) -> Shell needs { Shells, std.sys.Clock, std.os.Libc, pty.PtySys } fails { std.sys.IoError } {
+    let s = Shells.start(Order { command: ["/bin/sh", "-c", line.clone()], ..an_order() })?
+    let seen = std.bytes.Bytes.new()
+    let _ = wait_for(mut s, mut seen, "ready")
+    s
+}
+
+/// Those of `ids` that still run.
+priv fn left_of(ids: Vec<bx.procs.Id>) -> Vec<bx.procs.Id> needs { std.sys.Fs } { [id for id in ids if bx.procs.is_running(id)] }
+
+/// Waits until `n` programs called `sleep` run in the shell, and returns all that belongs to it.
+priv fn wait_sleeps(shell: bx.procs.Id, n: u64) -> Vec<bx.procs.Id> needs { std.sys.Clock, std.sys.Fs } {
+    for _ in 0..LONG / 5 {
+        let found = bx.procs.family(bx.procs.all(), shell, [])
+        let sleeps = [p.id for p in found if p.name == "sleep"]
+        if sleeps.len() >= n { return [p.id for p in found] }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    []
+}
+
+priv fn wait_ended(shell: bx.procs.Id) -> bool needs { Shells, std.sys.Clock } {
+    for _ in 0..LONG / 5 {
+        if Shells.look(shell).ended { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+/// Reads as a pane does, without waiting in `read`, until the end.
+priv fn count_output(mut s: Shell) -> u64 needs { std.sys.Clock, std.os.Libc, pty.PtySys } {
+    let count: u64 = 0
+    let out = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + LONG * 1_000_000
+    while std.sys.Clock.now() < until {
+        out.clear()
+        match (try s.read(mut out)).ok() ?? .End {
+            .Some => { count += out.len() }
+            .Nothing => std.sys.Clock.sleep(std.time.nanos(200_000))
+            .End => break
+        }
+    }
+    count
+}
+
+test "ending a shell ends jobs in the background, those without a parent and those that ignore signals" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, pty.PtySys, Shells.Local } {
+        // One each: ignores SIGHUP, lost its parent, has its own session, ignores all but SIGKILL, is stopped.
+        let s = start_line("nohup sleep 301 >/dev/null 2>&1 & (sleep 302 &) ; setsid -w sleep 303 & sh -c 'trap \"\" HUP TERM INT; echo ready; while :; do sleep 0.05; done' & sleep 304 & kill -STOP $$! ; wait")?
+        let ids = wait_sleeps(s.id, 4)
+        assert ids.len() >= 6 && Shells.running(s.id).len() >= 6
+        let begun = std.sys.Clock.now()
+        let code = Shells.end(move s)
+        let took = (std.sys.Clock.now() - begun) / 1_000_000
+        assert left_of(ids).is_empty() && code == 129
+        assert took >= KILL_AFTER && took < GIVE_UP_AFTER
+    }
+}
+
+test "a program that ends at the first signal is not waited for, and one that saves its work first is" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, pty.PtySys, Shells.Local } {
+        let begun = std.sys.Clock.now()
+        let quick = start_line("echo ready; exec sleep 300")?
+        assert Shells.end(move quick) == 129
+        // It writes more than the terminal holds while nobody reads.
+        let busy = start_line("trap 'sleep 0.2; head -c 300000 /dev/zero | tr \"\\0\" x; exit 5' HUP; echo ready; while :; do sleep 0.02; done")?
+        assert Shells.end(move busy) == 5
+        assert (std.sys.Clock.now() - begun) / 1_000_000 < TERM_AFTER
+    }
+}
+
+test "jobs that a shell left behind when it ended are ended too" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, pty.PtySys, Shells.Local } {
+        let s = start_line("nohup sleep 305 >/dev/null 2>&1 & while ! grep -q ^sleep /proc/$$!/comm; do :; done; echo ready; exit 4")?
+        assert wait_ended(s.id)
+        let left = Shells.running(s.id)
+        assert [r.command.clone() for r in left] == ["sleep 305"]
+        assert Shells.end(move s) == 4 && !bx.procs.is_running(left[0].id)
+    }
+}
+
+test "nothing is lost of a lot of output" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, pty.PtySys, Shells.Local } {
+        let s = Shells.start(Order { command: ["head -c 20000000 /dev/zero | tr '\\0' x"], ..an_order() })?
+        let count = count_output(mut s)
+        let code = Shells.end(move s)
+        assert count == 20_000_000 && code == 0
+    }
+}
+
+test "a shell starts in its folder, or at home without one, and shows what it runs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, pty.PtySys } {
+        let td = std.r#test.TempDir.with_prefix("launch_folder")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = std.sys.Fs.resolve(td.path())?
+        std.sys.Fs.make_dir_all("$home/a b")?
+        let map = user(home, std.sys.Env.var("PATH") ?? "")
+        provide { std.sys.Env.Fixed(move map), Shells.Local } {
+            for (folder, real) in [("$home/a b", "$home/a b"), ("$home/gone", home.clone())] {
+                let s = Shells.start(Order { command: ["/bin/sh", "-i"], folder: .Some(folder.clone()), ..an_order() })?
+                let seen = std.bytes.Bytes.new()
+                enter(mut s, "stty size; echo \"<$$PWD>\"")
+                assert wait_for(mut s, mut seen, "<$real>") && std.text.from_utf8_lossy(seen).contains("24 80")
+                assert Shells.look(s.id) == Look { ended: false, folder: .Some(real.clone()), program: .None } && Shells.running(s.id).is_empty()
+                assert (try s.resize(Size { columns: 100, rows: 30 })).is_ok()
+                enter(mut s, "stty size; sleep 306")
+                assert wait_for(mut s, mut seen, "30 100")
+                let running = wait_running(s.id, 1)
+                assert [r.command.clone() for r in running] == ["sleep 306"] && Shells.look(s.id).program == .Some("sleep")
+                let _ = Shells.end(move s)
+            }
+            let missing = try Shells.start(Order { command: ["/no/such/program"], ..an_order() })
+            match missing {
+                .Ok(s) => {
+                    let _ = Shells.end(move s)
+                    assert false
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+}
+
+test "a program gets no open files of the app or of other shells" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, pty.PtySys, Shells.Local } {
+        let first = start_line("echo ready; exec sleep 307")?
+        let files: u64 = 0
+        match try start_line("echo ready; exec sleep 308") {
+            .Ok(second) => {
+                files = ((try std.sys.Fs.list("/proc/${second.id.pid}/fd")).ok() ?? []).len()
+                let _ = Shells.end(move second)
+            }
+            .Err(_) => {}
+        }
+        let _ = Shells.end(move first)
+        assert files == 3
+    }
+}
+
+test "shells that are ended step by step end side by side" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, pty.PtySys, Shells.Local } {
+        let begun = std.sys.Clock.now()
+        // Both ignore everything but force, and one also writes all the time.
+        let a = Shells.begin_end(start_line("trap '' HUP TERM; echo ready; while :; do sleep 0.02; done")?)
+        let b = match move (try start_line("trap '' HUP TERM; echo ready; while :; do echo x; done")) {
+            .Ok(s) => Shells.begin_end(move s)
+            .Err(e) => {
+                let _ = Shells.finish(move a)
+                fail e
+            }
+        }
+        let (done_a, done_b) = (false, false)
+        let slowest: u64 = 0
+        while !done_a || !done_b {
+            let since = std.sys.Clock.now()
+            if !done_a { done_a = Shells.step(mut a) }
+            if !done_b { done_b = Shells.step(mut b) }
+            slowest = std.num.max(slowest, std.sys.Clock.now() - since)
+            rest(mut a.shell, 20)
+        }
+        let codes = (Shells.finish(move a), Shells.finish(move b))
+        assert codes == (137, 137)
+        assert (std.sys.Clock.now() - begun) / 1_000_000 < GIVE_UP_AFTER
+        assert slowest < 500_000_000
+    }
+}

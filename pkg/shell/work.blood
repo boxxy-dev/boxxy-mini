@@ -1,0 +1,227 @@
+/// The part of a window that touches the world: shells, files and the graphics card. Nothing here is
+/// called while drawing.
+namespace bx.shell
+
+/// The shells of all windows, by the id of their pane. `Runs.close` is the only way to get rid of them.
+pub struct Runs {
+    priv shells: Vec<Run> = []
+    priv ending: Vec<bx.launch.Ending> = []
+    /// When to look after those that end.
+    priv step_at: Option<u64> = .None
+}
+
+priv struct Run { id: u64, shell: bx.launch.Shell }
+
+priv const MS: u64 = 1_000_000
+/// How soon after output the program in the foreground is looked for, and how often at most while
+/// there is more.
+priv const LOOK_AFTER: u64 = 60 * MS
+priv const LOOK_EVERY: u64 = 500 * MS
+priv const STEP: u64 = 30 * MS
+
+pub fn Runs.new() -> Runs { Runs {} }
+
+/// Ends all shells, and waits for that. Call it when the window is gone.
+pub fn Runs.close(move r: Runs) needs { bx.launch.Shells, std.sys.Clock } {
+    let Runs { shells, ending, .. } = move r
+    let left = move ending
+    for run in move shells { left.push(bx.launch.Shells.begin_end(move run.shell)) }
+    end_some(mut left)
+    while !left.is_empty() {
+        std.sys.Clock.sleep(std.time.nanos(STEP))
+        end_some(mut left)
+    }
+    for e in move left { let _ = bx.launch.Shells.finish(move e) }
+}
+
+priv fn end_some(mut ending: Vec<bx.launch.Ending>) needs { bx.launch.Shells } {
+    let i: u64 = 0
+    while i < ending.len() {
+        if !bx.launch.Shells.step(mut ending[i]) {
+            i += 1
+            continue
+        }
+        if move (try ending.remove(i)) is .Ok(e) { let _ = bx.launch.Shells.finish(move e) }
+    }
+}
+
+priv fn Runs.end(mut r: Runs, id: u64) needs { bx.launch.Shells } {
+    let .Some(a) = r.position(id) else { return }
+    if move (try r.shells.remove(a)) is .Ok(run) {
+        let Run { shell, .. } = move run
+        r.ending.push(bx.launch.Shells.begin_end(move shell))
+    }
+    r.step_at = .Some(0)
+}
+
+/// Ends the shells of a window that closes while others stay.
+pub fn Runs.end_all<E>(mut r: Runs, f: Frame<E>) needs { bx.launch.Shells } {
+    for l in f.live { r.end(l.id) }
+    for l in f.gone { r.end(l.id) }
+}
+
+/// Frees what the terminals have on the graphics card of the window that they leave.
+pub fn Moving.unload(mut m: Moving, mut w: ui.Window) needs { ui.WindowHost } { for i in 0..m.live.len() { m.live[i].pane.release(mut w) } }
+
+/// What the loop has to wait for.
+pub fn Frame.fds<E>(f: Frame<E>) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for l in f.live { if l.pane.fd() is .Some(fd) { out.push(fd) } }
+    out
+}
+
+/// When `work` has something to do next without input or output. None at rest.
+pub fn Frame.next_wake<E>(f: Frame<E>) -> Option<u64> {
+    let best = sooner(f.toasts.due(), f.tabs.rings_until(f.now))
+    if f.told == .Coming { best = sooner(best, .Some(f.sidebar.ready_at)) }
+    if f.closing is .Some(_) { best = .Some(f.now) }
+    if f.carry is .Some(c) && c.waits is .Some(w) { best = sooner(best, .Some(w.1)) }
+    for l in f.live { best = sooner(sooner(best, l.pane.next_wake(f.now)), l.look_at) }
+    best
+}
+
+priv fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let .Some(x) = a else { return b }
+    if b is .Some(y) && y < x { b } else { a }
+}
+
+pub fn Runs.next_wake(r: Runs) -> Option<u64> { r.step_at }
+
+/// Sets the clock. Time never goes back.
+pub fn Frame.tick<E>(mut f: Frame<E>, now: u64) { if now > f.now { f.now = now } }
+
+/// The font slots for terminals, once the window has loaded them.
+pub fn Frame.set_faces<E>(mut f: Frame<E>, faces: bx.pane.Faces) {
+    f.faces = faces
+    for i in 0..f.live.len() { f.live[i].pane.set_faces(faces) }
+}
+
+/// Takes over what the pane reports.
+fn Frame.take_notices<E>(mut f: Frame<E>, i: u64) {
+    let notices: Vec<bx.pane.Notice> = std.mem.replace(mut f.live[i].pane.notices, [])
+    let id = f.live[i].id
+    let tab: u64 = 0
+    if f.tabs.tab_with(id) is .Some(at) { tab = f.tabs.items[at].id }
+    for n in move notices {
+        match move n {
+            .Bell => f.tabs.ring(tab, f.now)
+            .Started => f.live[i].look_at = .Some(f.now + LOOK_AFTER)
+            .Finished { took, .. } => {
+                if deserves_bell(f.live[i].program, f.live[i].full_screen, took) { f.tabs.ring(tab, f.now) }
+                f.live[i].program = .None
+                f.live[i].look_at = .Some(f.now + LOOK_AFTER)
+            }
+            .FullScreen(on) => {
+                f.live[i].full_screen = on
+                f.live[i].look_at = .Some(f.now + LOOK_AFTER)
+            }
+            .Open(target) => f.asks.push(.Open(move target))
+            .Zoom(steps) => f.asks.push(.Zoom(.Some(steps)))
+            .Menu { x, y, link } => if !f.question.open { f.open_context(id, x, y, link) }
+            .Notification { title, body } => {
+                f.tabs.ring(tab, f.now)
+                f.report(id, title, body)
+            }
+            .Title(_) | .Folder(_) | .Progress | .Ended => {}
+        }
+    }
+}
+
+/// Does what came up since the last call, after each turn of the window's loop. `order` says how to
+/// start a shell in a folder, or nothing for prepared screens. Returns whether to draw again.
+pub fn Frame.work<E>(mut f: Frame<E>, mut r: Runs, mut w: ui.Window, order: |bx.launch.Size, Option<str>, Vec<str>| -> Option<bx.launch.Order>) -> bool
+    needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.os.Libc, pty.PtySys, ui.terminal.KittyTransferSys, bx.launch.Shells } {
+    let dirty = f.toasts.tick(f.now)
+    if f.show_waiting_tab() { dirty = true }
+    if f.wallpaper.work(f.settings.background_image_path, mut w) { dirty = true }
+    let before = f.names()
+    let had_context = f.context is .Some(_)
+    let shown = f.panes_in(if f.overview.open { .Window } else { .Tab(f.tabs.active_id() ?? 0) })
+    let ended: Vec<u64> = []
+    for i in 0..f.live.len() {
+        let id = f.live[i].id
+        let at = r.position(id)
+        let busy = false
+        if at is .Some(a) { busy = f.live[i].pane.read(mut r.shells[a].shell, f.now) }
+        if busy && f.live[i].look_at is .None { f.live[i].look_at = .Some(std.num.max(f.now + LOOK_AFTER, f.live[i].looked + LOOK_EVERY)) }
+        let changed = f.live[i].pane.work(mut w, f.now)
+        if changed && shown.contains(id) { dirty = true }
+        if at is .Some(a) { f.live[i].pane.write(mut r.shells[a].shell, f.now) }
+        let has_ended = false
+        for n in f.live[i].pane.notices { if n is .Ended { has_ended = true } }
+        f.take_notices(i)
+        let is_gone = f.look(i)
+        if f.live[i].runs.hold {
+            // What it printed stays until the user closes the pane.
+            if has_ended {
+                f.live[i].program = .None
+                r.end(id)
+            }
+        } else if has_ended || is_gone { ended.push(id) }
+        if !f.live[i].started && f.live[i].pane.is_measured() {
+            f.start(mut r, i, order)
+            dirty = true
+        }
+    }
+    for id in ended { f.close_pane(id) }
+    if f.closing is .Some(scope) {
+        f.closing = .None
+        f.close_checked(scope, f.running_in(scope))
+        dirty = true
+    }
+    if (f.context is .Some(_)) != had_context { dirty = true }
+    for i in 0..f.gone.len() {
+        f.gone[i].pane.release(mut w)
+        r.end(f.gone[i].id)
+    }
+    f.gone.clear()
+    if r.step_at is .Some(due) && due <= f.now {
+        end_some(mut r.ending)
+        r.step_at = if r.ending.is_empty() { .None } else { .Some(f.now + STEP) }
+    }
+    dirty || !ended.is_empty() || f.names() != before
+}
+
+/// The programs that would end if this were closed.
+priv fn Frame.running_in<E>(f: Frame<E>, scope: Scope) -> Vec<bx.procs.Running> needs { bx.launch.Shells } {
+    let out: Vec<bx.procs.Running> = []
+    for id in f.panes_in(scope) {
+        let .Some(i) = f.at(id) else { continue }
+        if f.live[i].pane.shell_id() is .Some(shell) { out.append_move(bx.launch.Shells.running(shell)) }
+    }
+    out
+}
+
+priv fn Runs.position(r: Runs, id: u64) -> Option<u64> {
+    for i in 0..r.shells.len() { if r.shells[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn Frame.start<E>(mut f: Frame<E>, mut r: Runs, i: u64, order: |bx.launch.Size, Option<str>, Vec<str>| -> Option<bx.launch.Order>)
+    needs { bx.launch.Shells } {
+    f.live[i].started = true
+    let .Some(o) = order(f.live[i].pane.size(), f.live[i].folder, f.live[i].runs.command) else { return }
+    match move (try bx.launch.Shells.start(o)) {
+        .Ok(shell) => {
+            f.live[i].pane.attach(shell)
+            r.shells.push(Run { id: f.live[i].id, shell: move shell })
+        }
+        .Err(e) => f.live[i].pane.show(if f.live[i].runs.command.is_empty() { "Cannot start the shell: ${e.path}\r\n" } else { "Cannot start ${e.path}\r\n" }, f.now)
+    }
+}
+
+/// Looks which program is in the foreground, if it is time. Returns whether the shell is gone. Its
+/// terminal can stay open longer, while a job in the background still uses it.
+priv fn Frame.look<E>(mut f: Frame<E>, i: u64) -> bool needs { bx.launch.Shells } {
+    let .Some(due) = f.live[i].look_at else { return false }
+    if due > f.now { return false }
+    f.live[i].look_at = .None
+    f.live[i].looked = f.now
+    let .Some(id) = f.live[i].pane.shell_id() else { return false }
+    let found = bx.launch.Shells.look(id)
+    if found.ended { return true }
+    f.live[i].program = found.program.clone()
+    // Without the integration, the shell doesn't tell its folder.
+    if found.folder is .Some(_) && f.live[i].pane.folder is .None { f.live[i].folder = found.folder.clone() }
+    false
+}

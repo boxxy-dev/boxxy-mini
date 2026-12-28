@@ -1,0 +1,1230 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Boxxy Mini <boxxy@localhost>
+Date: Thu, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH] ui.linux: hard shadows, floating boxes, scroll bars, inked
+ images and line heights
+
+---
+ pkg/ui/android/access_tests.blood     |   4 +-
+ pkg/ui/android/android_tests.blood    |  16 +--
+ pkg/ui/float_and_bar_tests.blood      | 195 ++++++++++++++++++++++++++
+ pkg/ui/gpu/abi.blood                  |  17 +++
+ pkg/ui/gpu/encode.blood               |  92 ++++++++++--
+ pkg/ui/linux/shaders.wgsl.inc         |   9 ++
+ pkg/ui/linux_shell_tests.blood        |  10 +-
+ pkg/ui/phase0_contract_tests.blood    |   2 +-
+ pkg/ui/routing/ephemera.blood         |  42 ++++++
+ pkg/ui/routing/overscroll_tests.blood |   2 +-
+ pkg/ui/routing/projection.blood       |  80 +++++++++++
+ pkg/ui/routing/routes.blood           |  18 ++-
+ pkg/ui/routing/scale_xy_tests.blood   |   2 +-
+ pkg/ui/slab/motion.blood              |   1 +
+ pkg/ui/slab/slab.blood                |  11 +-
+ pkg/ui/slab_motion_tests.blood        |   2 +-
+ pkg/ui/slab_tests.blood               |   2 +-
+ pkg/ui/step.blood                     |  71 +++++++++-
+ pkg/ui/style.blood                    |  45 ++++++
+ pkg/ui/view.blood                     |   7 +
+ pkg/ui/window/live_box.blood          |   2 +-
+ 21 files changed, 595 insertions(+), 35 deletions(-)
+ create mode 100644 pkg/ui/float_and_bar_tests.blood
+
+diff --git a/pkg/ui/android/access_tests.blood b/pkg/ui/android/access_tests.blood
+index cff42d7..415bf20 100644
+--- a/pkg/ui/android/access_tests.blood
++++ b/pkg/ui/android/access_tests.blood
+@@ -22,7 +22,7 @@ priv fn access_act_draw(_s: AccessActApp, mut v: ui.View<AccessActMsg>) {
+ }
+ 
+ test "Android reader encodes expand, collapse, and dismiss actions as length-prefixed TLV tags" {
+-    assert std.mem.size_of<ui.Style>() == 456u64
++    assert std.mem.size_of<ui.Style>() == 624u64
+     assert ui.android.EXPAND == 10u32
+     assert ui.android.COLLAPSE == 11u32
+     assert ui.android.DISMISS == 12u32
+@@ -416,7 +416,7 @@ priv fn reader_scroll_bounds(data: [u8], want_id: u64, want_role: u32) -> Option
+ }
+ 
+ test "Scene.shift_list scrolls Kind.List paint-only within overscan, updates hit-tests, and resets on rebuild" {
+-    assert std.mem.size_of<ui.Style>() == 456u64
++    assert std.mem.size_of<ui.Style>() == 624u64
+     let s = ui.android.Surface.new<VListShiftMsg>(256u64, .Light)
+     let app = VListShiftApp {}
+     let shell = ui.FakeShell {}
+diff --git a/pkg/ui/android/android_tests.blood b/pkg/ui/android/android_tests.blood
+index 5a70a52..1ca04d5 100644
+--- a/pkg/ui/android/android_tests.blood
++++ b/pkg/ui/android/android_tests.blood
+@@ -150,8 +150,8 @@ priv fn find_rot_marker(fb: ui.engine.FrameBuffers) -> Option<(f32, f32)> {
+     .None
+ }
+ 
+-test "Android routes group_opacity subtrees through ROT card marker and keeps Style at 480 bytes" {
+-    assert std.mem.size_of<ui.Style>() == 480u64
++test "Android routes group_opacity subtrees through ROT card marker and keeps Style at 624 bytes" {
++    assert std.mem.size_of<ui.Style>() == 624u64
+     let app = DummyApp { clicks: 0u64 }
+     let s = ui.android.Surface.new<DummyMsg>(32u64, .Light)
+     s.inner.window.input_with(mut app, .Resize { width: 240.0, height: 240.0 }, group_opacity_draw, dummy_app_on)
+@@ -273,7 +273,7 @@ priv fn unpack_marker_key(q: ui.engine.QuadInst) -> u64 {
+ }
+ 
+ test "Android supports 4 disjoint card slots with 5th-slot, nested, and non-finite anchor fallbacks" {
+-    assert std.mem.size_of<ui.Style>() == 456u64
++    assert std.mem.size_of<ui.Style>() == 624u64
+     let app = DummyApp { clicks: 0u64 }
+     let s = ui.android.Surface.new<DummyMsg>(64u64, .Light)
+     s.inner.window.input_with(mut app, .Resize { width: 240.0, height: 320.0 }, multi_card_draw, dummy_app_on)
+@@ -3219,7 +3219,7 @@ priv fn padded_reader_draw(_s: DummyApp, mut v: ui.View<DummyMsg>) {
+ }
+ 
+ test "Android reader subtracts Style.pad only for Text nodes" {
+-    assert std.mem.size_of<ui.Style>() == 456u64
++    assert std.mem.size_of<ui.Style>() == 624u64
+     let s = ui.android.Surface.new<DummyMsg>(32u64, .Dark)
+     let app = DummyApp {}
+     let shell = ui.FakeShell {}
+@@ -3284,7 +3284,7 @@ test "Android reader subtracts Style.pad only for Text nodes" {
+ }
+ 
+ test "Android editor encodes hide_paint at bit 22 without shifting header or top_inset" {
+-    assert std.mem.size_of<ui.Style>() == 456u64
++    assert std.mem.size_of<ui.Style>() == 624u64
+     let hide_bit = 0x00400000u32
+ 
+     // Single-line field: default leaves bit 22 clear; hide_paint sets bit 22 and keeps clip and 96-byte header.
+@@ -3371,7 +3371,7 @@ impl ui.App<FieldPassMsg> for FieldPassApp {
+ }
+ 
+ test "editor tap constants, payload decode, and route ignore" {
+-    assert std.mem.size_of<ui.Style>() == 456u64
++    assert std.mem.size_of<ui.Style>() == 624u64
+     assert ui.android.EV_EDITOR_TAP == 271u32
+     assert ui.android.EV_EDITOR_TAP == ui.android.EV_EDITOR_DISMISS + 1u32
+     assert ui.android.EDITOR_TAP_LAST_VISIBLE_LINE == 1u32
+@@ -3488,7 +3488,7 @@ test "editor tap constants, payload decode, and route ignore" {
+ }
+ 
+ test "Android editor encodes ime_follow at bit 21 after top_inset" {
+-    assert std.mem.size_of<ui.Style>() == 456u64
++    assert std.mem.size_of<ui.Style>() == 624u64
+     let follow_bit = 0x00200000u32
+     assert ui.android.IME_FOLLOW_SCALE == 10000u32
+ 
+@@ -3636,7 +3636,7 @@ test "Android editor encodes ime_follow at bit 21 after top_inset" {
+ }
+ 
+ test "Android editor encodes bg_rgb at bit 20 after top_inset and ime_follow" {
+-    assert std.mem.size_of<ui.Style>() == 456u64
++    assert std.mem.size_of<ui.Style>() == 624u64
+     let bg_bit = 0x00100000u32
+ 
+     let s = ui.android.Surface.new<AndroidFieldMsg>(32u64, .Dark)
+diff --git a/pkg/ui/float_and_bar_tests.blood b/pkg/ui/float_and_bar_tests.blood
+new file mode 100644
+index 0000000..5096ab8
+--- /dev/null
++++ b/pkg/ui/float_and_bar_tests.blood
+@@ -0,0 +1,195 @@
++/// Floating boxes, scroll bars, hard shadows, inked images and focus that only shows its ring.
++namespace ui.float_and_bar_tests
++
++struct Page { long: bool = true, marked: Option<u64> = .None, menu: bool = true, above: bool = false, at: Option<(f32, f32)> = .None, clicks: u64 = 0 }
++
++const BAR: ui.ScrollBar = ui.ScrollBar { thumb: ui.Color.srgb(90u8, 90u8, 90u8, 1.0), thumb_hover: ui.Color.srgb(120u8, 120u8, 120u8, 1.0), track_hover: ui.Color.srgb(60u8, 60u8, 60u8, 1.0) }
++
++priv fn page_draw(s: Page, mut v: ui.View<u64>) {
++    v.stack("root", ui.Box { w: .Fill, h: .Fill }, |mut v| {
++        let bar = v.style(ui.Style { scroll_bar: .Some(BAR) })
++        v.scroll("list", ui.Box { w: ui.Sizing.Fixed { pt: 200.0 }, h: ui.Sizing.Fixed { pt: 100.0 }, style: bar }, |mut v| {
++            let row = v.style(ui.Style { bg: .Some(ui.Color.srgb(20u8, 20u8, 20u8, 1.0)) })
++            for i: u64 in 0..(if s.long { 10u64 } else { 2u64 }) {
++                let look = if s.marked == .Some(i) { v.style(ui.Style { reveal: true, ..v.lookup_style(row) }) } else { row }
++                v.row_ix(i, ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 40.0 }, style: look }, |_| {})
++                v.on_click(i + 1)
++            }
++        })
++        if s.menu {
++            let float = if s.at is .Some((dx, dy)) { ui.Float { dx, dy } } else { ui.Float { anchor: ui.key("root").child("list").index(1), gap: 4.0, above: s.above } }
++            let pop = v.style(ui.Style { overlay: true, float: .Some(float) })
++            v.col("menu", ui.Box { w: ui.Sizing.Fixed { pt: 60.0 }, h: ui.Sizing.Fixed { pt: 30.0 }, style: pop }, |_| {})
++        }
++    })
++}
++
++priv fn page_on(mut s: Page, move msg: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> {
++    s.clicks = msg
++    cmds
++}
++
++priv struct Rig { w: ui.Scene<u64>, page: Page, shell: ui.FakeShell }
++
++priv fn Rig.new(move page: Page) -> Rig {
++    let r = Rig { w: ui.Scene.open<u64>(64, 400.0, 160.0), page: move page, shell: ui.FakeShell {} }
++    r.step()
++    r
++}
++
++priv fn Rig.step(mut r: Rig) { let _ = r.w.step_with(r.page, mut r.shell, ui.OutlineText {}, page_draw) }
++
++priv fn Rig.send(mut r: Rig, ev: ui.Input) {
++    r.w.input_with(mut r.page, ev, page_draw, page_on)
++    r.step()
++}
++
++priv fn Rig.scrolled(r: Rig) -> f32 { r.w.scroll_of(ui.key("root").child("list")) }
++
++priv fn Rig.menu_at(r: Rig) -> ui.Rect {
++    for i in 0..r.w.slab.shown.id.len() {
++        if r.w.slab.shown.id[i] == ui.key("root").child("menu") { break r.w.slab.shown.presented[i] }
++    } else { ui.Rect.zero() }
++}
++
++test "a floating box sits below its anchor, follows it, and goes above when asked or out of room" {
++    let r = Rig.new(Page {})
++    assert r.menu_at() == ui.Rect.new(0.0, 84.0, 60.0, 30.0)
++    r.send(.Wheel { x: 10.0, y: 50.0, dy: 30.0 })
++    assert r.menu_at().y == 54.0
++    let above = Rig.new(Page { above: true })
++    assert above.menu_at().y == 6.0
++    let low = Rig { w: ui.Scene.open<u64>(64, 400.0, 100.0), page: Page {}, shell: ui.FakeShell {} }
++    low.step()
++    assert low.menu_at().y == 6.0
++}
++
++test "a floating box without an anchor goes to a point, but stays inside" {
++    let near = Rig.new(Page { at: .Some((50.0, 20.0)) })
++    assert near.menu_at() == ui.Rect.new(50.0, 20.0, 60.0, 30.0)
++    let far = Rig.new(Page { at: .Some((390.0, 150.0)) })
++    assert far.menu_at() == ui.Rect.new(340.0, 130.0, 60.0, 30.0)
++}
++
++test "a scroll bar shows only when the content is too long, and gets wider under the pointer" {
++    let short = Rig.new(Page { long: false, menu: false })
++    assert short.w.slab.shown.bars.len() == 0
++    let r = Rig.new(Page { menu: false })
++    assert r.w.slab.shown.bars.len() == 1
++    let b = r.w.slab.shown.bars[0]
++    assert b.track == ui.Rect.new(192.0, 2.0, 6.0, 96.0) && !b.wide && b.most == 300.0
++    assert b.thumb.h == 28.0 && b.thumb.y == 2.0
++    r.send(.Move { x: 195.0, y: 60.0 })
++    assert r.w.slab.shown.bars[0].wide && r.w.slab.shown.bars[0].track.w == 12.0
++    r.send(.Move { x: 100.0, y: 60.0 })
++    assert !r.w.slab.shown.bars[0].wide
++}
++
++test "a scroll bar can be dragged, jumps to a press beside its thumb, and keeps clicks from the rows" {
++    let r = Rig.new(Page { menu: false })
++    r.send(.Down { x: 195.0, y: 10.0 })
++    r.send(.Move { x: 300.0, y: 44.0 })
++    assert (r.scrolled() - 150.0).abs() < 0.01
++    r.send(.Move { x: 300.0, y: 500.0 })
++    assert r.scrolled() == 300.0
++    r.send(.Up { x: 300.0, y: 500.0 })
++    r.send(.Move { x: 100.0, y: 20.0 })
++    assert r.scrolled() == 300.0
++    r.send(.Down { x: 195.0, y: 50.0 })
++    assert (r.scrolled() - 150.0).abs() < 0.01
++    r.send(.Up { x: 195.0, y: 50.0 })
++    assert r.page.clicks == 0
++    r.send(.Down { x: 100.0, y: 5.0 })
++    r.send(.Up { x: 100.0, y: 5.0 })
++    assert r.page.clicks == 4
++}
++
++test "a marked row and one that Tab moves to are scrolled into view, once" {
++    let r = Rig.new(Page { menu: false, marked: .Some(5) })
++    assert r.scrolled() == 148.0
++    r.send(.Wheel { x: 10.0, y: 50.0, dy: -148.0 })
++    assert r.scrolled() == 0.0
++    r.page.marked = .Some(1)
++    r.w.invalidate()
++    r.step()
++    assert r.scrolled() == 0.0
++    r.page.marked = .None
++    r.w.invalidate()
++    r.step()
++    for _ in 0..4 { r.send(.Key { key: .Tab }) }
++    assert r.scrolled() == 68.0
++}
++
++priv fn hard_draw(_: u64, mut v: ui.View<u64>) {
++    let st = v.style(ui.Style {
++        bg: .Some(ui.Color.srgb(10u8, 10u8, 10u8, 1.0)), pressed_bg: .Some(ui.Color.srgb(0u8, 250u8, 0u8, 1.0)), focus_ring_only: true
++        offset_shadow: .Some(ui.OffsetShadow { dx: 2.0, dy: 2.0, color: ui.Color.srgb(250u8, 0u8, 0u8, 1.0), press: 1.0 })
++    })
++    v.button_styled("b", "Go", st, 1u64)
++}
++
++priv fn green(q: ui.engine.QuadInst) -> f32 { std.simd.f16x4.lane(q.fill, 1).to_f32() }
++
++priv fn ink_draw(_: u64, mut v: ui.View<u64>) {
++    let st = v.style(ui.Style { color: .Some(ui.Color.srgb(255u8, 0u8, 0u8, 1.0)) })
++    v.image_inked("i", ui.Size { w: 16.0, h: 16.0 }, ui.ImageId { raw: 1u32 }, st)
++}
++
++priv fn no_on(mut _: u64, move _: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> { cmds }
++
++test "a hard shadow is a quad of its own that shrinks while pressed, and focus alone can leave the colors" {
++    if std.os.target_os() != 0 { return }
++    let w = ui.Scene.open<u64>(16, 100.0, 60.0)
++    let shell = ui.FakeShell {}
++    let s = 0u64
++    let _ = w.step_with(s, mut shell, ui.OutlineText {}, hard_draw)
++    let fb = ui.engine.FrameBuffers.new()
++    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb)
++    assert fb.quads[0].kind == ui.engine.QUAD_OFFSET_SHADOW && fb.quads[1].kind == ui.engine.QUAD_RECT
++    assert std.simd.f32x4.lane(fb.quads[0].rect, 0) - std.simd.f32x4.lane(fb.quads[1].rect, 0) == 2.0
++    let rest = green(fb.quads[1])
++    w.input_with(mut s, .Key { key: .Tab }, hard_draw, no_on)
++    let _ = w.step_with(s, mut shell, ui.OutlineText {}, hard_draw)
++    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb)
++    let last = fb.quads.len() - 1
++    assert green(fb.quads[last]) == rest
++    w.input_with(mut s, .Down { x: 5.0, y: 5.0 }, hard_draw, no_on)
++    let _ = w.step_with(s, mut shell, ui.OutlineText {}, hard_draw)
++    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb)
++    let end = fb.quads.len() - 1
++    assert green(fb.quads[end]) > rest
++    assert fb.quads[end - 1].kind == ui.engine.QUAD_OFFSET_SHADOW && std.simd.f32x4.lane(fb.quads[end - 1].rect, 0) - std.simd.f32x4.lane(fb.quads[end].rect, 0) == 1.0
++}
++
++test "an inked image takes the text color of its style" {
++    let w = ui.Scene.open<u64>(16, 100.0, 60.0)
++    let shell = ui.FakeShell {}
++    let _ = w.step_with(0u64, mut shell, ui.OutlineText {}, ink_draw)
++    let fb = ui.engine.FrameBuffers.new()
++    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb)
++    assert fb.images.len() == 1 && std.simd.f16x4.lane(fb.images[0].tint, 0).to_f32() == 1.0 && std.simd.f16x4.lane(fb.images[0].tint, 1).to_f32() == 0.0
++}
++
++priv fn dialog_draw(_s: u64, mut v: ui.View<u64>) {
++    v.stack("root", ui.Box.fill()) { mut v =>
++        v.rect("backdrop", ui.Box.fill())
++        v.on_click(1)
++        v.decorative()
++        v.rect("yes", ui.Box.fixed(20.0, 20.0))
++        v.on_click(2)
++    }
++}
++
++test "the keyboard passes by what is only decorative, but the mouse can press it" {
++    let w = ui.Scene.open<u64>(16, 100.0, 60.0)
++    let shell = ui.FakeShell {}
++    let s = 0u64
++    let _ = w.step_with(s, mut shell, ui.OutlineText {}, dialog_draw)
++    for _ in 0..2 {
++        w.input_with(mut s, .Key { key: .Tab }, dialog_draw, |mut _s, move _msg, move cmds| cmds)
++        assert w.focused() == ui.key("root").child("yes")
++    }
++    w.input_with(mut s, .Down { x: 80.0, y: 50.0 }, dialog_draw, |mut s, move msg, move cmds| { s = msg; cmds })
++    w.input_with(mut s, .Up { x: 80.0, y: 50.0 }, dialog_draw, |mut s, move msg, move cmds| { s = msg; cmds })
++    assert s == 1
++}
+diff --git a/pkg/ui/gpu/abi.blood b/pkg/ui/gpu/abi.blood
+index 62b9b1a..02db1d4 100644
+--- a/pkg/ui/gpu/abi.blood
++++ b/pkg/ui/gpu/abi.blood
+@@ -41,6 +41,8 @@ pub const QUAD_GLOW: u32 = 4u32
+ pub const QUAD_GRADIENT: u32 = 5u32
+ /// An outline alone, `border.x` wide, from `fill` at the top to `second_ink` at the bottom (Linux).
+ pub const QUAD_EDGE: u32 = 6u32
++/// A box `shadow.xy` away from another of its size, which is cut out of it (Linux).
++pub const QUAD_OFFSET_SHADOW: u32 = 7u32
+ /// Base `QuadInst.kind` for user-registered per-material fragment pipelines (`1..=MAX_MATERIALS`).
+ pub const QUAD_MATERIAL_BASE: u32 = 64u32
+ /// Maximum custom per-material fragment pipeline slots (`1..=8`).
+@@ -565,6 +567,15 @@ pub fn quad(
+     }
+ }
+ 
++/// The hard shadow at `rect` of a box that is `dx` and `dy` before it.
++@budget(max_heap_allocs: 0)
++pub fn offset_shadow_quad(rect: ui.Rect, clip: ui.Rect, flags: u32, radius: f32, dx: f32, dy: f32, color: ui.Color, alpha_mul: f32) -> ui.engine.QuadInst {
++    ui.engine.QuadInst {
++        shadow: half4(half_signed(dx), half_signed(dy), 0.0, 0.0)
++        ..ui.engine.quad(rect, clip, QUAD_OFFSET_SHADOW, flags, radius, 0.0, color, ui.Color.clear(), 0.0, 0.0, 0.0, alpha_mul)
++    }
++}
++
+ /// A glass quad (`QUAD_GLASS` or `QUAD_GLASS_PILL`): `fill`, the rim's ink, and the additive rim
+ /// terms (`glow`, `prism`, `wash`) scaled by `alpha_mul` so fading a glass surface out does not
+ /// leave Fresnel glow, wash, or dispersion at full brightness (`sheen` and `corner` modulate
+@@ -832,6 +843,12 @@ pub fn image_inst(rect: ui.Rect, clip: ui.Rect, image: ui.ImageId, flags: u32, a
+     }
+ }
+ 
++/// The same image multiplied by `ink`, for white ones that stand for a shape.
++@budget(max_heap_allocs: 0)
++pub fn ImageInst.inked(im: ui.engine.ImageInst, ink: ui.Color, alpha: f32) -> ui.engine.ImageInst {
++    ui.engine.ImageInst { tint: premul(ink, alpha), ..im }
++}
++
+ /// Routes `im`'s clip through `FrameBuffers.clips[clip_ix]` (supporting rounded corners).
+ /// `NO_CLIP` clears the index bit and leaves `im.clip` inline; out-of-range indices fail closed.
+ @budget(max_heap_allocs: 0)
+diff --git a/pkg/ui/gpu/encode.blood b/pkg/ui/gpu/encode.blood
+index 24b689a..51d7d1f 100644
+--- a/pkg/ui/gpu/encode.blood
++++ b/pkg/ui/gpu/encode.blood
+@@ -25,7 +25,8 @@ fn paint_state(state: u8, focus_visible: bool) -> u8 {
+ /// `hover`; hovered uses `hover`; idle keeps `base`.
+ @inline
+ @budget(max_heap_allocs: 0)
+-priv fn pick_state_color(base: Option<ui.Color>, hover: Option<ui.Color>, pressed: Option<ui.Color>, state: u8) -> Option<ui.Color> {
++priv fn pick_state_color(base: Option<ui.Color>, hover: Option<ui.Color>, pressed: Option<ui.Color>, given: u8, ring_only: bool) -> Option<ui.Color> {
++    let state = if ring_only { given & (255u8 ^ ui.engine.FOCUS) } else { given }
+     let is_pressed = (state & (ui.engine.PRESS | ui.engine.FOCUS)) != 0u8
+     let is_hovered = (state & ui.engine.HOVER) != 0u8
+     if is_pressed {
+@@ -41,14 +42,14 @@ priv fn pick_state_color(base: Option<ui.Color>, hover: Option<ui.Color>, presse
+ @inline
+ @budget(max_heap_allocs: 0)
+ fn resolve_quad_border(st: ui.Style, state: u8 = 0u8) -> Option<ui.Color> {
+-    pick_state_color(st.border, st.hover_border, st.pressed_border, state)
++    pick_state_color(st.border, st.hover_border, st.pressed_border, state, st.focus_ring_only)
+ }
+ 
+ /// Resolves the Paint-only ink color for `st` in `state`.
+ @inline
+ @budget(max_heap_allocs: 0)
+ fn resolve_ink_color(st: ui.Style, state: u8 = 0u8) -> Option<ui.Color> {
+-    pick_state_color(st.color, st.hover_color, st.pressed_color, state)
++    pick_state_color(st.color, st.hover_color, st.pressed_color, state, st.focus_ring_only)
+ }
+ 
+ /// Resolves a flat, non-vibrant surface fill from `st` and interactive state.
+@@ -58,7 +59,7 @@ fn resolve_ink_color(st: ui.Style, state: u8 = 0u8) -> Option<ui.Color> {
+ /// and steps unstyled buttons across `ui.Theme` `bg` / `surface` / `border`.
+ @budget(max_heap_allocs: 0)
+ fn resolve_quad_fill(st: ui.Style, is_button: bool, state: u8, theme: ui.tokens.Theme) -> ui.Color {
+-    match pick_state_color(st.bg, st.hover_bg, st.pressed_bg, state) {
++    match pick_state_color(st.bg, st.hover_bg, st.pressed_bg, state, st.focus_ring_only) {
+         .Some(fc) => fc
+         .None => if !is_button {
+             ui.Color.clear()
+@@ -295,6 +296,13 @@ priv fn has_visible_shadow(st: ui.Style, alpha: f32) -> bool {
+     sblur_q > 0.01 && sa_q > 0.001
+ }
+ 
++/// Whether `Style.offset_shadow` takes a quad of its own.
++@inline
++@budget(max_heap_allocs: 0)
++priv fn has_offset_shadow(st: ui.Style) -> bool {
++    std.os.target_os() == 0 && !st.vibrancy && st.offset_shadow is .Some(o) && o.color.a > 0.0 && (o.dx != 0.0 || o.dy != 0.0)
++}
++
+ /// True when a gradient needs a separate clear-fill rect to cast its drop shadow.
+ @inline
+ @budget(max_heap_allocs: 0)
+@@ -319,9 +327,10 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
+         }
+         if i < shown.style.len() && (has_gradient_border(shown.style[i]) || fading_border(shown.style[i]) is .Some(_)) { grad_borders += 1 }
+         if i < shown.style.len() && has_gradient_shadow(shown.style[i]) { grad_shadows += 1 }
++        if i < shown.style.len() && has_offset_shadow(shown.style[i]) { grad_shadows += 1 }
+     }
+     // +2 for active/fading focus rings, +MAX_CARDS for optional rotation/stretch card markers.
+-    ui.engine.grow_vec(mut fb.quads, shown.id.len() + grad_borders + grad_shadows + decl.paints.len() + shown.field_paints.len() + 2u64 + MAX_CARDS)
++    ui.engine.grow_vec(mut fb.quads, shown.id.len() + grad_borders + grad_shadows + decl.paints.len() + shown.field_paints.len() + shown.bars.len() * 2 + 2u64 + MAX_CARDS)
+     ui.engine.grow_vec(mut fb.live_targets, decl.live_boxes.len())
+     let gt_from = shown.ghost_texts_from.to_u64()
+     let gi_from = shown.ghost_icons_from.to_u64()
+@@ -525,6 +534,9 @@ fn quad_reach(st: ui.Style, focus: bool) -> f32 {
+             + std.num.max<f32>(dy, dy.to_f16().to_f32()) + 2.0
+         if shadow > pad { pad = shadow }
+     }
++    if has_offset_shadow(st) && st.offset_shadow is .Some(o) {
++        pad = std.num.max<f32>(pad, std.num.max<f32>(half_signed(o.dx).abs(), half_signed(o.dy).abs()) + 1.5)
++    }
+     pad + ui.nonneg_f32(st.border_w)
+ }
+ 
+@@ -584,6 +596,7 @@ priv struct DrawBands {
+     focus_end: u64 = 0u64
+     focus_fade_end: u64 = 0u64
+     mark_cur: u64 = 0u64
++    bar_cur: u64 = 0u64
+ }
+ 
+ /// Magic tag in `TextRun.clip` lane 0 of a zero-size, transparent locale marker run
+@@ -866,7 +879,7 @@ priv fn emit_tris_before(shown: ui.engine.Shown, limit_node: u64, mut bands: Dra
+ 
+ /// Emits one live or ghost `ImageInst` for `shown` row `node`, returning its draw band if visible.
+ @inline
+-priv fn emit_image(shown: ui.engine.Shown, node: u64, image: ui.ImageId,
++priv fn emit_image(shown: ui.engine.Shown, theme: ui.tokens.Theme, node: u64, image: ui.ImageId, inked: bool,
+     mut bands: DrawBands, mut fb: FrameBuffers) -> Option<u32> {
+     let clip = safe_clip(shown.clip[node])
+     if !touches_clip(shown.presented[node], clip, 0.0) { return .None }
+@@ -880,14 +893,19 @@ priv fn emit_image(shown: ui.engine.Shown, node: u64, image: ui.ImageId,
+     }
+     let flags: u32 = (if overlay { ui.engine.QUAD_OVERLAY } else { 0 })
+         | (band << ui.engine.IMAGE_DRAW_BAND_SHIFT)
+-    let inst = ui.engine.image_inst(at, clip, image, flags, alpha)
++    let plain = ui.engine.image_inst(at, clip, image, flags, alpha)
++    let inst = if inked {
++        let state = paint_state(shown.state[node], shown.focus_visible)
++        let ink = resolve_ink_color(shown.style[node], state) ?? theme_palette(theme).text
++        plain.inked(ink, alpha)
++    } else { plain }
+     fb.images.push(apply_image_clip(inst, clip, shown.clip_radii_at(node), mut fb))
+     .Some(band)
+ }
+ 
+ @inline
+ @budget(max_heap_allocs: 0)
+-priv fn emit_images_before(decl: ui.engine.Decl, shown: ui.engine.Shown, limit_node: u64,
++priv fn emit_images_before(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens.Theme, limit_node: u64,
+     mut bands: DrawBands, mut fb: FrameBuffers, mut trace: ui.BandTrace) {
+     let n = shown.presented.len()
+     while bands.img_cur < decl.images.len() {
+@@ -897,7 +915,7 @@ priv fn emit_images_before(decl: ui.engine.Decl, shown: ui.engine.Shown, limit_n
+         if node >= limit_node { break }
+         bands.img_cur += 1u64
+         if node < n && !im.image.is_none() {
+-            if emit_image(shown, node, im.image, mut bands, mut fb) is .Some(band) {
++            if emit_image(shown, theme, node, im.image, im.inked, mut bands, mut fb) is .Some(band) {
+                 if ui.trace_active(trace) { ui.trace_img(mut trace, idx, band) }
+             }
+         }
+@@ -961,10 +979,45 @@ priv fn surface_reach(st: ui.Style, at: ui.Rect, alpha: f32, focus: FocusRing, b
+                 reach = ui.Rect.new(rx0, ry0, rw, rh)
+             }
+         }
++        if has_offset_shadow(st) && st.offset_shadow is .Some(o) {
++            let (dx, dy) = (half_signed(o.dx), half_signed(o.dy))
++            let x0 = std.num.min<f32>(reach.x, at.x + dx)
++            let y0 = std.num.min<f32>(reach.y, at.y + dy)
++            reach = ui.Rect.new(x0, y0, std.num.max<f32>(reach.right(), at.right() + dx) - x0, std.num.max<f32>(reach.bottom(), at.bottom() + dy) - y0)
++        }
+     }
+     reach
+ }
+ 
++/// `v`, up to `by` closer to zero.
++@inline
++@budget(max_heap_allocs: 0)
++priv fn closer(v: f32, by: f32) -> f32 {
++    if v > 0.0 { ui.nonneg_f32(v - by) } else { 0.0 - ui.nonneg_f32(0.0 - v - by) }
++}
++
++/// Draws the scroll bars of the containers that end at or before `limit`, over their content.
++@budget(max_heap_allocs: 0)
++priv fn emit_bars_before(shown: ui.engine.Shown, limit: u64, mut bands: DrawBands, mut fb: FrameBuffers) {
++    while bands.bar_cur < shown.bars.len() {
++        let b = shown.bars[bands.bar_cur]
++        if b.end.to_u64() > limit { break }
++        bands.bar_cur += 1u64
++        let i = b.node.to_u64()
++        let .Some(look) = shown.style[i].scroll_bar else { continue }
++        let (clip, clip_r, alpha, overlay) = (safe_clip(shown.clip[i]), shown.clip_radii_at(i), shown.alpha[i], shown.style[i].overlay)
++        if !(alpha > 0.0) || !touches_clip(b.track, clip, 0.0) { continue }
++        let clear = ui.Color.clear()
++        if b.wide {
++            let flags = quad_band_flags(mut bands, overlay, b.track, clip, true)
++            fb.quads.push(apply_quad_clip(ui.engine.quad(b.track, clip, ui.engine.QUAD_RECT, flags, look.radius, 0.0, look.track_hover, clear, 0.0, 0.0, 0.0, alpha), clip, clip_r, mut fb))
++        }
++        let flags = quad_band_flags(mut bands, overlay, b.thumb, clip, true)
++        let fill = if b.wide { look.thumb_hover } else { look.thumb }
++        fb.quads.push(apply_quad_clip(ui.engine.quad(b.thumb, clip, ui.engine.QUAD_RECT, flags, look.radius, 0.0, fill, clear, 0.0, 0.0, 0.0, alpha), clip, clip_r, mut fb))
++    }
++}
++
+ /// A live binding needs a body even when its initial fill is clear.
+ /// The body always follows the optional keyboard focus ring.
+ @inline
+@@ -987,7 +1040,7 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
+     let fill = clear
+     if !vibrancy && shown.style[i].gradient is .None {
+         fill = resolve_quad_fill(shown.style[i], is_btn, state, theme)
+-        if !(frost > 0.0) && !keep_clear && !is_glass && !(fill.a > 0.0) && !(border_w > 0.0) && !(shadow_alpha > 0.0) {
++        if !(frost > 0.0) && !keep_clear && !is_glass && !(fill.a > 0.0) && !(border_w > 0.0) && !(shadow_alpha > 0.0) && !has_offset_shadow(shown.style[i]) {
+             has_body = false
+             if !draw_focus { return false }
+         }
+@@ -1012,6 +1065,16 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
+         fb.quads.push(apply_quad_clip(fq2, clip, clip_r, mut fb))
+     }
+     if !has_body { return false }
++    if has_offset_shadow(shown.style[i]) && shown.style[i].offset_shadow is .Some(o) {
++        let press = if (state & ui.engine.PRESS) != 0u8 { ui.nonneg_f32(o.press) } else { 0.0 }
++        let (dx, dy) = (closer(half_signed(o.dx), press), closer(half_signed(o.dy), press))
++        if dx != 0.0 || dy != 0.0 {
++            let sat = ui.Rect.new(at.x + dx, at.y + dy, at.w, at.h)
++            let sq = ui.engine.offset_shadow_quad(sat, clip, flags, eff_radius, dx, dy, o.color, alpha)
++            let sq2 = if asym { sq.with_radii(eff_radii[0], eff_radii[1], eff_radii[2], eff_radii[3]) } else { sq }
++            fb.quads.push(apply_quad_clip(sq2, clip, clip_r, mut fb))
++        }
++    }
+     if !vibrancy && (frost > 0.0 || is_glass) {
+         fb.glass_layers |= if overlay { 2u8 } else { 1u8 }
+     }
+@@ -1229,7 +1292,7 @@ priv fn emit_icons_before(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: u
+                     continue
+                 }
+                 let before = fb.images.len()
+-                if emit_image(shown, node, im.image, mut bands, mut fb) is .Some(_) {
++                if emit_image(shown, theme, node, im.image, im.inked, mut bands, mut fb) is .Some(_) {
+                     if fb.ghost_images_from == fb.ghost_images_end {
+                         fb.ghost_images_from = before
+                     }
+@@ -1317,10 +1380,15 @@ priv fn emit_sidecars_before(decl: ui.engine.Decl, shown: ui.engine.Shown, theme
+             let nd = shown.lives[bands.ov_stroke_cur].node.to_u64()
+             if nd < next { next = nd }
+         }
++        if bands.bar_cur < shown.bars.len() && shown.bars[bands.bar_cur].end.to_u64() <= std.num.min<u64>(next, limit_node) {
++            let end = shown.bars[bands.bar_cur].end.to_u64()
++            emit_bars_before(shown, end, mut bands, mut fb)
++            continue
++        }
+         if next >= limit_node { break }
+         let step = next + 1u64
+         emit_tris_before(shown, step, mut bands, mut fb)
+-        emit_images_before(decl, shown, step, mut bands, mut fb, mut trace)
++        emit_images_before(decl, shown, theme, step, mut bands, mut fb, mut trace)
+         emit_strokes_before(shown, step, mut bands, mut fb)
+         emit_icons_before(decl, shown, theme, gctx, step, mut bands, mut fb, mut trace)
+     }
+diff --git a/pkg/ui/linux/shaders.wgsl.inc b/pkg/ui/linux/shaders.wgsl.inc
+index 09f614c..13ec49b 100644
+--- a/pkg/ui/linux/shaders.wgsl.inc
++++ b/pkg/ui/linux/shaders.wgsl.inc
+@@ -396,6 +396,15 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
+         if (edge.a <= 0.0005) { discard; }
+         return edge;
+     }
++    // The hard shadow of a box at shadow.xy before it (kind 7), without the part under that box.
++    if (q.kind == 7u) {
++        let bp = p + f16x4(q.shadow).xy;
++        let bd = sdf_rrect(bp, half_sz, quad_corner_radius(bp, r4), (q.flags & 1u) != 0u);
++        let cut = clamp(0.5 - bd / (2.0 * aa), 0.0, 1.0);
++        let hard = fill * (fill_cov * (1.0 - cut) * clip_cov);
++        if (hard.a <= 0.0005) { discard; }
++        return hard;
++    }
+     // 1. Wallace analytical Gaussian box shadow (exterior only; box covers its own shadow).
+     var out_col = vec4<f32>(0.0);
+     let shadow = f16x4(q.shadow);
+diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
+index c832d66..964bccc 100644
+--- a/pkg/ui/linux_shell_tests.blood
++++ b/pkg/ui/linux_shell_tests.blood
+@@ -8166,7 +8166,7 @@ test "Linux windows that blend in sRGB mix colors as CSS does, keep shadows out
+ #include <webgpu/webgpu.h>
+ #include "pkg/ui/linux/wgpu_linux.c"
+ 
+-enum { W = 96, H = 64, EDGE = 6, OVERLAY = 4, FROST = 16 };
++enum { W = 96, H = 64, EDGE = 6, OFFSET_SHADOW = 7, OVERLAY = 4, FROST = 16 };
+ static uint8_t px[W * H * 4];
+ static int at(int x, int y, int c) { return px[(y * W + x) * 4 + c]; }
+ static bool near(int a, int b) { return abs(a - b) <= 2; }
+@@ -8204,6 +8204,14 @@ int main(void) {
+     assert(at(18, 4, 1) < 24 && near(at(18, 32, 1), 129) && at(18, 60, 1) > 230);
+     assert(near(at(77, 32, 1), at(18, 32, 1)) && near(at(48, 32, 1), at(4, 32, 1)));
+ 
++    // A black shadow 6 right and down of a clear box: only the part beside the box shows.
++    QuadInst hard[2] = {
++        { .rect = { 0, 0, W, H }, .fill = { 1, 1, 1, 1 } },
++        { .rect = { 22, 22, 32, 32 }, .fill = { 0, 0, 0, 1 }, .shadow = { 6, 6, 0, 0 }, .kind = OFFSET_SHADOW },
++    };
++    frame(g, hard, 2);
++    assert(at(32, 32, 1) == 255 && at(51, 40, 1) == 0 && at(40, 51, 1) == 0 && at(60, 40, 1) == 255);
++
+     // The same red behind three panels: as it is, gray, and livelier.
+     QuadInst q[4] = { { .rect = { 0, 0, W, H }, .fill = { half, (_Float16)0.1f, (_Float16)0.1f, 1 } } };
+     const _Float16 lively[3] = { 1, (_Float16)0.001f, (_Float16)1.6f };
+diff --git a/pkg/ui/phase0_contract_tests.blood b/pkg/ui/phase0_contract_tests.blood
+index cd8ac13..f3003fd 100644
+--- a/pkg/ui/phase0_contract_tests.blood
++++ b/pkg/ui/phase0_contract_tests.blood
+@@ -613,5 +613,5 @@ test "phase0: core struct sizes remain pinned" {
+     assert std.mem.size_of<ui.Capabilities>() == 8u64
+     assert std.mem.size_of<ui.ImeCursor>() == 32u64
+     assert std.mem.size_of<ui.LayoutLintConfig>() == 64u64
+-    assert std.mem.size_of<ui.Style>() == 480u64
++    assert std.mem.size_of<ui.Style>() == 624u64
+ }
+diff --git a/pkg/ui/routing/ephemera.blood b/pkg/ui/routing/ephemera.blood
+index 508923f..9114a0f 100644
+--- a/pkg/ui/routing/ephemera.blood
++++ b/pkg/ui/routing/ephemera.blood
+@@ -204,6 +204,14 @@ pub struct Ephemera {
+     cancel_ime: bool = false
+     scroll: Vec<ui.engine.ScrollAt>
+     scroll_cap: u64
++    /// The scroll container whose bar is under the pointer.
++    bar_hover: ui.Id = ui.Id { bits: 0u64 }
++    /// The scroll bar being dragged, and how far down its thumb the pointer holds it.
++    bar_grip: Option<(ui.Id, f32)> = .None
++    /// The node scrolled into view last, which happens once.
++    revealed: ui.Id = ui.Id { bits: 0u64 }
++    /// Whether Tab moved the focus since the last frame.
++    tabbed: bool = false
+     scroll_clock: u64
+     /// Preallocated scratch index for multi-stretch `fit_scrolls` (sized to
+     /// `table_size(scroll_cap)`, or empty with 0 slots when `scroll_cap == 0`). Holds
+@@ -819,6 +827,40 @@ pub fn Ephemera.fit_scrolls(mut e: ui.engine.Ephemera, decl: ui.engine.Decl, lai
+     changed
+ }
+ 
++/// Scrolls the containers around the node with `Style.reveal`, or around what Tab moved the
++/// focus to, just far enough to show it. Once each, so that it can be scrolled away again.
++@budget(max_heap_allocs: 0)
++fn Ephemera.reveal(mut e: ui.engine.Ephemera, decl: ui.engine.Decl, laid: ui.engine.Laid, t_ns: u64) -> bool {
++    let id = if e.tabbed { e.focus } else { ui.Id.none() }
++    if decl.has_reveal { for i in 0..decl.len() { if decl.styles[decl.style[i].to_u64()].reveal { id = decl.id[i] } } }
++    if !e.tabbed && id == e.revealed { return false }
++    e.tabbed = false
++    e.revealed = id
++    if id.is_none() { return false }
++    let .Some(node) = decl.find(id) else { return false }
++    let row = laid.target[node.to_u64()]
++    let y = row.y
++    let moved = false
++    let cur = decl.parent[node.to_u64()]
++    while cur != ui.NO_NODE {
++        let i = cur.to_u64()
++        if decl.kind[i] is .Scroll {
++            let view = laid.target[i]
++            let height = scroll_viewport_h(decl, i, view)
++            let most = ui.nonneg_f32(content_h_laid(decl, i, laid.target) - height)
++            let at = e.scroll_at(decl.id[i], t_ns).x
++            let margin = std.num.min<f32>(8.0, 0.5 * ui.nonneg_f32(height - row.h))
++            let top = y - view.y - 0.5 * ui.nonneg_f32(view.h - height) - margin
++            let bottom = top + row.h + 2.0 * margin
++            let to = if row.h >= height || top < at { top } else if bottom > at + height { bottom - height } else { at }
++            if to != at && e.scroll_by(decl.id[i], to - at, most, t_ns) { moved = true }
++            y -= e.scroll_at(decl.id[i], t_ns).x
++        }
++        cur = decl.parent[i]
++    }
++    moved
++}
++
+ priv fn sanitize_scale_factor(v: f32) -> f32 {
+     if !std.f32.is_finite(v) { return 1.0 }
+     if v < 0.0 { return 0.0 }
+diff --git a/pkg/ui/routing/overscroll_tests.blood b/pkg/ui/routing/overscroll_tests.blood
+index e667592..0d4bd39 100644
+--- a/pkg/ui/routing/overscroll_tests.blood
++++ b/pkg/ui/routing/overscroll_tests.blood
+@@ -823,7 +823,7 @@ priv fn outset_draw(s: OutsetApp, mut v: ui.View<u64>) {
+ }
+ 
+ test "overscroll: stretch outset expands span and card stretch_rect while keeping clip and Style size" {
+-    assert std.mem.size_of<ui.Style>() == 480u64
++    assert std.mem.size_of<ui.Style>() == 624u64
+     let app = OutsetApp {}
+     let w = ui.Scene.open<u64>(128, 200.0, 400.0)
+     let sh = ui.FakeShell {}
+diff --git a/pkg/ui/routing/projection.blood b/pkg/ui/routing/projection.blood
+index a6d56b7..c71175b 100644
+--- a/pkg/ui/routing/projection.blood
++++ b/pkg/ui/routing/projection.blood
+@@ -471,6 +471,78 @@ priv fn yields_to_rotation(picks: RotationPicks, from: u64, to: u64, card_count:
+     card_count + after >= MAX_CARDS
+ }
+ 
++/// Where a box as large as `r` goes for `f`, from the nodes already placed in `shown`.
++@budget(max_heap_allocs: 0)
++priv fn float_rect(shown: Shown, f: ui.Float, r: ui.Rect) -> Option<ui.Rect> {
++    if shown.presented.len() == 0 { return .None }
++    let root = shown.presented[0]
++    let found = for i in 0..shown.presented.len() {
++        if shown.id[i] == f.anchor { break Option.Some(shown.presented[i]) }
++    } else { Option<ui.Rect>.None }
++    let (x, y) = if f.anchor.is_none() { (root.x + f.dx, root.y + f.dy) } else {
++        let a = found?
++        let below = a.bottom() + f.gap
++        let over = a.y - f.gap - r.h
++        (if f.to_end { a.right() - r.w } else { a.x }, if over >= root.y && (f.above || below + r.h > root.bottom()) { over } else { below })
++    }
++    .Some(ui.Rect {
++        x: std.num.max<f32>(root.x, std.num.min<f32>(x, root.right() - r.w))
++        y: std.num.max<f32>(root.y, std.num.min<f32>(y, root.bottom() - r.h))
++        ..r
++    })
++}
++
++/// Containers past this many go without a bar.
++pub const MAX_BARS: u64 = 32u64
++
++/// The scroll bar of one container as it is drawn. `end` is the first node behind its content.
++@derive(Copy)
++pub struct BarAt { node: u32, end: u32, id: ui.Id, track: ui.Rect, thumb: ui.Rect, most: f32, wide: bool }
++
++/// Whether the pointer at `x`, `y` is on the bar, with the space to the edge of the container.
++@budget(max_heap_allocs: 0)
++fn BarAt.holds(b: BarAt, x: f32, y: f32, inset: f32) -> bool {
++    x >= b.track.x && x <= b.track.right() + inset && y >= b.track.y - inset && y <= b.track.bottom() + inset
++}
++
++/// The offset that puts the top of the thumb at `top`.
++@budget(max_heap_allocs: 0)
++fn BarAt.offset_at(b: BarAt, top: f32) -> f32 {
++    let room = b.track.h - b.thumb.h
++    if !(room > 0.0) || !std.f32.is_finite(top) { return 0.0 }
++    ui.engine.clamp((top - b.track.y) / room * b.most, b.most)
++}
++
++/// The bars of all containers with more content than room, inner containers first.
++@budget(max_heap_allocs: 0)
++priv fn collect_bars(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemera, t_ns: u64, mut shown: ui.engine.Shown) {
++    for i in 0..decl.len() {
++        if !(decl.kind[i] is .Scroll) { continue }
++        if shown.bars.len() == MAX_BARS { break }
++        let .Some(look) = shown.style[i].scroll_bar else { continue }
++        let (id, at) = (decl.id[i], shown.presented[i])
++        let (height, extent) = (scroll_viewport_h(decl, i, laid.target[i]), content_h_laid(decl, i, laid.target))
++        let most = ui.nonneg_f32(extent - height)
++        let track_h = at.h - 2.0 * look.inset
++        if !(height > 0.0) || !(most > 0.5) || !(track_h > look.min_thumb) { continue }
++        let held = eph.bar_grip is .Some((grip, _)) && grip == id
++        let wide = held || (eph.bar_grip is .None && eph.bar_hover == id)
++        let w = if wide { look.width_hover } else { look.width }
++        let track = ui.Rect.new(at.right() - look.inset - w, at.y + look.inset, w, track_h)
++        let thumb_h = std.num.max<f32>(look.min_thumb, track_h * height / extent)
++        let scrolled = ui.engine.clamp(eph.scroll_at(id, t_ns).x / most, 1.0)
++        let thumb = ui.Rect.new(track.x, track.y + (track_h - thumb_h) * scrolled, w, thumb_h)
++        let bar = BarAt { node: i.to_u32(), end: decl.end[i], id, track, thumb, most, wide }
++        shown.bars.push(bar)
++        let k = shown.bars.len() - 1
++        while k > 0 && shown.bars[k - 1].end >= bar.end {
++            shown.bars[k] = shown.bars[k - 1]
++            k -= 1
++        }
++        shown.bars[k] = bar
++    }
++}
++
+ /// Phase 3 seals Shown for both the scheduler and synchronous live resize.
+ /// Projection, accessibility and native encoding only borrow the sealed result.
+ /// What this frame shows at its present time `t_ns`. Reads `decl`, `laid`, `eph` and
+@@ -752,6 +824,12 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
+             r.y = p_child_ay + (r.y - p_child_ay) * p_child_sy
+             parent_scale_y *= p_child_sy
+         }
++        if shown.style[i].float is .Some(f) && float_rect(shown, f, r) is .Some(to) {
++            r.x = to.x + dx
++            r.y = to.y + dy
++            p_clip = ui.Rect.zero()
++            p_clip_radii = [0.0, 0.0, 0.0, 0.0]
++        }
+         if shown.rotation_supported && shown.card_len.to_u64() < MAX_CARDS {
+             let angle = shown.style[i].rotation
+             if tracked { angle = motion.value(id, .Rotation, angle, t_ns).x }
+@@ -902,6 +980,7 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
+                     shown.fade_images.push(FadeImage {
+                         node: i.to_u32(),
+                         image,
++                        inked: decl.images[fade_img_ix].inked,
+                         stamp: fade_img_stamp,
+                     })
+                 }
+@@ -917,6 +996,7 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
+     paint_live(decl, t_ns, mut shown)
+     collect_surfaces(decl, mut shown)
+     resolve_tris(decl, mut shown)
++    collect_bars(decl, laid, eph, t_ns, mut shown)
+     shown.cancel_ime = eph.cancel_ime
+     // Sweep retires completed tracks after presentation. Observe each
+     // completion now: another animation can keep the window busy indefinitely.
+diff --git a/pkg/ui/routing/routes.blood b/pkg/ui/routing/routes.blood
+index 41471b7..89182c6 100644
+--- a/pkg/ui/routing/routes.blood
++++ b/pkg/ui/routing/routes.blood
+@@ -322,6 +322,22 @@ fn add_region(mut r: Routing, overlay: bool, area: ui.authority.Region) {
+     if overlay { r.overlays.push(area) } else { r.scratch.rows.push(area) }
+ }
+ 
++/// Whether `View.decorative` marks the node. The keyboard passes those by, such as the backdrop of a
++/// dialog, which closes it when clicked.
++@budget(max_heap_allocs: 0)
++priv fn is_decorative(d: Decl, node: u32) -> bool {
++    let (lo, hi) = (0u64, d.marks.len())
++    while lo < hi {
++        let mid = (lo + hi) / 2
++        if d.marks[mid].node < node { lo = mid + 1 } else { hi = mid }
++    }
++    while lo < d.marks.len() && d.marks[lo].node == node {
++        if d.marks[lo].decorative { return true }
++        lo += 1
++    }
++    false
++}
++
+ fn push_region(mut r: Routing, h: Hit, m: Membership, decl: Decl, laid: Laid, shown: Shown,
+     fields: [FieldBinding], stops: [ui.authority.GlyphStop], mut slide: u64) {
+     let rect = h.at
+@@ -362,7 +378,7 @@ fn push_region(mut r: Routing, h: Hit, m: Membership, decl: Decl, laid: Laid, sh
+     if target.window != r.window { return }
+     let lane: ui.authority.Lane = if h.kind is .Scroll { .Scroll } else { .Control }
+     add_region(mut r, h.overlay, ui.authority.Region { lane, target: .Some(target), ..area })
+-    if h.kind is .Button && target.action != Action.Secondary.to_u32() { r.staged.tabs.push(target) }
++    if h.kind is .Button && !is_decorative(decl, h.node) && target.action != Action.Secondary.to_u32() { r.staged.tabs.push(target) }
+     if h.kind is .Scroll {
+         r.staged.scrolls.push(laid_scroll_range(decl, laid, h.node.to_u64(), h.id))
+     } else if target.action == Action.Field.to_u32() {
+diff --git a/pkg/ui/routing/scale_xy_tests.blood b/pkg/ui/routing/scale_xy_tests.blood
+index 0cc0502..c87406e 100644
+--- a/pkg/ui/routing/scale_xy_tests.blood
++++ b/pkg/ui/routing/scale_xy_tests.blood
+@@ -31,7 +31,7 @@ priv fn near(a: f32, b: f32) -> bool {
+ }
+ 
+ test "scale_xy: keeps ui.Style at 456 bytes and scales X independently" {
+-    assert std.mem.size_of<ui.Style>() == 480u64
++    assert std.mem.size_of<ui.Style>() == 624u64
+     let app = BoxApp {}
+     let w = ui.Scene.open<u64>(64, 400.0, 800.0)
+     let sh = ui.FakeShell {}
+diff --git a/pkg/ui/slab/motion.blood b/pkg/ui/slab/motion.blood
+index 2edfbcb..8ebc899 100644
+--- a/pkg/ui/slab/motion.blood
++++ b/pkg/ui/slab/motion.blood
+@@ -976,6 +976,7 @@ priv fn copy_ghost_payload(
+         shown.fade_images.push(FadeImage {
+             node: dst_node,
+             image: im.image,
++            inked: im.inked,
+             stamp: im.stamp,
+         })
+         return ix
+diff --git a/pkg/ui/slab/slab.blood b/pkg/ui/slab/slab.blood
+index a7efbd6..a204618 100644
+--- a/pkg/ui/slab/slab.blood
++++ b/pkg/ui/slab/slab.blood
+@@ -183,6 +183,7 @@ pub fn Decl.intern_style(mut d: Decl, node: u32, s: ui.Style) -> u32 {
+     let slot = d.styles.len().to_u32()
+     d.styles.push(s)
+     if s.overlay { d.has_overlay = true }
++    if s.reveal { d.has_reveal = true }
+     d.palette.buckets[b] = StyleBucket { gen: d.palette.gen, slot }
+     d.palette.tail_node = node
+     d.palette.tail_bucket = b
+@@ -264,6 +265,8 @@ pub struct Decl {
+     /// Conservative latch: `true` once any `Style` with `overlay == true` is interned since `clear`.
+     /// Private-tail truncation never clears it; `Decl.clear` resets it to `false`.
+     has_overlay: bool = false
++    /// The same for `Style.reveal`.
++    has_reveal: bool = false
+     /// Duration scale for the Android keyboard-focus state-layer fade (`<= 0` snaps).
+     pub focus_fade_scale: f32 = 1.0
+     /// Nodes whose fixed axes participate in placement springs, in declaration order.
+@@ -275,7 +278,7 @@ pub struct Decl {
+ 
+ /// Node `node` shows uploaded image `image`, stretched over its rect.
+ @derive(Eq, Copy)
+-pub struct ImageAt { node: u32, image: ui.ImageId }
++pub struct ImageAt { node: u32, image: ui.ImageId, inked: bool = false }
+ 
+ /// Node `node` carries shared tag `tag`: the node that takes the tag next grows out of its rect.
+ @derive(Eq, Copy)
+@@ -452,6 +455,7 @@ pub fn Decl.clear(mut d: ui.engine.Decl) {
+     d.keys.clear()
+     d.has_routes = false
+     d.has_overlay = false
++    d.has_reveal = false
+     d.focus_fade_scale = 1.0
+     d.sprung.clear()
+     d.owner_gen.clear()
+@@ -577,6 +581,7 @@ priv fn next_image_stamp() -> u64 {
+ priv struct FadeImage {
+     priv node: u32 = ui.NO_NODE
+     priv image: ui.ImageId = ui.ImageId { raw: 0 }
++    priv inked: bool = false
+     /// `next_image_stamp()` when this image was last live; preserved across ghost carries so
+     /// `ShellCore.encode` skips slots released or replaced after the snapshot.
+     priv stamp: u64 = 0
+@@ -697,6 +702,8 @@ pub struct Shown {
+     live: Vec<ui.engine.StrokeInst>
+     lives: Vec<ui.canvas.Rec>
+     surfaces: Vec<ui.engine.SurfacePlacement> = []
++    /// The scroll bars of this frame, in the order their containers end.
++    bars: Vec<ui.engine.BarAt> = []
+     /// Resolved triangles in each owning node's local coordinates (base-before-overlay), shifted by
+     /// `shown.presented[node]` during `encode_gpu`.
+     tris: Vec<ui.engine.TriInst> = []
+@@ -784,6 +791,7 @@ pub fn Shown.new(cap: u64) -> ui.engine.Shown {
+         live: Vec.new<ui.engine.StrokeInst>()
+         lives: Vec.new<ui.canvas.Rec>()
+         surfaces: Vec.with_capacity<ui.engine.SurfacePlacement>(base.surfaces)
++        bars: Vec.with_capacity<ui.engine.BarAt>(ui.engine.MAX_BARS)
+         tris: Vec.new<ui.engine.TriInst>()
+         tri_nodes: Vec.new<u32>()
+         field_slides: Vec.with_capacity<ui.engine.TextSlide>(sub_cap(cap, 8u64, cap))
+@@ -903,6 +911,7 @@ pub fn Shown.clear(mut s: ui.engine.Shown) {
+     s.clip_slot_radii.clear()
+     s.live.clear()
+     s.lives.clear()
++    s.bars.clear()
+     s.surfaces.clear()
+     s.tris.clear()
+     s.tri_nodes.clear()
+diff --git a/pkg/ui/slab_motion_tests.blood b/pkg/ui/slab_motion_tests.blood
+index 710af43..cd605a3 100644
+--- a/pkg/ui/slab_motion_tests.blood
++++ b/pkg/ui/slab_motion_tests.blood
+@@ -1899,7 +1899,7 @@ priv fn inherit_exit_on(mut s: InheritExitApp, move msg: InheritExitMsg, move cm
+ }
+ 
+ test "fade_exit descendants inherit parent exit transition without changing prev.style.transition" {
+-    assert std.mem.size_of<ui.Style>() == 456u64
++    assert std.mem.size_of<ui.Style>() == 624u64
+     let ms: u64 = 1_000_000u64
+     let sh = ui.FakeShell {}
+     let panel = ui.key("root").child("panel")
+diff --git a/pkg/ui/slab_tests.blood b/pkg/ui/slab_tests.blood
+index c4dc499..d2718f2 100644
+--- a/pkg/ui/slab_tests.blood
++++ b/pkg/ui/slab_tests.blood
+@@ -1422,7 +1422,7 @@ test "Style.with_* chains preserve base immutability, Insets.unset, literal equa
+     let san_nan = v.lookup_style(v.style(ui.Style { hover_opacity: .Some(nan_bits), pressed_opacity: .Some(nan_bits) }))
+     assert san_nan.hover_opacity == .Some(0.0) && san_nan.pressed_opacity == .Some(0.0)
+     assert v.style(ui.Style {}).is_none()
+-    assert std.mem.size_of<ui.Style>() == 480u64 && std.mem.size_of<ui.StyleId>() == 4u64
++    assert std.mem.size_of<ui.Style>() == 624u64 && std.mem.size_of<ui.StyleId>() == 4u64
+ }
+ 
+ test "OpacityWindow maps presence opacity, guards degenerate bounds, and interns distinct StyleIds" {
+diff --git a/pkg/ui/step.blood b/pkg/ui/step.blood
+index 5984c24..ad4bc03 100644
+--- a/pkg/ui/step.blood
++++ b/pkg/ui/step.blood
+@@ -1510,6 +1510,7 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
+     }
+     w.surfaces_dirty = false
+     if paint {
++        if w.eph.reveal(w.slab.v.decl, w.slab.laid, w.now_ns) { w.scroll_moved = true }
+         if w.eph.advance_stretches(w.now_ns) { w.scroll_moved = true }
+         let projects_paint = S.projects_paint()
+         let quiescent_same_pose = hover_only
+@@ -2425,6 +2426,9 @@ priv fn clear_ancestor_walk(mut d: InputDriver) {
+ /// abort or quit).
+ priv fn release_stashed_cancel<Msg>(mut w: ui.Scene<Msg>) -> ui.engine.FrameKind {
+     w.eph.drag = .None
++    let on_bar = w.eph.bar_grip is .Some(_) || !w.eph.bar_hover.is_none()
++    w.eph.bar_grip = .None
++    w.eph.bar_hover = ui.Id.none()
+     let released = w.eph.press_to(ui.Id.none())
+     let left = w.eph.hover_to(ui.Id.none())
+     let flushed = flush_deferred_selection(mut w)
+@@ -2437,7 +2441,7 @@ priv fn release_stashed_cancel<Msg>(mut w: ui.Scene<Msg>) -> ui.engine.FrameKind
+     if left && ui.scene_reads_hover(w) {
+         ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+     } else {
+-        ui.paint_if(released || left || flushed || unstretched)
++        ui.paint_if(released || left || flushed || unstretched || on_bar)
+     }
+ }
+ 
+@@ -4271,6 +4275,7 @@ priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mo
+             let target = tab_focus(w, mods.shift)
+             let moved = focus_button(mut w.eph, target)
+             let field_moved = ui.engine.place_field_focus(mut w, target)
++            w.eph.tabbed = true
+             (paint_if(moved || field_moved), .Done)
+         }
+         ui.KeyIn.Enter | ui.KeyIn.Space => {
+@@ -4787,6 +4792,48 @@ fn input_tick_need<Msg>(w: ui.Scene<Msg>) -> ui.engine.FrameKind {
+     else { paint_if(moving(w)) }
+ }
+ 
++/// The scroll container whose bar is at `x`, `y`, unless something covers it.
++@budget(max_heap_allocs: 0)
++fn bar_id_at<Msg>(w: ui.Scene<Msg>, x: f32, y: f32) -> ui.Id {
++    if w.slab.shown.bars.len() == 0 { return ui.Id.none() }
++    for b in w.slab.shown.bars {
++        let inset = if w.slab.shown.style[b.node.to_u64()].scroll_bar is .Some(look) { look.inset } else { 0.0 }
++        if !b.holds(x, y, inset) { continue }
++        if w.scroll_range_below(x, y, w.pointer_routes_len()) is .Some((s, _)) && s.key == b.id.bits { return b.id }
++    }
++    ui.Id.none()
++}
++
++/// Scrolls so that the thumb of `id`'s bar starts at `top`.
++@budget(max_heap_allocs: 0)
++fn drag_bar<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, top: f32) -> bool {
++    let found = for b in w.slab.shown.bars {
++        if b.id == id { break Option.Some(b) }
++    } else { Option<ui.engine.BarAt>.None }
++    let .Some(b) = found else { return false }
++    let by = b.offset_at(top) - w.eph.scroll_at(id, w.now_ns).x
++    let moved = w.eph.scroll_by(id, by, b.most, w.now_ns)
++    if moved { w.scroll_moved = true }
++    moved
++}
++
++/// Holds the scroll bar at `x`, `y`. A press beside the thumb brings its middle there first.
++@budget(max_heap_allocs: 0)
++fn grab_bar<Msg>(mut w: ui.Scene<Msg>, x: f32, y: f32) -> bool {
++    let id = bar_id_at(w, x, y)
++    if id.is_none() { return false }
++    let found = for b in w.slab.shown.bars {
++        if b.id == id { break Option.Some(b.thumb) }
++    } else { Option<ui.Rect>.None }
++    let .Some(thumb) = found else { return false }
++    let on_thumb = y >= thumb.y && y <= thumb.bottom()
++    let grab = if on_thumb { y - thumb.y } else { thumb.h / 2.0 }
++    w.eph.bar_hover = id
++    w.eph.bar_grip = .Some((id, grab))
++    if !on_thumb { let _ = drag_bar(mut w, id, y - grab) }
++    true
++}
++
+ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> InputPlan<Msg> {
+     let prev_hover_only = w.hover_only_paint
+     let was_idle = w.pending is ui.engine.FrameKind.Idle
+@@ -4798,6 +4845,11 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
+             let prev_y = w.eph.pointer_y
+             w.eph.pointer_x = x
+             w.eph.pointer_y = y
++            if w.eph.bar_grip is .Some(_) {
++                w.eph.bar_grip = .None
++                w.eph.bar_hover = bar_id_at(w, x, y)
++                return .Ready { need: .Paint, action: .Done }
++            }
+             let held = w.eph.grip
+             let active_drag = w.eph.drag
+             w.eph.drag = .None
+@@ -4844,15 +4896,21 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
+             }
+             w.eph.pointer_x = x
+             w.eph.pointer_y = y
+-            let moved = w.eph.hover_to(pick_hover_id(w, x, y))
++            if w.eph.bar_grip is .Some((id, grab)) {
++                return .Ready { need: paint_if(drag_bar(mut w, id, y - grab)), action: .Done }
++            }
++            let bar = if w.eph.drag is .None { bar_id_at(w, x, y) } else { ui.Id.none() }
++            let bar_moved = bar != w.eph.bar_hover
++            w.eph.bar_hover = bar
++            let moved = w.eph.hover_to(if bar.is_none() { pick_hover_id(w, x, y) } else { ui.Id.none() })
+             let hover_need = if moved && scene_reads_hover(w) {
+                 ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
+             } else {
+                 let already_hover_paint = w.pending is ui.engine.FrameKind.Paint && prev_hover_only
+-                if already_hover_paint || (moved && was_idle) {
++                if !bar_moved && (already_hover_paint || (moved && was_idle)) {
+                     w.hover_only_paint = true
+                 }
+-                paint_if(moved)
++                paint_if(moved || bar_moved)
+             }
+             if w.eph.drag is .Some(dg) {
+                 if ui.engine.drag_grip_live(w.authority, w.members, dg) {
+@@ -4879,6 +4937,11 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
+             let prev_y = w.eph.pointer_y
+             w.eph.pointer_x = x
+             w.eph.pointer_y = y
++            if prev_drag is .None && grab_bar(mut w, x, y) {
++                w.eph.grip = .None
++                w.eph.grip_serial = serial
++                return .Ready { need: .Paint, action: .Done }
++            }
+             let picked = w.pick(.Control, x, y)
+             let id = if picked is .Some(p) { ui.Id { bits: p.target.owner.key } } else { ui.Id.none() }
+             let keep = ui.engine.prior_field_sel(w, id)
+diff --git a/pkg/ui/style.blood b/pkg/ui/style.blood
+index 04be821..8bfe5ef 100644
+--- a/pkg/ui/style.blood
++++ b/pkg/ui/style.blood
+@@ -249,6 +249,40 @@ pub enum Overscroll {
+     Stretch
+ }
+ 
++/// A copy of a box in one color, `dx` and `dy` away from it. It isn't drawn under the box, as in
++/// CSS. While the box is pressed it is `press` points closer.
++@derive(Eq, Copy, Hash)
++pub struct OffsetShadow { dx: f32, dy: f32, color: ui.Color, press: f32 = 0.0 }
++
++/// Where a floating box goes: `gap` below the node `anchor`, starting at its left edge, or ending
++/// at its right one with `to_end`. It goes above when there is no room below, or with `above`.
++/// Without an anchor it goes to `dx`, `dy` in the root node, such as a menu at the pointer. It stays
++/// inside the root node, and is not clipped by the containers around it. Declare it after `anchor`.
++@derive(Eq, Copy, Hash)
++pub struct Float {
++    anchor: ui.Id = ui.Id { bits: 0u64 }
++    gap: f32 = 4.0
++    to_end: bool = false
++    above: bool = false
++    dx: f32 = 0.0
++    dy: f32 = 0.0
++}
++
++/// How the scroll bar of a `Scroll` container looks. It lies over the content, gets wider under the
++/// pointer and can be dragged. It hides when everything fits.
++@derive(Eq, Copy, Hash)
++pub struct ScrollBar {
++    thumb: ui.Color
++    thumb_hover: ui.Color
++    track_hover: ui.Color
++    width: f32 = 6.0
++    width_hover: f32 = 12.0
++    /// Space to the edge of the container.
++    inset: f32 = 2.0
++    radius: f32 = 3.0
++    min_thumb: f32 = 28.0
++}
++
+ /// Visual, padding, clip, motion, and typography style of a declared node; `Decl.styles[0]` is `Style.plain()`.
+ @derive(Eq, Hash, Copy)
+ pub struct Style {
+@@ -303,6 +337,14 @@ pub struct Style {
+     shadow_blur: f32 = 0.0
+     shadow_dy: f32 = 0.0
+     shadow_alpha: f32 = 0.0
++    /// A hard shadow in a color of its own, beside the soft one. Linux only.
++    offset_shadow: Option<ui.OffsetShadow> = Option.None
++    /// Keyboard focus only draws its ring, and leaves the colors as if at rest.
++    focus_ring_only: bool = false
++    /// Places an `overlay` box at another node instead of where the layout put it.
++    float: Option<ui.Float> = Option.None
++    /// A scroll bar over the right edge of a `Scroll` container. Linux only.
++    scroll_bar: Option<ui.ScrollBar> = Option.None
+     /// Uniform presentation scale for this node and its children. Layout stays at natural size.
+     /// The anchor is a fraction of the node's bounds, measured from the physical top left.
+     scale: f32 = 1.0
+@@ -365,6 +407,9 @@ pub struct Style {
+     /// once `scroll_y > 0.001`). Applies only to `Scroll` containers (not `List`) and shares the
+     /// scene's cached offscreen card slots (yielding to active rotations when overlapping or full) when supported.
+     pub scroll_fade_top: u8 = 0u8
++    /// Scrolls the containers around this node just far enough to show it, once when it gets this
++    /// flag. For the marked row of a list whose keyboard focus is elsewhere. One node at a time.
++    pub reveal: bool = false
+     /// Composite this node and its non-empty subtree through the host's cached offscreen card pass
+     /// when its effective alpha is in `(0.001, 0.999)` and (this node is an `overlay` or has no
+     /// `overlay` descendants), so overlapping children fade as one layer instead of double-blending.
+diff --git a/pkg/ui/view.blood b/pkg/ui/view.blood
+index 58a3bda..e1024bb 100644
+--- a/pkg/ui/view.blood
++++ b/pkg/ui/view.blood
+@@ -3181,6 +3181,13 @@ pub fn View.image_styled<Msg>(mut v: ui.View<Msg>, key: str, size: ui.Size, imag
+     v.decl.images.push(ui.engine.ImageAt { node, image })
+ }
+ 
++/// The opacity of `image`, painted in the text color of `style`, including its hovered and pressed
++/// ones: an icon that follows the text beside it.
++pub fn View.image_inked<Msg>(mut v: ui.View<Msg>, key: str, size: ui.Size, image: ui.ImageId, style: ui.StyleId) {
++    let node = put_styled(mut v, key, ui.engine.Kind.Spacer, ui.Sizing.Fixed { pt: size.w }, ui.Sizing.Fixed { pt: size.h }, 0.0, Option<u32>.None, "", style)
++    v.decl.images.push(ui.engine.ImageAt { node, image, inked: true })
++}
++
+ /// A native subview placeholder slot (`WKWebView`, `NSView`, etc.) sized like a leaf. Phase 3
+ /// resolves its rect, corner radii, clip, visibility, and overlay layer into `Shown.surfaces`
+ /// and emits accessibility role `Role.Embed`.
+diff --git a/pkg/ui/window/live_box.blood b/pkg/ui/window/live_box.blood
+index 9a6d4e3..68d072a 100644
+--- a/pkg/ui/window/live_box.blood
++++ b/pkg/ui/window/live_box.blood
+@@ -30,7 +30,7 @@ fn live_bindings_ok(d: ui.engine.Decl, s: ui.engine.Shown) -> bool {
+         if i < next || i >= d.len() || i >= s.id.len() || item.node >= s.exiting_from { return false }
+         if d.id[i] != s.id[i] || d.kind[i] != s.kind[i] || !ui.engine.live_group(s.kind[i]) { return false }
+         let st = s.style[i]
+-        if st.vibrancy || st.gradient is .Some(_) || is_glass_style(st) || st.frost != 0.0 || st.border_end is .Some(_) {
++        if st.vibrancy || st.gradient is .Some(_) || is_glass_style(st) || st.frost != 0.0 || st.border_end is .Some(_) || st.offset_shadow is .Some(_) {
+             return false
+         }
+         if !ui.paint_bounds_ok(s.presented[i]) || !ui.paint_bounds_ok(s.clip[i]) || !(s.alpha[i] >= 0.0 && s.alpha[i] <= 1.0) {
+-- 
+2.98.0
+

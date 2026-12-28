@@ -1,0 +1,30 @@
+/// Colors for people, and none for scripts.
+namespace bx.cli
+
+@derive(Copy)
+struct Ink { on: bool }
+
+/// Whether colors are wanted where `fd` leads to.
+fn ink_for(fd: i32) -> Ink needs { std.sys.Env, std.sys.Stdio } {
+    Ink { on: std.sys.Stdio.is_tty(fd) && std.sys.Env.var_non_empty("NO_COLOR") is .None && std.sys.Env.var("TERM") != .Some("dumb") }
+}
+
+priv fn Ink.paint(i: Ink, code: str, text: str) -> str { if i.on { "\x1b[${code}m$text\x1b[0m" } else { text.clone() } }
+fn Ink.bold(i: Ink, text: str) -> str { i.paint("1", text) }
+fn Ink.dim(i: Ink, text: str) -> str { i.paint("2", text) }
+fn Ink.red(i: Ink, text: str) -> str { i.paint("31", text) }
+fn Ink.green(i: Ink, text: str) -> str { i.paint("32", text) }
+fn Ink.yellow(i: Ink, text: str) -> str { i.paint("33", text) }
+fn Ink.cyan(i: Ink, text: str) -> str { i.paint("36", text) }
+
+/// Fills up with spaces. Longer text stays as it is.
+fn pad(text: str, width: u64) -> str {
+    let out = text.clone()
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    while n < width {
+        out.push(" ")
+        n += 1
+    }
+    out
+}

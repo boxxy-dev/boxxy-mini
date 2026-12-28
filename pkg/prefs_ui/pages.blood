@@ -1,0 +1,290 @@
+/// The pages as data: their groups and rows with the text they are found by. So the search looks at
+/// what a page really shows, and hides the rest.
+namespace bx.prefs_ui
+
+pub struct Group {
+    pub title: str = ""
+    pub detail: str = ""
+    pub rows: Vec<Row>
+    /// What the folder button beside the title does, and its name.
+    pub folder: Option<(Event, str)> = .None
+    /// The same for the button of the store.
+    pub store: Option<(Event, str)> = .None
+}
+
+pub struct Row {
+    pub title: str
+    pub detail: str = ""
+    /// More words to find it by.
+    pub words: str = ""
+    pub kind: Kind
+}
+
+/// What a row has at its end. The ones without a value draw a part of the settings of their own.
+pub enum Kind {
+    Turn { on: bool, event: Event }
+    Button { label: str, danger: bool, event: Event }
+    /// The whole row is a button.
+    Open { icon: bx.icons.Icon, event: Event }
+    Plain
+    Stepper { value: str, what: Number }
+    Segments(Vec<Part>)
+    Image
+    Opacity
+    Scheme
+    Quick
+    Shape
+    CursorColor
+    Trigger
+    Accent
+    /// A theme, by its place in `Prefs.all_themes`.
+    Theme(u64)
+    NoThemes
+    KeysFile
+    Shortcut(bx.keys.Action)
+    Command
+    Regex
+}
+
+/// One of a few choices.
+pub struct Part { pub label: str, pub on: bool, pub event: Event }
+
+/// Terminal palettes that many people like.
+const QUICK: [str; 6] = ["Catppuccin Mocha", "Catppuccin Latte", "Tokyo Night", "Gruvbox Dark", "Dracula", "Nord"]
+
+fn Prefs.title(p: Prefs, page: Page) -> str {
+    match page {
+        .Terminal => "Terminal", .Themes => "Themes", .Integrations => "Desktop Integrations", .Shortcuts => "Shortcuts", .Advanced => "Advanced", .About => "About"
+        .Extra(i) => p.extra[i.to_u64()].title.clone()
+    }
+}
+
+/// The space between the groups of a page.
+fn Page.gap(p: Page) -> f32 { match p { .Integrations | .Advanced => 14.0, .Shortcuts => 18.0, _ => 22.0 } }
+
+/// The official themes, then those of the user.
+fn Prefs.all_themes(p: Prefs) -> Vec<bx.theme.Theme> {
+    let out = [bx.theme.boxxy_dark(), bx.theme.boxxy_light()].to_vec()
+    for t in p.themes { out.push(t.clone()) }
+    out
+}
+
+fn words_of(typed: str) -> Vec<str> { [w.clone() for w in std.text.lower(typed).split_whitespace()] }
+
+/// Whether a row has all of the words, in any order. The titles of its page and group count too.
+priv fn Row.has(r: Row, page: str, group: str, words: [str]) -> bool {
+    let text = std.text.lower("$page $group ${r.title} ${r.detail} ${r.words}")
+    if r.kind is .Segments(parts) { for part in parts { text.push(" ${std.text.lower(part.label)}") } }
+    words.all({ w => text.contains(w) })
+}
+
+priv fn keep(groups: [Group], page: str, words: [str]) -> Vec<Group> {
+    let out: Vec<Group> = []
+    for g in groups {
+        let rows = [r.clone() for r in g.rows if r.has(page, g.title, words)]
+        if !rows.is_empty() { out.push(Group { rows, ..g.clone() }) }
+    }
+    out
+}
+
+fn Prefs.is_searching(p: Prefs) -> bool { !p.search.text.value.trim().is_empty() }
+
+/// What the page that shows has for the search.
+fn Prefs.groups(p: Prefs) -> Vec<Group> {
+    let all = p.contents(p.page)
+    if p.is_searching() { return keep(all, p.title(p.page), words_of(p.search.text.value)) }
+    let filter = words_of(p.filter.text.value)
+    if p.page != .Shortcuts || filter.is_empty() { all } else { keep(all[1..], "", filter) }
+}
+
+/// Finds the pages for the search, and goes to the first when the one that shows has nothing.
+fn Prefs.find(mut p: Prefs) {
+    let words = words_of(p.search.text.value)
+    if words.is_empty() {
+        p.hits = p.pages()
+        return
+    }
+    p.recorder = .None
+    p.hits = [page for page in p.pages() if !keep(p.contents(page), p.title(page), words).is_empty()]
+    if !p.hits.is_empty() && !p.hits.contains(p.page) { p.page = p.hits[0] }
+}
+
+fn Prefs.contents(p: Prefs, page: Page) -> Vec<Group> {
+    match page {
+        .Terminal => p.terminal_page()
+        .Themes => p.themes_page()
+        .Integrations => [Group { title: "File Manager", rows: [
+            turn(p.settings.nautilus_integration, .Nautilus, "Nautilus \"Open in ${p.product.short_name}\" Extension", "Add \"Open With ${p.product.short_name}\" to the right-click context menu in Files (requires nautilus-python).", "context menu open with")
+        ] }]
+        .Shortcuts => p.shortcuts_page()
+        .Advanced => p.advanced_page()
+        .About => p.about_page()
+        .Extra(i) => p.extra[i.to_u64()].groups.clone()
+    }
+}
+
+priv fn turn(on: bool, which: Switch, title: str, detail: str, words: str = "") -> Row {
+    Row { title: title.clone(), detail: detail.clone(), words: words.clone(), kind: .Turn { on, event: .Flip(which) } }
+}
+
+priv fn button(title: str, detail: str, label: str, move event: Event, words: str = "", danger: bool = false) -> Row {
+    Row { title: title.clone(), detail: detail.clone(), words: words.clone(), kind: .Button { label: label.clone(), danger, event: move event } }
+}
+
+priv fn stepper(title: str, detail: str, value: str, what: Number, words: str) -> Row {
+    Row { title: title.clone(), detail: detail.clone(), words: words.clone(), kind: .Stepper { value: value.clone(), what } }
+}
+
+/// A factor such as `1.25`.
+priv fn hundredths(x: f64) -> str {
+    let n = std.f64.round(x * 100.0).to_u64()
+    let rest = n % 100
+    "${n / 100}.${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+/// The last part of a path.
+priv fn file_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn Prefs.terminal_page(p: Prefs) -> Vec<Group> {
+    let s = p.settings
+    let image = if s.background_image_path is .Some(path) { file_name(path) } else { "No background image selected" }
+    [
+        Group { title: "Appearance", rows: [
+            button("Font", "Family and size", "${s.font_name} ${s.font_size}", .OpenFonts, "typeface text monospace")
+            Row { title: "Background Image", detail: image, words: "wallpaper picture photo", kind: .Image }
+            Row { title: "Background Tint", detail: "Mix theme color over the background", words: "opacity transparency transparent translucent", kind: .Opacity }
+            turn(s.frosted_glass, .Glass, "Frosted Glass", "Blur content behind translucent terminal (requires GNOME 51+ or Wayland blur)", "transparency translucency")
+            turn(s.colored_tabs, .ColoredTabs, "New Tab in Random Color", "Assign a random color to new terminal tabs automatically", "colored tabs auto colour")
+        ] }
+        Group { title: "Terminal Colors", detail: "Applies to terminal panes, independently of your ${p.product.short_name} theme.", rows: [
+            Row { title: "Color Scheme", detail: s.palette.clone(), words: "ansi palette theme terminal colors", kind: .Scheme }
+            Row { title: "", words: "theme palette ${std.text.join(QUICK.to_vec(), " ")}", kind: .Quick }
+        ] }
+        Group { title: "Terminal", rows: [
+            stepper("Padding", "px", "${s.padding}", .Padding, "margin inset")
+            stepper("Line Spacing", "", hundredths(s.cell_height_scale), .LineSpacing, "cell height row")
+            stepper("Column Spacing", "", hundredths(s.cell_width_scale), .ColumnSpacing, "cell width letter")
+            turn(s.preserve_working_dir, .KeepFolder, "Preserve Working Directory", "New tabs open in the active tab's directory", "cwd folder path")
+        ] }
+        Group { title: "Cursor", rows: [
+            Row { title: "Shape", words: "cursor block beam underline caret", kind: .Shape }
+            Row { title: "Custom Color", words: "cursor color colour caret", kind: .CursorColor }
+            turn(s.cursor_blinking, .Blinking, "Blinking Cursor", "Cursor fades in and out when focused.", "caret flashing")
+            turn(s.mouse_autohide, .HideMouse, "Hide Mouse When Typing", "Hide the mouse pointer while typing and restore it on movement", "cursor pointer autohide")
+        ] }
+        Group { title: "Layout", rows: [
+            turn(s.enable_progress_bar, .Progress, "Show Progress Bars", "Show a visual progress bar for OSC 9;4 sequences (e.g. flatpak, cargo)", "osc 9 4 taskbar")
+            turn(s.hide_scrollbars, .HideScrollbars, "Hide Scrollbars", "Do not show vertical scrollbars in terminal panes", "scroll bar")
+            turn(s.invert_scroll, .InvertScroll, "Invert Scroll Direction", "Reverse the direction of mouse wheel scrolling", "natural scrolling wheel")
+            turn(s.dim_inactive_panes, .DimPanes, "Dim Inactive Panes", "Dim inactive terminal splits slightly", "splits unfocused tint fade")
+            Row {
+                title: "Display Move Handle", detail: "Always shows the top drag handle on hover, Split Panes shows it only when split, Never hides it."
+                words: "handler drag bar rearrange move splits"
+                kind: .Segments([Part { label: name.clone(), on: s.pane_move_handle == when, event: .Handle(when) } for (when, name) in HANDLES])
+            }
+            turn(s.smart_tab_naming, .SmartNames, "Smart Tab Naming", "Show concise directory or command names in tabs", "basename title rename")
+            turn(s.hide_headerbar, .HideHeader, "Hide Header Bar", "Maximize terminal space; reach tabs and the sidebar from the right-click menu or with shortcuts", "headerbar headerbarless headerless chromeless titlebar minimal zen")
+        ] }
+        Group { title: "Previews", detail: "Ensure your CLI tools (like eza or ls) use --hyperlink=auto for the best experience with path copying and image previews.", rows: [
+            Row { title: "Image Previews", detail: "When to display a small preview popup for image hyperlinks.", words: "picture thumbnail popup osc 8", kind: .Trigger }
+            stepper("Maximum Width", "px", "${s.preview_max_width}", .PreviewWidth, "image preview popup size")
+            stepper("Maximum Height", "px", "${s.preview_max_height}", .PreviewHeight, "image preview popup size")
+        ] }
+    ]
+}
+
+priv const HANDLES: [(bx.settings.MoveHandle, str); 3] = [(.Always, "Always"), (.SplitPanesOnly, "Split Panes"), (.Never, "Never")]
+priv const STYLES: [(bx.settings.InterfaceStyle, str); 4] = [(.Theme, "From Theme"), (.Tactile, "Tactile"), (.Soft, "Soft"), (.Glass, "Glass")]
+
+priv fn Prefs.themes_page(p: Prefs) -> Vec<Group> {
+    let s = p.settings
+    let all = p.all_themes()
+    let official = [Row { title: all[i].name.clone(), detail: all[i].description.clone(), words: if all[i].dark { "Dark" } else { "Light" }, kind: .Theme(i) } for i in 0..2]
+    let (dark, light) = p.pair()
+    official.push(turn(s.follow_system_scheme, .FollowSystem, "Follow System Dark/Light", "Automatically switch between ${dark.name} and ${light.name}", "automatic light dark mode"))
+    let own = [Row { title: all[i].name.clone(), detail: about_theme(all[i]), words: all[i].version.clone() ?? "Local", kind: .Theme(i) } for i in 2..all.len()]
+    if own.is_empty() { own.push(Row { title: "No community themes installed", detail: "Browse the store or open the themes folder", kind: .NoThemes }) }
+    let base = p.base_theme()
+    let accent = if p.own_accent() is .Some(c) { "Custom (${c.hex()})" } else { "${base.name} default (${base.colors.accent.hex()})" }
+    [
+        Group { title: "Boxxy Official Themes", detail: "Boxxy's own playful themes, with tactile, soft or glass controls.", rows: official }
+        Group { rows: [Row {
+            title: "Style", detail: "Tactile has ink outlines and hard shadows. Soft has thin outlines and gentle shadows. Glass lets what is behind shine through."
+            words: "borders shadows flat look appearance blur transparent translucent"
+            kind: .Segments([Part { label: name.clone(), on: s.interface_style == style, event: .Style(style) } for (style, name) in STYLES])
+        }] }
+        Group { title: "Accent Color", detail: "Override the highlight color for active buttons, switches, and sidebar pills.", rows: [Row { title: "Accent Color", detail: accent, kind: .Accent }] }
+        Group { title: "Community Themes", detail: "Themes of your own or from others, in your configuration directory.", rows: own, folder: .Some((.Want(.OpenThemes), "Open Themes Folder")), store: .Some((.Want(.BrowseStore), "Browse Store…")) }
+        Group { rows: [Row { title: "Terminal Color Scheme", detail: "Terminal panes have their own colors. Pick them in Terminal preferences.", words: "ansi palette", kind: .Open { icon: .Right, event: .Show(.Terminal) } }] }
+    ]
+}
+
+priv fn about_theme(t: bx.theme.Theme) -> str {
+    let by = if t.author.is_empty() { "" } else { "by ${t.author}" }
+    if t.description.trim().is_empty() { by } else if by.is_empty() { t.description.trim().clone() } else { "${t.description.trim()} · $by" }
+}
+
+priv fn Prefs.shortcuts_page(p: Prefs) -> Vec<Group> {
+    let out: Vec<Group> = [Group { rows: [Row {
+        title: "Custom Keybindings File", detail: "Stored in keybindings.toml for easy dotfile sharing and manual editing", words: "Edit File Reset All defaults", kind: .KeysFile
+    }] }]
+    for category in [bx.keys.Category.General, .Terminal, .SplitPanes, .Tabs] {
+        let rows = [p.shortcut_row(s) for s in p.keymap.specs if s.category == category]
+        if !rows.is_empty() { out.push(Group { title: category.title(), rows }) }
+    }
+    out
+}
+
+priv fn Prefs.shortcut_row(p: Prefs, s: bx.keys.Spec) -> Row {
+    let statuses = p.keymap.statuses(s.action)
+    let words = "keybinding keyboard hotkey ${s.id} ${s.keywords} ${std.text.join([plain_name(st.chord) for st in statuses], " ")}"
+    if statuses.is_empty() { words.push(" unbound") }
+    if p.keymap.is_customized(s.action) { words.push(" custom modified") }
+    if statuses.any({ st => st.loser_to is .Some(_) }) || !p.keymap.costs(s.action).is_empty() { words.push(" override conflict") }
+    Row { title: s.title.clone(), words, kind: .Shortcut(s.action) }
+}
+
+priv fn Prefs.advanced_page(p: Prefs) -> Vec<Group> {
+    let s = p.settings
+    [
+        Group { title: "Shell", rows: [
+            turn(s.login_shell, .LoginShell, "Login Shell", "Spawn terminal as a login shell.")
+            Row { title: "Run a custom command", words: "shell", kind: .Command }
+        ] }
+        Group { title: "Diagnostics", rows: [turn(s.show_vte_grid, .Grid, "Show Terminal Cell Grid Overlay", "Draw grid lines representing terminal cells.", "vte lines")] }
+        Group { title: "Terminal Interaction", detail: "What counts as a file path for Ctrl+Click.", rows: [
+            Row { title: "File Path Regex", words: "ctrl+click pattern", kind: .Regex }
+            button("Reset to Default", "", "Reset", .ResetRegex, "regex pattern")
+        ] }
+        Group { title: "Config", rows: [
+            button("Open Config Folder", "Manage settings and configuration directly", "Open Folder", .Want(.OpenConfig), "directory")
+            button("Reset Everything", "Deletes all settings and configuration.", "Reset", .AskEverything, "destructive", true)
+        ] }
+    ]
+}
+
+/// The version with how it was installed.
+fn Product.label(p: Product) -> str { if p.channel.is_empty() { p.version.clone() } else { "${p.version} (${p.channel})" } }
+
+priv fn Prefs.about_page(p: Prefs) -> Vec<Group> {
+    let a = p.product
+    let rows: Vec<Row> = [Row { title: "Version", detail: a.label(), words: "commit git hash", kind: .Open { icon: .EditCopy, event: .Want(.Copy(a.version.clone())) } }]
+    if !a.developer.is_empty() { rows.push(Row { title: "Developer", detail: a.developer.clone(), words: "author", kind: .Plain }) }
+    if !a.license.is_empty() { rows.push(Row { title: "License", detail: a.license.clone(), kind: .Plain }) }
+    for (title, address, words) in [("Website", a.website.clone(), ""), ("Changelogs", a.changes.clone(), "changelog whats new"), ("Report an Issue", a.issues.clone(), "bug github")] {
+        if !address.is_empty() { rows.push(Row { title: title.clone(), detail: address.clone(), words: words.clone(), kind: .Open { icon: .ExternalLink, event: .Want(.OpenAddress(address.clone())) } }) }
+    }
+    let usage = [turn(p.settings.enable_telemetry, .UsageData, "Anonymous Usage Data", "One message per start with a random ID, your system, shell, desktop and theme style. Never your name, paths or what you type.", "privacy metrics analytics statistics")].to_vec()
+    if !a.numbers.is_empty() { usage.push(Row { title: "View Live Statistics", detail: a.numbers.clone(), words: "privacy metrics", kind: .Open { icon: .ExternalLink, event: .Want(.OpenAddress(a.numbers.clone())) } }) }
+    [
+        Group { rows }
+        Group { title: "Telemetry", detail: "Shows how many people use ${a.short_name}, and where it has to work well.", rows: usage }
+        Group { title: "Asset Updates", detail: "Keep the themes that you installed from the store up to date.", rows: [
+            turn(p.settings.enable_asset_update_checks, .AssetChecks, "Automatic Asset Update Checks", "Show a message when installed themes from the store have updates.", "notification")
+            button("Check for Asset Updates", "Review and install the updates of your themes.", "Check Now…", .Want(.CheckAssets), "store")
+        ] }
+    ]
+}

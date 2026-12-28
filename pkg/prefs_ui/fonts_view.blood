@@ -1,0 +1,77 @@
+/// Draws the font chooser.
+namespace bx.prefs_ui
+
+priv const CHOOSER: ui.Size = ui.Size { w: 460.0, h: 580.0 }
+priv const FONT_ROW: f32 = 38.0
+priv const PREVIEW: f32 = 64.0
+priv const PX_PER_PT: f32 = 1.3333334
+priv const SENTENCE: str = "The wizard quickly jinxed the gnomes before they vaporized. 0O 1lI {}"
+
+fn fonts_field(scope: ui.Id) -> ui.Id { scope.child("prefs-fonts-middle").child("prefs-fonts").child("search").child("text") }
+
+/// Its own letters, or those of the interface until they are loaded.
+priv fn Chooser.font(c: Chooser, k: bx.kit.Kit, family: str, size: f32) -> ui.Font {
+    let base = k.font(bx.theme.BODY)
+    ui.Font { face: c.faces.lookup(family) ?? base.face, line_height: size * 1.6, ..ui.Font.aligned(size, base.face, .Left) }
+}
+
+fn Chooser.view(c: Chooser, k: bx.kit.Kit, mut v: ui.View<Event>) {
+    let t = k.tokens
+    let ink = t.popover_text
+    k.dialog(mut v, "prefs-fonts", bx.kit.Dialog { open: c.open, width: CHOOSER.w, height: .Some(CHOOSER.h), pad: ui.Insets.all(14.0), gap: 12.0 }, .Font(.Cancel)) { mut v =>
+        v.key(.Up, ui.Mods {}, .Font(.Move(-1)))
+        v.key(.Down, ui.Mods {}, .Font(.Move(1)))
+        v.key(.PageUp, ui.Mods {}, .Font(.Move(-8)))
+        v.key(.PageDown, ui.Mods {}, .Font(.Move(8)))
+        v.key(.Enter, ui.Mods {}, .Font(.Select))
+        v.row("header", ui.Box { align: .Center }) { mut v =>
+            k.button(mut v, "cancel", bx.kit.Button { label: "Cancel" }, .Font(.Cancel))
+            k.line(mut v, "title", "Pick a Font", bx.theme.HEADING, ink, .Center)
+            k.button(mut v, "select", bx.kit.Button { label: "Select", tone: .Suggested }, .Font(.Select))
+        }
+        k.field(mut v, "search", bx.kit.Field { hint: "Search font name", icon: .Some(.EditFind), below: t.popover }, c.search, |move e| .Font(.Search(move e)))
+        c.list(k, mut v)
+        v.row("monospaced", ui.Box { align: .Center }) { mut v =>
+            v.col("words", ui.Box {}) { mut v => k.text(mut v, "text", "Monospaced Fonts Only", bx.theme.BODY, ink) }
+            k.toggle(mut v, "switch", "Monospaced Fonts Only", c.monospaced, false, .Font(.Monospaced))
+        }
+        let frame = ui.Style { radius: 8.0, clip_children: true, bg: .Some(bx.kit.paint(t.panel(t.window, t.popover))), border: .Some(bx.kit.paint(t.panel_border)), border_w: t.border }
+        v.row("preview", ui.Box { h: .Fixed(PREVIEW), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: v.style(frame) }) { mut v =>
+            let font = c.font(k, c.family, c.size.to_f32() * PX_PER_PT)
+            v.text_box("text", SENTENCE, .Fill, .Fixed(font.line_height), v.style(ui.Style { color: .Some(bx.kit.paint(t.window_text)), font }))
+        }
+        v.row("size", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.col("words", ui.Box {}) { mut v => k.text(mut v, "text", "Size", bx.theme.BODY, ink) }
+            let slider = bx.kit.Slider { name: "Font Size", value: c.size.to_f32(), min: SMALLEST.to_f32(), max: LARGEST.to_f32(), key_step: 1.0 }
+            k.slider(mut v, "slider", slider, |to| .Font(.Size(to.value.to_u16())))
+            v.row("value", ui.Box { w: .Fixed(24.0) }) { mut v => k.text(mut v, "text", "${c.size}", bx.theme.BODY, ink) }
+            k.button(mut v, "less", bx.kit.Button { icon: .Some(.Minus), size: .Icon, name: "Smaller" }, .Font(.Size(c.size - 1)))
+            k.button(mut v, "more", bx.kit.Button { icon: .Some(.Plus), size: .Icon, name: "Larger" }, .Font(.Size(c.size + 1)))
+        }
+    }
+}
+
+priv fn Chooser.list(c: Chooser, k: bx.kit.Kit, mut v: ui.View<Event>) {
+    let t = k.tokens
+    let frame = ui.Style { radius: 8.0, clip_children: true, bg: .Some(bx.kit.paint(t.panel(t.card, t.popover))), border: .Some(bx.kit.paint(t.panel_border)), border_w: t.border }
+    v.col("frame", ui.Box { h: .Fill, pad: ui.Insets.all(t.border), style: v.style(frame) }) { mut v =>
+        if c.shown.is_empty() {
+            v.col("none", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => k.text(mut v, "text", if c.families.is_empty() { "Loading fonts…" } else { "No fonts found" }, bx.theme.BODY, t.card_text.alpha(0.66)) }
+            return
+        }
+        k.scroll(mut v, "list", ui.Box { h: .Fill, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+            for i in c.shown {
+                let name = c.families[i].name
+                let chosen = name == c.family
+                let ink = if chosen { t.accent_text } else { t.card_text }
+                let look = ui.Style { radius: 6.0, reveal: chosen && c.follow, bg: if chosen { .Some(bx.kit.paint(t.accent)) } else { .None }, hover_bg: .Some(bx.kit.paint(if chosen { t.accent } else { t.hover })) }
+                v.row_ix(i, ui.Box { h: .Fixed(FONT_ROW), align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(look) }) { mut v =>
+                    v.text_box("name", name, .Fill, .Fixed(24.0), v.style(ui.Style { color: .Some(bx.kit.paint(ink)), font: c.font(k, name, bx.theme.BASE_SIZE * k.zoom) }))
+                }
+                v.on_click(.Font(.Pick(name.clone())))
+                // The arrow keys go through the list, so that Tab doesn't have to.
+                v.decorative()
+            }
+        }
+    }
+}

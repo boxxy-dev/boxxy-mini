@@ -1,0 +1,298 @@
+namespace bx.kit.tests
+
+priv const PRESETS: [u32; 2] = [0x7ec868, 0xff7eb6]
+priv const NAMES: [str; 5] = ["Adwaita", "Cascadia", "Fira", "JetBrains", "Source"]
+
+priv struct App {
+    kit: bx.kit.Kit
+    select: bx.kit.Dropdown
+    font: u64 = 1
+    models: bx.kit.Dropdown
+    model: u64 = 2
+    name: bx.kit.Input
+    submitted: bool = false
+    cancelled: bool = false
+    color: bx.kit.ColorPicker
+    colors: Vec<str> = []
+    on: bool = false
+    amount: f32 = 50.0
+    saved: u64 = 0
+    asking: bool = false
+    pressed: Vec<str> = []
+}
+
+priv enum Msg {
+    Press(str)
+    Select(bx.kit.DropdownEvent)
+    Models(bx.kit.DropdownEvent)
+    Name(bx.kit.FieldEvent)
+    Color(bx.kit.ColorEvent)
+    Turn(bool)
+    Slide(bx.kit.Slid)
+    Ask(bool)
+}
+
+priv fn root() -> ui.Id { ui.key("root") }
+priv fn page() -> ui.Id { root().child("page") }
+priv fn fonts() -> Vec<bx.kit.Choice> { [bx.kit.Choice { label: n.clone(), disabled: n == "Fira" } for n in NAMES] }
+priv fn models() -> Vec<bx.kit.Choice> { [bx.kit.Choice { label: "Model $i" } for i in 0..30] }
+
+priv fn draw(a: App, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box { h: .Fill }) { mut v =>
+        v.col("page", ui.Box { gap: 10.0 }) { mut v => widgets(a, mut v) }
+        a.kit.choices(mut v, bx.kit.Choices { key: "fonts" }, a.select, fonts(), .Some(a.font), |move e| .Select(move e))
+        a.kit.choices(mut v, bx.kit.Choices { key: "list", search: "Search" }, a.models, models(), .Some(a.model), |move e| .Models(move e))
+        a.kit.color_popup(mut v, "colors", a.color, [bx.theme.Rgb.from_u32(c) for c in PRESETS], |move e| .Color(move e))
+        a.kit.dialog(mut v, "ask", bx.kit.Dialog { open: a.asking, width: 300.0 }, .Ask(false)) { mut v =>
+            a.kit.button(mut v, "yes", bx.kit.Button { label: "Yes" }, .Press("yes"))
+            a.kit.button(mut v, "no", bx.kit.Button { label: "No" }, .Press("no"))
+        }
+    }
+}
+
+priv fn widgets(a: App, mut v: ui.View<Msg>) {
+    a.kit.dropdown(mut v, "select", bx.kit.DropdownButton { label: NAMES[a.font], name: "Font", width: .Fixed(200.0) }, a.select.open is .Some(_), |move e| .Select(move e))
+    a.kit.dropdown(mut v, "models", bx.kit.DropdownButton { label: "Model ${a.model}", name: "Model", width: .Fixed(200.0) }, a.models.open is .Some(_), |move e| .Models(move e))
+    a.kit.entry_row(mut v, bx.kit.Entry { title: "Name" }, a.name, |move e| .Name(move e)) { mut v => a.kit.row_action(mut v, "remove", .UserTrash, "Remove", true, .Press("remove")) }
+    a.kit.color_button(mut v, "color", "Accent", a.color, false, |move e| .Color(move e))
+    a.kit.toggle(mut v, "on", "On", a.on, false, .Turn(!a.on))
+    a.kit.toggle(mut v, "off", "Off", a.on, true, .Press("off"))
+    a.kit.slider(mut v, "slider", bx.kit.Slider { name: "Amount", value: a.amount }, |s| .Slide(s))
+    a.kit.button(mut v, "save", bx.kit.Button { label: "Save" }, .Press("save"))
+    a.kit.button(mut v, "gone", bx.kit.Button { label: "Gone", disabled: true }, .Press("gone"))
+}
+
+priv fn update(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Press(what) => a.pressed.push(move what)
+        .Select(e) => if a.select.update(move e, fonts(), .Some(a.font), mut cmds) is .Some(i) { a.font = i }
+        .Models(e) => if a.models.update(move e, models(), .Some(a.model), mut cmds) is .Some(i) { a.model = i }
+        .Name(e) => {
+            if e is .Submit { a.submitted = true }
+            if e is .Cancel { a.cancelled = true }
+            a.name.update(move e, mut cmds)
+        }
+        .Color(e) => if a.color.update(move e, mut cmds) is .Some(c) { a.colors.push(c.hex()) }
+        .Turn(on) => a.on = on
+        .Slide(s) => {
+            a.amount = s.value
+            if s.done { a.saved += 1 }
+        }
+        .Ask(open) => a.asking = open
+    }
+    cmds
+}
+
+priv struct Rig { w: ui.Scene<Msg>, app: App, shell: ui.FakeShell, now: u64 = 0 }
+
+priv fn Rig.new() -> Rig {
+    let app = App {
+        kit: bx.kit.Kit { tokens: bx.theme.boxxy_dark().tokens() }, select: bx.kit.Dropdown.new(), models: bx.kit.Dropdown.new(.Some(root().child("list")))
+        name: bx.kit.Input.of("Deploy"), color: bx.kit.ColorPicker.of(bx.theme.Rgb.from_u32(PRESETS[0]))
+    }
+    let r = Rig { w: ui.Scene.open<Msg>(1024, 700.0, 800.0), app: move app, shell: ui.FakeShell {} }
+    r.step()
+    r
+}
+
+priv fn Rig.step(mut r: Rig) { let _ = r.w.step_with(r.app, mut r.shell, ui.OutlineText {}, draw) }
+
+priv fn Rig.send(mut r: Rig, ev: ui.Input) {
+    r.w.input_with(mut r.app, ev, draw, update)
+    r.step()
+}
+
+/// Lets a second pass, so that whatever moves comes to rest.
+priv fn Rig.wait(mut r: Rig) {
+    for _ in 0..60 {
+        r.now += 16_666_667
+        r.send(.Tick { now_ns: r.now })
+    }
+}
+
+priv fn Rig.key(mut r: Rig, key: ui.KeyIn) { r.send(.Key { key }) }
+
+priv fn Rig.rect(r: Rig, id: ui.Id) -> ui.Rect { ui.snapshot_rects(r.w, [id])[0].rect }
+
+priv fn Rig.point(mut r: Rig, id: ui.Id) {
+    let at = r.rect(id)
+    r.send(.Move { x: at.x + at.w * 0.5, y: at.y + at.h * 0.5 })
+}
+
+priv fn Rig.click(mut r: Rig, id: ui.Id) {
+    let at = r.rect(id)
+    r.send(.Down { x: at.x + at.w * 0.5, y: at.y + at.h * 0.5 })
+    r.send(.Up { x: at.x + at.w * 0.5, y: at.y + at.h * 0.5 })
+}
+
+test "a dropdown has one mark, moved by the last input, and starts at what is chosen" {
+    let r = Rig.new()
+    r.click(page().child("select"))
+    assert r.app.select.marked == .Some(1)
+    r.point(root().child("fonts").child("list").index(4))
+    assert r.app.select.marked == .Some(4)
+    r.key(.Up)
+    assert r.app.select.marked == .Some(3)
+    // The one that can't be chosen is skipped.
+    r.key(.Up)
+    assert r.app.select.marked == .Some(1)
+    r.key(.Down)
+    r.key(.Enter)
+    assert r.app.font == 3 && r.app.select.open is .None
+    r.click(page().child("select"))
+    assert r.app.select.marked == .Some(3)
+}
+
+test "a dropdown closes with Escape and with a press beside it, and the keyboard is back at its button" {
+    let r = Rig.new()
+    let button = page().child("select")
+    r.click(button)
+    r.key(.Escape)
+    assert r.app.select.open is .None && r.app.font == 1 && r.w.focused() == button
+    r.click(button)
+    assert r.app.select.open == .Some(button)
+    r.send(.Down { x: 690.0, y: 790.0 })
+    r.send(.Up { x: 690.0, y: 790.0 })
+    assert r.app.select.open is .None && r.app.pressed == []
+}
+
+test "a list that scrolls under a resting pointer keeps the mark of the keyboard" {
+    let r = Rig.new()
+    r.click(page().child("models"))
+    let list = root().child("list").child("list")
+    r.point(list.index(5))
+    assert r.app.models.marked == .Some(5)
+    for _ in 0..11 { r.key(.Down) }
+    r.wait()
+    assert r.app.models.marked == .Some(16) && r.w.scroll_of(list) > 0.0
+    r.key(.Enter)
+    assert r.app.model == 16
+}
+
+test "typing in a dropdown searches, and Enter takes the first match" {
+    let r = Rig.new()
+    r.click(page().child("models"))
+    assert r.w.focused() == root().child("list").child("search").child("text")
+    r.send(.Commit { text: "27 mod" })
+    assert r.app.models.shown(models()) == [27] && r.app.models.marked == .Some(27)
+    r.key(.Enter)
+    assert r.app.model == 27
+    r.click(page().child("models"))
+    assert r.app.models.search.text.value == "" && r.app.models.marked == .Some(27)
+}
+
+test "a search without matches marks nothing, and Enter keeps it open" {
+    let r = Rig.new()
+    r.click(page().child("models"))
+    r.send(.Commit { text: "xyz" })
+    assert r.app.models.marked is .None
+    r.key(.Down)
+    r.key(.Enter)
+    assert r.app.models.open is .Some(_) && r.app.model == 2
+}
+
+test "the pen of a row goes to its field, and Escape leaves it" {
+    let r = Rig.new()
+    let entry = page().child("entry")
+    r.click(entry.child("actions").child("edit"))
+    assert r.w.focused() == entry.child("left").child("text") && r.app.name.focused
+    r.key(.Enter)
+    assert r.app.submitted && !r.app.cancelled
+    r.key(.Escape)
+    assert r.app.cancelled && !r.app.name.focused && r.app.name.text.value == "Deploy"
+    // So does a click beside the text.
+    r.click(entry.child("left").child("title"))
+    assert r.app.name.focused
+    r.click(entry.child("actions").child("remove"))
+    assert r.app.pressed == ["remove"]
+}
+
+test "the color picker takes presets and codes, and tells only real changes" {
+    let r = Rig.new()
+    r.click(page().child("color"))
+    assert r.app.color.open is .Some(_)
+    r.click(root().child("colors").child("presets").index(1))
+    assert r.app.colors == ["#ff7eb6"] && r.app.color.code.text.value == "#ff7eb6"
+    r.click(root().child("colors").child("presets").index(1))
+    assert r.app.colors.len() == 1
+    r.key(.Escape)
+    assert r.app.color.open is .None
+}
+
+test "a color keeps its hue while it is gray" {
+    let p = bx.kit.ColorPicker.of(bx.theme.Rgb.from_u32(0x0000ff))
+    let cmds = ui.Cmds.new<Msg>()
+    assert p.update(.Shade { s: 0.0, v: 0.5 }, mut cmds) == .Some(bx.theme.Rgb.from_u32(0x808080))
+    assert p.update(.Shade { s: 1.0, v: 1.0 }, mut cmds) == .Some(bx.theme.Rgb.from_u32(0x0000ff))
+}
+
+test "colors survive the way to hue, saturation and value and back" {
+    for c in [0x000000u32, 0xffffff, 0x7ec868, 0x00acc1, 0xe57a62, 0xa78bfa, 0xff7eb6, 0xf59e0b, 0x010203] {
+        let rgb = bx.theme.Rgb.from_u32(c)
+        assert bx.kit.Hsv.of(rgb).rgb() == rgb
+    }
+}
+
+test "buttons and switches work with the mouse and the keyboard, but not while disabled" {
+    let r = Rig.new()
+    r.click(page().child("on"))
+    assert r.app.on
+    r.click(page().child("off"))
+    r.click(page().child("gone"))
+    assert r.app.pressed == []
+    r.click(page().child("save"))
+    r.key(.Enter)
+    r.key(.Space)
+    assert r.app.pressed == ["save", "save", "save"]
+}
+
+test "a slider is saved when it is let go, and moves with the arrow keys" {
+    let r = Rig.new()
+    let at = r.rect(page().child("slider"))
+    r.send(.Down { x: at.x + 20.0, y: at.y + 10.0 })
+    r.send(.Move { x: at.x + at.w + 50.0, y: at.y + 10.0 })
+    assert r.app.amount == 100.0 && r.app.saved == 0
+    r.send(.Up { x: at.x + at.w + 50.0, y: at.y + 10.0 })
+    assert r.app.saved == 1
+    r.key(.Left)
+    assert r.app.amount == 95.0 && r.app.saved == 2
+    r.key(.Home)
+    assert r.app.amount == 0.0
+}
+
+test "a dialog keeps the keyboard and the mouse, closes with Escape, and nothing moves afterwards" {
+    let r = Rig.new()
+    r.app.asking = true
+    r.w.invalidate()
+    r.step()
+    r.wait()
+    for _ in 0..5 { r.key(.Tab); r.key(.Enter) }
+    assert r.app.pressed.len() >= 4
+    for p in r.app.pressed { assert p == "yes" || p == "no" }
+    assert !r.w.wants_frame_now()
+    r.key(.Escape)
+    assert !r.app.asking
+    r.wait()
+    r.app.pressed = []
+    r.click(page().child("save"))
+    assert r.app.pressed == ["save"] && !r.w.wants_frame_now()
+}
+
+test "every widget can be drawn in each style" {
+    for style in [bx.theme.Style.Tactile, .Soft, .Glass] {
+        for theme in [bx.theme.boxxy_dark(), bx.theme.boxxy_light()] {
+            let r = Rig.new()
+            r.app.kit.tokens = bx.theme.Theme { style, ..theme.clone() }.tokens()
+            r.w.invalidate()
+            r.step()
+            r.click(page().child("select"))
+            assert r.app.select.open is .Some(_)
+        }
+    }
+}
+
+test "boxes wrap into lines" {
+    assert bx.kit.lines_of([40.0, 40.0, 40.0], 10.0, 100.0) == [[0, 1], [2]]
+    assert bx.kit.lines_of([200.0, 40.0], 10.0, 100.0) == [[0], [1]]
+    assert bx.kit.lines_of([], 10.0, 100.0).is_empty()
+}

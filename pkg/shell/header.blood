@@ -1,0 +1,159 @@
+/// Draws the header bar: the buttons of the window and its tabs.
+namespace bx.shell
+
+const KIND_ICON: f32 = 14.0
+const CROSS: f32 = 12.0
+const BELL: f32 = 13.0
+priv const CLOSE: f32 = 20.0
+priv const DOT: f32 = 14.0
+priv const SLOT: f32 = 16.0
+/// Blood takes the keyboard from what has no opacity at all.
+priv const UNSEEN: f32 = 0.001
+priv const TITLE: f32 = bx.theme.BASE_SIZE * 0.9
+/// How the other tabs make room for a dragged one.
+priv const ROOM: motion.Spring = motion.Spring { duration: 0.22, bounce: 0.0 }
+priv const MAKING_ROOM: motion.Token = motion.Token { enter: ROOM, exit: ROOM }
+
+/// The icon that tells what runs in a tab.
+fn icon_of(k: bx.procs.Kind) -> Option<bx.icons.Icon> {
+    .Some(match k {
+        .Idle => return .None
+        .Editor => .Pencil, .Monitor => .Monitor, .Assistant => .Console, .Git => .Git, .FileManager => .FolderSilhouette
+        .Pager => .TextLeft, .Multiplexer => .ZoomFit, .Remote => .FolderRemote, .FullScreen => .Box3d, .Command => .CelestialLoader
+    })
+}
+
+fn Frame.header_view<E, M>(f: Frame<E>, l: Layout, mut v: ui.View<Event<M>>) {
+    let clear = f.settings.opacity < 1.0
+    let below = if f.shown() is .Some(i) { f.live[i].pane.background() } else { f.kit.tokens.window }
+    let t = f.kit.tokens.with_header_like(below.alpha(1.0))
+    let back = if clear { below } else { t.header }
+    v.row("header", ui.Box { h: .Fixed(HEADER), gap: GAP, align: .Center, pad: ui.Insets.xy(PAD, 0.0), style: v.style(fill(back)) }) { mut v =>
+        f.window_buttons(f.buttons.leading, t, mut v)
+        f.header_button("sidebar", .DockLeft, "Toggle Sidebar", t, .Sidebar, mut v)
+        v.spacer("room", .Fixed(SPACER), .Fixed(1.0))
+        f.strip_view(l, t, mut v)
+        f.kit.button(mut v, "add", bx.kit.Button { icon: .Some(.Plus), icon_color: .Some(t.header_text), size: .Icon, tone: .Flat, name: "New Tab" }, .NewTab)
+        v.space()
+        f.badge_view(t, mut v)
+        f.kit.button(mut v, "overview", bx.kit.Button { icon: .Some(.TabOverview), size: .Header, name: "Tabs Overview", in_header: .Some(t.header_text), selected: f.overview.open }, .Overview(.Toggle))
+        f.window_buttons(f.buttons.trailing, t, mut v)
+    }
+    grab(mut v)
+    if t.chrome_border > 0.0 { v.rect("line", ui.Box { h: .Fixed(t.chrome_border), style: v.style(fill(t.ink)) }) }
+}
+
+fn Frame.badge_view<E, M>(f: Frame<E>, t: bx.theme.Tokens, mut v: ui.View<Event<M>>) {
+    if f.badge.is_empty() { return }
+    let look = ui.Style { radius: 6.0, bg: .Some(bx.kit.paint(t.warning.fill.alpha(0.2))), border: .Some(bx.kit.paint(t.warning.fill.alpha(0.45))), border_w: 1.0 }
+    let size = bx.theme.Text { size: bx.theme.BASE_SIZE * 0.78, weight: 800 }
+    let width = std.f32.ceil(v.measure_text(f.badge, f.kit.font(size))) + 17.0
+    v.row("badge", ui.Box { w: .Fixed(width), pad: ui.Insets.xy(8.0, 2.0), style: v.style(look) }) { mut v =>
+        f.kit.text(mut v, "text", f.badge, size, t.warning.fill)
+    }
+}
+
+priv fn Frame.header_button<E, M>(f: Frame<E>, key: str, icon: bx.icons.Icon, name: str, t: bx.theme.Tokens, move msg: Event<M>, mut v: ui.View<Event<M>>) {
+    f.kit.button(mut v, key, bx.kit.Button { icon: .Some(icon), size: .Header, name: name.clone(), in_header: .Some(t.header_text) }, move msg)
+}
+
+priv fn Frame.window_buttons<E, M>(f: Frame<E>, buttons: Vec<bx.desktop.Button>, t: bx.theme.Tokens, mut v: ui.View<Event<M>>) {
+    if !f.draws_buttons() { return }
+    for b in buttons {
+        match b {
+            .Minimize => f.header_button("minimize", .Minus, "Minimize Window", t, .Minimize, mut v)
+            .Maximize => if f.chrome.maximized { f.header_button("maximize", .ViewRestore, "Restore Window", t, .Maximize, mut v) } else { f.header_button("maximize", .ViewFullscreen, "Maximize Window", t, .Maximize, mut v) }
+            .Close => f.header_button("close", .WindowClose, "Close Window", t, .Close, mut v)
+        }
+    }
+}
+
+/// Where the left edge of tab `at` is in the window.
+fn Frame.tab_left<E>(f: Frame<E>, l: Layout, at: u64) -> f32 { l.strip + f.place_of(at).to_f32() * (l.tab + l.gap) - f.scroll }
+
+/// The tabs, which are cut off where they scroll.
+priv fn Frame.strip_view<E, M>(f: Frame<E>, l: Layout, t: bx.theme.Tokens, mut v: ui.View<Event<M>>) {
+    let names = f.names()
+    let dragged: Option<u64> = .None
+    if f.tabs.drag is .Some(d) { dragged = .Some(d.id) }
+    let makes_room = (dragged is .Some(_)) || f.guest is .Some(_)
+    let scroll = std.f32.round(f.scroll * f.scale) / f.scale
+    scrolled(mut v, "tabs", ui.Size { w: l.shown, h: TAB_HEIGHT }, scroll, 0.0) { mut v =>
+        // The dragged one lies over the others.
+        for on_top in [false, true] {
+            for i in 0..f.tabs.items.len() {
+                let id = f.tabs.items[i].id
+                if (dragged == .Some(id)) != on_top { continue }
+                let x = f.place_of(i).to_f32() * (l.tab + l.gap)
+                if on_top && f.press is .Some(p) {
+                    x = scroll + std.num.clamp<f32>(p.now.0 - p.grab - l.strip, 0.0, std.num.max<f32>(l.shown - l.tab, 0.0))
+                } else if makes_room { x = v.spring("x$id", x, MAKING_ROOM) }
+                over(mut v, "place$id", std.f32.round(x * f.scale) / f.scale, 0.0) { mut v =>
+                    // A torn one stays there unseen, because it has the pointer.
+                    v.stack("seen", ui.Box { style: v.style(ui.Style { opacity: if f.torn_at() == .Some(i) { UNSEEN } else { 1.0 } }) }) { mut v => f.tab_view(f.tabs.items[i], names[i], i == f.tabs.active, l, t, makes_room, mut v) }
+                }
+            }
+        }
+    }
+}
+
+priv fn Frame.tab_view<E, M>(f: Frame<E>, tab: Tab, name: bx.procs.Name, is_active: bool, l: Layout, t: bx.theme.Tokens, is_dragging: bool, mut v: ui.View<Event<M>>) {
+    let id = tab.id
+    let (back, ink) = if is_active { (t.accent, t.accent_text) } else { (t.control, t.card_text) }
+    // A dragged tab passes over the others without meaning them.
+    let plain = is_active || is_dragging
+    let ink_over = if plain { ink } else { t.hover_text }
+    let node = v.scope_id().child("tab$id")
+    let is_over = v.hover_within(node) && !is_dragging
+    let text = if is_over { ink_over } else { ink }
+    let look = ui.Style { radius: 8.0, ..bx.kit.edged(fill(if is_over && !plain { t.hover_on(back, ink) } else { back }), t.border, bx.theme.Edge { top: t.control_border, bottom: t.control_border }) }
+    let g = v.open_row("tab$id", ui.Box { gap: 4.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(look), ..ui.Box.fixed(l.tab, TAB_HEIGHT) })
+    let room = l.tab - 16.0 - CLOSE - 4.0
+    if tab.color is .Some(c) {
+        v.rect("dot", ui.Box { style: v.style(ui.Style { corners: .Circle, ..bx.kit.edged(fill(c.rgb().color()), 1.2, bx.theme.Edge { top: t.ink, bottom: t.ink }) }), ..ui.Box.fixed(DOT, DOT) })
+        room -= DOT + 4.0
+    }
+    if tab.bell is .Some(until) {
+        f.kit.icon(mut v, "bell", bx.icons.Want { icon: .Bell, size: BELL, state: if until > f.now { 1 } else { 0 } }, t.highlight_readable)
+        room -= BELL + 4.0
+    }
+    let font = f.kit.font(bx.theme.Text { size: TITLE, weight: if is_active { 700 } else { 400 } })
+    v.row("middle", ui.Box { h: .Fill, gap: 5.0, align: .Center, justify: .Center }) { mut v =>
+        // Always there, so that the title stays where it is when a program starts.
+        v.row("slot", ui.Box { align: .Center, justify: .Center, ..ui.Box.fixed(SLOT, SLOT) }) { mut v =>
+            if icon_of(name.kind) is .Some(icon) { f.kit.icon(mut v, "icon", bx.icons.Want { icon, size: KIND_ICON }, text) }
+        }
+        let wide = std.f32.ceil(v.measure_text(name.title, font)) + 1.0
+        let width = std.num.clamp<f32>(wide, 1.0, std.num.max<f32>(room - SLOT - 9.0, 1.0))
+        v.text_box("title", name.title, .Fixed(width), .Fixed(f.kit.line_of(bx.theme.Text { size: TITLE, weight: 400 })), v.style(ui.Style { color: .Some(bx.kit.paint(text)), font }))
+    }
+    if is_active || is_over {
+        let button = v.scope_id().child("close")
+        let cross = if v.is_hovered(button) { t.window_text } else { text }
+        v.row("close", ui.Box { align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, bg: .Some(ui.Color.clear()), hover_bg: .Some(bx.kit.paint(t.window)), focus_ring_only: true, focus_for: button }), ..ui.Box.fixed(CLOSE, CLOSE) }) { mut v =>
+            f.kit.icon(mut v, "icon", bx.icons.Want { icon: .CrossSmall, size: CROSS }, cross)
+        }
+        v.on_click(.CloseTab(id))
+        v.describe_click_label("Close tab ${name.title}")
+    } else { v.spacer("close", .Fixed(CLOSE), .Fixed(CLOSE)) }
+    v.end(move g)
+    let is_pressed = f.press is .Some(_)
+    let asks = ui.InputMask.of(.Down).with(.Up).with(.Cancel).with(.Wheel).with(.Key)
+    v.on_input_masked(if is_pressed { asks.with(.Move) } else { asks }, |move e| match e.kind {
+        .Wheel { dx, dy, precise } => .Send(.Scroll((if dx.abs() > dy.abs() { dx } else { dy }) * if precise { 1.0 } else { NOTCH }))
+        .Move | .Down { .. } | .Up { .. } | .Cancel | .Key { key: .Escape, .. } => .Send(.Tab { id, input: move e })
+        _ => .Pass
+    })
+}
+
+/// The tab in the user's hand while it is away from the header bar, or that of another window.
+fn Frame.loose_tab_view<E, M>(f: Frame<E>, l: Layout, mut v: ui.View<Event<M>>) {
+    let guest = f.guest.clone()
+    if guest is .None && f.press is .Some(p) && p.torn && !p.away && f.carried() is .Some(own) { guest = .Some(Guest { x: p.now.0, y: p.now.1, ..own }) }
+    let .Some(g) = guest else { return }
+    let x = g.x - std.num.min<f32>(g.grab, l.tab)
+    over(mut v, "loose", std.num.max<f32>(x, 0.0), std.num.max<f32>(g.y - TAB_HEIGHT * 0.5, 0.0)) { mut v => f.tab_view(g.tab, g.name, true, l, f.kit.tokens, true, mut v) }
+}
+
+/// How much further the tabs go with a mouse wheel than the event says.
+const NOTCH: f32 = 2.5

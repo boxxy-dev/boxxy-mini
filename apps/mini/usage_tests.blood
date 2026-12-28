@@ -1,0 +1,67 @@
+/// Nothing here reaches the real server: no test starts the second process.
+namespace bx.mini
+
+priv fn has_file(place: bx.core.Place) -> bool needs { std.sys.Fs } { bx.core.stamp(std.path.join(place.config_dir, bx.telemetry.FILE)) is .Some(_) }
+
+priv fn text_in(place: bx.core.Place) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(std.path.join(place.config_dir, bx.telemetry.FILE)) ?? "" }
+
+test "copies that someone works on don't count" {
+    let real = bx.core.Place { slug: .None, ..at("/x") }
+    assert counts("nightly", real) && counts("system-package", real) && !counts("source", real) && !counts("nightly", at("/x")) && !counts("nightly", bx.core.Place { ephemeral: true, ..real })
+}
+
+test "usage is on unless the user or a broken file says otherwise" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        let td = std.r#test.TempDir.with_prefix("mini_usage")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let place = at(td.path())
+        std.sys.Fs.make_dir_all(place.config_dir)?
+        for (text, answer) in [("{}", 1u64), ("{\"enable_telemetry\": true}", 1), ("{\"enable_telemetry\": false}", 0), ("{\"enable_telemetry\": \"no\"}", 2), ("{\"enable_telemetry\": false", 2)] {
+            std.sys.write_text("${place.config_dir}/settings.json", text)?
+            let want: Option<bool> = if answer == 2 { .None } else { .Some(answer == 1) }
+            let said = read_memory(place, bx.desktop.Settings {}).shares_usage()
+            assert said == want
+        }
+    }
+}
+
+test "a start waits until it settled and the welcome page is gone, and a no deletes everything" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.with_prefix("mini_usage")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let place = at(td.path())
+        std.sys.Fs.make_dir_all(place.config_dir)?
+        let k = read_memory(place, bx.desktop.Settings {})
+        let u = Usage { dir: .Some(place.config_dir.clone()), session: bx.telemetry.new_id()? }
+        u.follow(k, false, 0)
+        u.follow(k, true, USAGE_SETTLE * 2)
+        let waits = !has_file(place)
+        // Closed early: it goes with the next start.
+        u.close(k, true)
+        let kept = text_in(place)
+        let next = Usage { dir: .Some(place.config_dir.clone()), session: bx.telemetry.new_id()? }
+        next.follow(k, false, 0)
+        let same = text_in(place) == kept
+        k.settings.enable_telemetry = false
+        next.follow(k, false, 1)
+        let gone = !has_file(place)
+        next.follow(k, false, USAGE_SETTLE * 2)
+        next.close(k, true)
+        assert waits && kept.contains("\"theme_source\":\"boxxy\"") && kept.contains("\"theme_mode\":\"dark\"") && same && gone && !has_file(place)
+    }
+}
+
+test "a copy that doesn't count leaves no file" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.with_prefix("mini_usage")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let place = at(td.path())
+        std.sys.Fs.make_dir_all(place.config_dir)?
+        let k = read_memory(place, bx.desktop.Settings {})
+        let u = open_usage(place)
+        u.follow(k, false, 0)
+        u.follow(k, false, USAGE_SETTLE * 2)
+        u.close(k, true)
+        assert !has_file(place)
+    }
+}

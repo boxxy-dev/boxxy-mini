@@ -1,0 +1,12 @@
+Package {
+    name: "bx.launch"
+    caps: []
+    test_caps: [.Clock, .Env, .Fs, .Process]
+    deps: [
+        Dep { name: "bx.core", caps: [] }
+        Dep { name: "bx.procs", caps: [] }
+        Dep { name: "pty", source: .Blood, caps: [], allow_ffi: true }
+    ]
+    // No native code of its own. The tests need the C library, which `pty` reads and writes with.
+    ffi: Ffi {}
+}

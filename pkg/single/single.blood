@@ -1,0 +1,149 @@
+/// One copy of a program runs per folder. Later ones hand it what they were asked to do, and end.
+namespace bx.single
+
+/// Where later copies knock. Holding it makes this copy the one that runs.
+pub linear struct Door {
+    priv lock: Option<std.os.Fd>
+    priv listener: Option<std.os.Fd>
+    /// A copy that has not finished talking. The others wait behind it.
+    priv guest: Option<std.os.Fd> = .None
+    priv heard: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv path: str = ""
+    priv told: bool = false
+}
+
+/// The answer to a message that was understood.
+priv const YES: u8 = '+'
+priv const MOST: u64 = 1_048_576
+/// A copy that has just started may still be busy with its first window.
+priv const PATIENCE: std.time.Duration = std.time.seconds(5)
+priv const PAUSE: std.time.Duration = std.time.millis(5)
+
+/// Becomes the running copy, or hands `message` to it. `dir` has to be there already and belong only
+/// to the user. Copies with different names don't know of each other. If another copy has the folder but
+/// doesn't answer, or the folder can't be used, the door hears nothing.
+pub fn enter(dir: str, name: str, message: str) -> Door needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let path = std.path.join(dir, "$name.sock")
+    let until = std.sys.Clock.now() + PATIENCE.ns.to_u64()
+    while true {
+        // The lock tells whether the other copy lives. Its socket stays behind when it crashes.
+        let opened = try std.sys.Fs.open(std.path.join(dir, "$name.lock"), .ReadWriteCreateNoFollow)
+        let .Ok(lock) = move opened else { return Door.none() }
+        if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)).is_ok() { return listen(move lock, path) }
+        std.sys.Fs.close_quiet(move lock)
+        match tell(path, message, until) {
+            .Yes => return Door { lock: .None, listener: .None, told: true }
+            // It is about to end, or not ready yet.
+            .No => if std.sys.Clock.now() >= until { return Door.none() }
+            .Silent => return Door.none()
+        }
+        std.sys.Clock.sleep(PAUSE)
+    }
+    Door.none()
+}
+
+priv fn listen(move lock: std.os.Fd, path: str) -> Door needs { std.sys.Fs, std.os.Libc } {
+    let _ = try std.sys.Fs.remove(path)
+    let made = try std.os.unix_listen_with_mode(path, 16, 0o600)
+    let .Ok(listener) = move made else {
+        std.sys.Fs.close_quiet(move lock)
+        return Door.none()
+    }
+    let _ = try std.os.set_nonblocking(listener)
+    Door { lock: .Some(move lock), listener: .Some(move listener), path: path.clone() }
+}
+
+@derive(Copy)
+priv enum Answer { Yes, No, Silent }
+
+priv fn tell(path: str, message: str, until: u64) -> Answer needs { std.sys.Clock, std.os.Libc } {
+    let made = try std.os.unix_connect(path)
+    let .Ok(fd) = move made else { return .No }
+    defer std.os.close_quiet(move fd)
+    let sent = (try std.os.send_all(fd, message)).is_ok() && (try std.os.shutdown_write(fd)).is_ok() && (try std.os.set_nonblocking(fd)).is_ok()
+    if !sent { return .No }
+    while true {
+        let buf = [0u8; 1]
+        match try std.os.recv(fd, mut buf) {
+            .Ok(n) => return if n == 1 && buf[0] == YES { .Yes } else { .No }
+            .Err(e) => if e.code != std.os.EAGAIN { return .No }
+        }
+        if std.sys.Clock.now() >= until { return .Silent }
+        std.sys.Clock.sleep(PAUSE)
+    }
+    .Silent
+}
+
+/// Hears nothing.
+pub fn Door.none() -> Door { Door { lock: .None, listener: .None } }
+
+/// Whether the running copy has the message, so that this one has nothing left to do.
+pub fn Door.is_told(d: Door) -> bool { d.told }
+
+/// The files to wait on.
+pub fn Door.fds(d: Door) -> Vec<i32> {
+    if d.guest is .Some(g) { return [g.borrow().raw_fd()] }
+    if d.listener is .Some(l) { [l.borrow().raw_fd()] } else { [] }
+}
+
+/// The messages that arrived. Never waits.
+pub fn Door.take(mut d: Door) -> Vec<str> needs { std.os.Libc } {
+    let out: Vec<str> = []
+    while d.let_in() {
+        let guest = std.mem.replace(mut d.guest, .None)
+        let .Some(fd) = move guest else { break }
+        let is_open = d.hear(fd)
+        if is_open {
+            d.host(move fd)
+            break
+        }
+        // A copy that didn't wait for the answer does the work itself.
+        if d.heard.len() > 0 && d.heard.len() <= MOST && (try std.os.send_all(fd, [YES])).is_ok() { out.push(std.text.from_utf8_lossy(d.heard)) }
+        d.heard.clear()
+        std.os.close_quiet(move fd)
+    }
+    out
+}
+
+/// Whether there is a guest.
+priv fn Door.let_in(mut d: Door) -> bool needs { std.os.Libc } {
+    if d.guest is .Some(_) { return true }
+    let .Some(l) = d.listener else { return false }
+    let came = try std.os.unix_accept(l)
+    let .Ok(fd) = move came else { return false }
+    let _ = try std.os.set_nonblocking(fd)
+    d.host(move fd)
+    true
+}
+
+priv fn Door.host(mut d: Door, move fd: std.os.Fd) needs { std.os.Libc } {
+    let old = std.mem.replace(mut d.guest, .Some(move fd))
+    if move old is .Some(o) { std.os.close_quiet(move o) }
+}
+
+/// Reads what the guest has said so far. False when it has finished.
+priv fn Door.hear(mut d: Door, fd: std.os.Fd) -> bool needs { std.os.Libc } {
+    while d.heard.len() <= MOST {
+        let buf = [0u8; 4096]
+        match try std.os.recv(fd, mut buf) {
+            .Ok(n) => {
+                if n == 0 { return false }
+                d.heard.push_bytes(buf[0..n])
+            }
+            .Err(e) => return e.code == std.os.EAGAIN
+        }
+    }
+    false
+}
+
+/// Lets the next copy take over. Those that still wait notice it and try again.
+pub fn Door.close(move d: Door) needs { std.sys.Fs, std.os.Libc } {
+    let Door { lock, listener, guest, path, .. } = move d
+    if move guest is .Some(g) { std.os.close_quiet(move g) }
+    if move listener is .Some(l) {
+        // Before the lock, or it could be the socket of the next copy.
+        let _ = try std.sys.Fs.remove(path)
+        std.os.close_quiet(move l)
+    }
+    if move lock is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+}

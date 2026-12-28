@@ -1,0 +1,46 @@
+/// The help texts.
+namespace bx.cli
+
+priv const COLUMN: u64 = 32
+
+priv fn Opt.label(o: Opt) -> str {
+    let short = if o.short.is_empty() { "" } else { "-${o.short}, " }
+    if o.kind == .Flag { return "$short--${o.name}" }
+    "$short--${o.name} <${o.value}>${if o.kind == .Command { " [ARGS...]" } else { "" }}"
+}
+
+priv fn list_options(mut out: str, i: Ink, title: str, all: [Opt]) {
+    if all.is_empty() { return }
+    out.push("\n${i.bold(title)}\n")
+    for o in all { out.push("  ${i.cyan(pad(o.label(), COLUMN))} ${o.help}\n") }
+}
+
+fn help_text(about: About, action: str, full: bool, i: Ink) -> str {
+    if find_action(action) is .Some(a) { return action_help(about, a, i) }
+    let p = about.program
+    let out = "${i.bold("Usage:")} $p [+ACTION] [OPTIONS] [DIR] [-e COMMAND [ARGS...]]\n\n"
+    out.push("Starts ${about.name}, or opens a window or a tab in the one that is running. With\n-e, a program runs in it instead of your shell.\n")
+    list_options(mut out, i, "Options:", launch_options())
+    out.push("\n${i.bold("Actions, which open no window:")}\n")
+    for a in actions() { out.push("  ${i.green(pad("+${a.name}", COLUMN))} ${a.help}\n") }
+    if full {
+        list_options(mut out, i, "Options for development:", start_options())
+        list_options(mut out, i, "", about.own)
+        out.push("\n${i.bold("$p +env")} lists the environment variables. ${i.bold("$p +ACTION --help")} shows\nthe options of an action.\n")
+    } else {
+        out.push("\n${i.bold("$p --help")} also shows the options for development, and ${i.bold("+ACTION --help")} those\nof an action.\n")
+    }
+    out
+}
+
+priv fn action_help(about: About, a: Action, i: Ink) -> str {
+    if a.name == NEW_WINDOW || a.name == NEW_TAB {
+        return "${i.bold("Usage:")} ${about.program} +${a.name} [OPTIONS] [DIR] [-e COMMAND [ARGS...]]\n\n${a.help}. All options for opening a window work here too.\n"
+    }
+    let value = if a.value.is_empty() { "" } else if a.choices.is_empty() { " [${a.value}]" } else { " <${std.text.join(a.choices, "|")}>" }
+    let out = "${i.bold("Usage:")} ${about.program} +${a.name}$value${if a.options.is_empty() { "" } else { " [OPTIONS]" }}\n\n${a.help}.\n"
+    if !a.alias.is_empty() { out.push("Also: +${a.alias}\n") }
+    list_options(mut out, i, "Options:", a.options)
+    list_options(mut out, i, "Options for development:", start_options())
+    out
+}

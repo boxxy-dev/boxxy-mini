@@ -1,0 +1,86 @@
+/// Draws the panes of the tab that shows, the lines between them, and a pane in the user's hand.
+namespace bx.shell
+
+const LINE_ALPHA: f32 = 0.15
+/// How far the part of a line that can be grabbed reaches over the panes beside it.
+priv const REACH: f32 = 3.0
+priv const GRAB: ui.Size = ui.Size { w: 44.0, h: LANE }
+/// How large a carried pane is drawn, and how strong the half lights up where it would go.
+priv const SMALL: f32 = 0.22
+priv const DROP_ALPHA: f32 = 0.12
+
+/// The box of a pane, whose terminal takes the keys.
+fn pane_id(root: ui.Id, id: u64) -> ui.Id { root.child("content").child("column").child("terminal").child("place$id").child("pane$id") }
+
+fn Frame.panes_view<E: bx.ext.Extension<M>, M: std.Clone + std.Storable>(f: Frame<E>, l: Layout, mut v: ui.View<Event<M>>) {
+    let .Some(tree) = f.tabs.shown_panes() else { return }
+    let (areas, lines) = tree.layout(l.width, l.body)
+    for (id, a) in areas {
+        let .Some(i) = f.at(id) else { continue }
+        over(mut v, "place$id", a.x, a.y) { mut v =>
+            f.live[i].pane.view(f.kit, mut v, "pane$id", |move event| -> Event<M> { .Pane { id, event } })
+            v.scope("layer", |move m: M| -> Event<M> { .Ext(move m) }) { mut v => f.ext.draw_layer(f.kit, id, mut v) }
+        }
+    }
+    let color = fill(f.kit.tokens.window_text.alpha(LINE_ALPHA))
+    for line in lines {
+        let (id, a) = (line.id, line.area)
+        let (rx, ry): (f32, f32) = if line.upright { (REACH, 0.0) } else { (0.0, REACH) }
+        over(mut v, "line$id", a.x - rx, a.y - ry) { mut v =>
+            v.stack("grab", ui.Box { ..ui.Box.fixed(a.w + rx * 2.0, a.h + ry * 2.0) }) { mut v =>
+                over(mut v, "in", rx, ry) { mut v => v.rect("line", ui.Box { style: v.style(color), ..ui.Box.fixed(a.w, a.h) }) }
+            }
+            let known = f.grip is .None && f.over == .Line(line.upright)
+            v.on_input_masked(ui.InputMask.pointer(), |move e| match e.kind {
+                .Move => if known { .Take } else { .Send(.Line { id, input: move e }) }
+                .Down { button: .Left, .. } | .Up { .. } | .Cancel | .Leave => .Send(.Line { id, input: move e })
+                _ => .Pass
+            })
+        }
+    }
+    if f.carry is .Some(c) && c.drop is .Some(.Beside { pane, side }) && f.at(pane) is .Some(i) {
+        for (id, a) in areas {
+            if id != pane { continue }
+            let h = a.half(side)
+            over(mut v, "drop", h.x, h.y) { mut v => v.rect("half", ui.Box { style: v.style(fill(f.live[i].pane.ink().alpha(DROP_ALPHA))), ..ui.Box.fixed(h.w, h.h) }) }
+        }
+    }
+}
+
+/// The handle at the upper edge of a pane. It is a part of the window rather than of the pane, because
+/// it has to stay while the pointer holds it, also when another tab shows.
+fn Frame.handle_view<E, M>(f: Frame<E>, now: Layout, mut v: ui.View<Event<M>>) {
+    let .Some(pane) = f.lane else { return }
+    let .Some(i) = f.at(pane) else { return }
+    let home = bx.splits.Area { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    if f.carry is .Some(c) { home = c.home } else if f.area_of(pane) is .Some(a) {
+        home = bx.splits.Area { x: now.left + a.x, y: now.header + a.y, ..a }
+    } else { return }
+    let ink = f.live[i].pane.ink()
+    let shows = f.area_of(pane) is .Some(_)
+    if shows { over(mut v, "lane", home.x, home.y) { mut v => v.rect("strip", ui.Box { style: v.style(fill(ink.alpha(0.1))), ..ui.Box.fixed(home.w, LANE) }) } }
+    over(mut v, "handle", home.x + std.num.max<f32>((home.w - GRAB.w) * 0.5, 8.0), home.y) { mut v =>
+        v.row("grab", ui.Box { gap: 4.0, align: .Center, justify: .Center, ..ui.Box.fixed(GRAB.w, GRAB.h) }) { mut v =>
+            if shows { for n in 0..3 { v.rect("dot$n", ui.Box { style: v.style(ui.Style { corners: .Circle, ..fill(ink.alpha(0.85)) }), ..ui.Box.fixed(4.0, 4.0) }) } }
+        }
+        v.on_input_masked(ui.InputMask.pointer().with(.Key), |move e| match e.kind {
+            .Move | .Down { button: .Left, .. } | .Up { .. } | .Cancel | .Leave | .Key { key: .Escape, .. } => .Send(.Handle(move e))
+            _ => .Pass
+        })
+    }
+}
+
+/// The small picture of a carried pane, with the pointer in its middle.
+fn Frame.carry_view<E, M>(f: Frame<E>, mut v: ui.View<Event<M>>) {
+    let .Some(c) = f.carry else { return }
+    if !c.moves { return }
+    let .Some(i) = f.at(c.pane) else { return }
+    let (w, h) = (c.home.w * SMALL, c.home.h * SMALL)
+    let (x, y) = (std.num.max<f32>(c.now.0 - w * 0.5, 0.0), std.num.max<f32>(c.now.1 - h * 0.5, 0.0))
+    let look = ui.Style { radius: 6.0, clip_children: true, shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.4, bg: .Some(bx.kit.paint(f.live[i].pane.background().alpha(1.0))) }
+    over(mut v, "carried", x, y) { mut v =>
+        v.stack("card", ui.Box { style: v.style(look), ..ui.Box.fixed(w, h) }) { mut v =>
+            v.stack("pane", ui.Box { style: v.style(ui.Style { scale: SMALL, anchor_x: 0.0, anchor_y: 0.0 }), ..ui.Box.fixed(c.home.w, c.home.h) }) { mut v => f.live[i].pane.draw_terminal(mut v) }
+        }
+    }
+}

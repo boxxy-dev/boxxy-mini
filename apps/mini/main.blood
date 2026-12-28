@@ -1,0 +1,100 @@
+/// Boxxy Mini: gives the packages their name, folders and start options, and opens the window.
+namespace bx.mini
+
+const APP_NAME: str = "Boxxy Mini"
+priv const NAME: str = "boxxy-mini"
+/// Enough for a scene to load what it shows.
+priv const SNAP_FRAMES: u64 = 16
+
+/// Options that only make sense while working on the program.
+priv fn own_options() -> Vec<bx.cli.Opt> {
+    [
+        bx.cli.Opt { name: "list-scenes", help: "List the scenes that --scene can show" }
+        bx.cli.Opt { name: "scene", kind: .Text, value: "NAME", help: "Show one prepared screen instead of a terminal" }
+        bx.cli.Opt { name: "snap", kind: .Text, value: "PATH", help: "Write the scene to a PNG without opening a window" }
+    ]
+}
+
+priv fn about(updates_itself: bool = false) -> bx.cli.About { bx.cli.About { updates_itself, name: APP_NAME, program: NAME, version: VERSION, commit: COMMIT, channel: CHANNEL, env: product().env, own: own_options() } }
+
+pub fn product() -> bx.core.Product {
+    bx.core.Product { id: "dev.boxxy.BoxxyMini", dir: "boxxy-mini", env: "BOXXY_MINI" }
+}
+
+pub fn seed() -> bx.core.Seed {
+    bx.core.Seed {
+        files: ["settings.json", "state.json", "keybindings.toml"]
+        dirs: ["user", "themes", "bookmarks"]
+        skip: ["runs"]
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs, std.sys.FsSys, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Clock.Live, std.os.Libc, pty.PtySys, ui.WindowHost, ui.ChromeHost, ui.terminal.KittyTransferSys, bx.desktop.Fonts, bx.desktop.Portal, bx.desktop.Notifier, bx.launch.Shells.Local } {
+        let args = std.os.args()
+        // Another copy waits for this one, see `updates.blood`, `usage.blood` and `store.blood`.
+        if args.len() == 2 && args[0] == UPDATE_TASK { return run_update_task(args[1]) }
+        if args.len() == 2 && args[0] == USAGE_TASK { return run_usage_task(args[1]) }
+        if args.len() == 3 && args[0] == STORE_TASK { return run_store_task(args[1], args[2]) }
+        let folder = here()
+        match try bx.cli.parse(args, folder, own_options()) {
+            .Ok(p) => start(p, folder)
+            .Err(e) => bx.cli.refuse(about(), e)
+        }
+    }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("$NAME: $text") }
+
+priv fn start(p: bx.cli.Parsed, folder: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, pty.PtySys, ui.WindowHost, ui.ChromeHost, ui.terminal.KittyTransferSys, bx.launch.Shells, bx.desktop.Fonts, bx.desktop.Portal, bx.desktop.Notifier } {
+    if p.has("list-scenes") {
+        let names = [s.name.clone() for s in scenes()]
+        return if (try std.sys.Stdio.write_out("${std.text.join(names, "\n")}\n")).is_ok() { 0 } else { 1 }
+    }
+    let place = bx.core.place(product(), p.start)
+    let .Launch(launch) = p.task else {
+        let themes = if p.task is .Doctor { .. } { theme_entries(place.config_dir) } else { [] }
+        return bx.cli.run(about(updates_itself(place)), p.task, place, themes)
+    }
+    let name = p.value("scene") ?? "live"
+    let .Some(scene) = find_scene(name) else {
+        say("there is no scene '$name'. --list-scenes shows all of them")
+        return 2
+    }
+    if place.ignored_dir is .Some(dir) { say("ignoring the settings folder '$dir': it is not an absolute path") }
+    // A picture shows the same on every machine, so it reads and leaves nothing.
+    if p.value("snap") is .Some(path) { return show_scene(place, scene, .Some(path)) }
+    let hold = try { bx.core.prepare(place, seed())? } catch {
+        std.sys.IoError { path, kind } => {
+            say("cannot use the folder $path: $kind")
+            return 1
+        }
+    }
+    defer hold.release()
+    if name != "live" { return show_scene(place, scene, .None) }
+    let request = Request { launch: launch.clone(), token: std.sys.Env.var_non_empty("XDG_ACTIVATION_TOKEN") ?? "" }
+    let door = bx.single.enter(place.runtime_dir, socket_name(place), std.json.encode(request))
+    if door.is_told() {
+        door.close()
+        return 0
+    }
+    open_live(place, move request, move door, folder)
+}
+
+priv fn open_live(place: bx.core.Place, move request: Request, move door: bx.single.Door, folder: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, pty.PtySys, ui.WindowHost, ui.ChromeHost, ui.terminal.KittyTransferSys, bx.launch.Shells, bx.desktop.Fonts, bx.desktop.Portal, bx.desktop.Notifier } {
+    if request.launch.folder is .None { request.launch.folder = .Some(folder.clone()) }
+    let (desktop, watch) = bx.desktop.watch()
+    let memory = read_memory(place, desktop)
+    sync_files_menu(place, memory.settings.nautilus_integration)
+    let updates = open_updates(place)
+    run_windows(place, .None, move memory, move watch, move door, move updates, open_store(place), open_usage(place), request, .None)
+}
+
+priv fn show_scene(place: bx.core.Place, scene: Scene, snap: Option<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, pty.PtySys, ui.WindowHost, ui.ChromeHost, ui.terminal.KittyTransferSys, bx.launch.Shells, bx.desktop.Fonts, bx.desktop.Portal, bx.desktop.Notifier } {
+    if scene.page is .Some(page) { return run_gallery(place, page, scene.theme, snap) }
+    let own = Memory { settings: sample_settings(scene), keymap: bx.keys.keymap(bx.keys.actions(), []), desktop: bx.desktop.Settings {} }
+    run_windows(place, .Some(scene.clone()), move own, bx.desktop.Watch.none(), bx.single.Door.none(), Updates.none(), Storekeeper.none(), Usage.none(), Request {}, snap)
+}

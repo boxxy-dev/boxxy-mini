@@ -1,0 +1,248 @@
+/// How the panes of a tab share its room. Knows them only by their numbers.
+namespace bx.splits
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Side { Left, Right, Up, Down }
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Area { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+/// The line between two parts.
+@derive(Copy, std.Eq, std.Show)
+pub struct Divider {
+    pub id: u64
+    /// Stands between left and right. If not, it lies between top and bottom.
+    pub upright: bool
+    pub area: Area
+    /// The room that the two parts share, and which part of it the first one has.
+    pub extent: f32
+    pub ratio: f32
+}
+
+/// `first` and `second` are places in `Tree.nodes`.
+@derive(Copy, std.Eq, std.Show)
+priv enum Node {
+    Pane(u64)
+    Split { id: u64, upright: bool, ratio: f32, first: u64, second: u64 }
+}
+
+@derive(std.Eq, std.Show)
+pub struct Tree {
+    /// The first one is the root.
+    priv nodes: Vec<Node>
+    priv next_split: u64 = 1
+    /// The pane that has the keyboard while the tab shows.
+    pub active: u64
+    /// The active pane covers the others.
+    pub maximized: bool = false
+}
+
+pub const MIN_RATIO: f32 = 0.12
+pub const MAX_RATIO: f32 = 0.88
+pub const LINE: f32 = 1.0
+
+pub fn Tree.new(pane: u64) -> Tree { Tree { nodes: [.Pane(pane)], active: pane } }
+
+pub fn Tree.is_split(t: Tree) -> bool { t.nodes[0] is .Split { .. } }
+
+/// All panes, from left to right and top to bottom.
+pub fn Tree.panes(t: Tree) -> Vec<u64> {
+    let out: Vec<u64> = []
+    t.collect(0, mut out)
+    out
+}
+
+priv fn Tree.collect(t: Tree, at: u64, mut out: Vec<u64>) {
+    match t.nodes[at] {
+        .Pane(id) => out.push(id)
+        .Split { first, second, .. } => {
+            t.collect(first, mut out)
+            t.collect(second, mut out)
+        }
+    }
+}
+
+priv fn Tree.place_of(t: Tree, pane: u64) -> Option<u64> {
+    for i in 0..t.nodes.len() { if t.nodes[i] == Node.Pane(pane) { return .Some(i) } }
+    .None
+}
+
+pub fn Tree.has(t: Tree, pane: u64) -> bool { t.place_of(pane) is .Some(_) }
+
+/// Puts the pane `new` beside `at`. Both get half of the room, and `new` the keyboard.
+pub fn Tree.split(mut t: Tree, at: u64, side: Side, new: u64) -> bool {
+    if t.has(new) { return false }
+    let .Some(place) = t.place_of(at) else { return false }
+    let first = t.nodes.len()
+    let before = side is .Left | .Up
+    t.nodes.push(.Pane(if before { new } else { at }))
+    t.nodes.push(.Pane(if before { at } else { new }))
+    t.nodes[place] = .Split { id: t.next_split, upright: side is .Left | .Right, ratio: 0.5, first, second: first + 1 }
+    t.next_split += 1
+    t.maximized = false
+    t.active = new
+    true
+}
+
+/// Takes a pane out, and its neighbor gets the room. False for the last one, which stays.
+pub fn Tree.remove(mut t: Tree, pane: u64) -> bool {
+    if !t.is_split() || !t.has(pane) { return false }
+    let nodes: Vec<Node> = []
+    let _ = t.copy_without(0, pane, mut nodes)
+    t.nodes = nodes
+    if t.active == pane { t.active = t.panes()[0] }
+    if !t.is_split() { t.maximized = false }
+    true
+}
+
+/// Copies the part of the tree at `at` without a pane, and returns where it is now.
+priv fn Tree.copy_without(t: Tree, at: u64, pane: u64, mut out: Vec<Node>) -> u64 {
+    let place = out.len()
+    match t.nodes[at] {
+        .Pane(id) => out.push(.Pane(id))
+        .Split { id, upright, ratio, first, second } => {
+            if t.nodes[first] == Node.Pane(pane) { return t.copy_without(second, pane, mut out) }
+            if t.nodes[second] == Node.Pane(pane) { return t.copy_without(first, pane, mut out) }
+            out.push(t.nodes[at])
+            let one = t.copy_without(first, pane, mut out)
+            let two = t.copy_without(second, pane, mut out)
+            out[place] = .Split { id, upright, ratio, first: one, second: two }
+        }
+    }
+    place
+}
+
+/// Moves a pane beside another one of the same tree.
+pub fn Tree.move_beside(mut t: Tree, pane: u64, at: u64, side: Side) -> bool {
+    if pane == at || !t.has(at) || !t.remove(pane) { return false }
+    t.split(at, side, pane)
+}
+
+/// Two panes change places. The room of each place stays as it is.
+pub fn Tree.swap(mut t: Tree, a: u64, b: u64) -> bool {
+    let .Some(i) = t.place_of(a) else { return false }
+    let .Some(j) = t.place_of(b) else { return false }
+    if i == j { return false }
+    t.nodes[i] = .Pane(b)
+    t.nodes[j] = .Pane(a)
+    true
+}
+
+/// Gives the first part of a split this much of the room.
+pub fn Tree.set_ratio(mut t: Tree, split: u64, to: f32) -> bool {
+    for i in 0..t.nodes.len() {
+        if t.nodes[i] is .Split { id, upright, first, second, .. } && id == split {
+            t.nodes[i] = .Split { id, upright, ratio: std.f32.clamp(to, MIN_RATIO, MAX_RATIO), first, second }
+            return true
+        }
+    }
+    false
+}
+
+/// Divides every split in the middle.
+pub fn Tree.equalize(mut t: Tree) {
+    for i in 0..t.nodes.len() { if t.nodes[i] is .Split { id, .. } { let _ = t.set_ratio(id, 0.5) } }
+}
+
+pub fn Tree.focus(mut t: Tree, pane: u64) -> bool {
+    if !t.has(pane) { return false }
+    t.active = pane
+    true
+}
+
+/// Gives the keyboard to the closest pane on that side.
+pub fn Tree.focus_side(mut t: Tree, side: Side, w: f32, h: f32) -> bool {
+    let .Some(next) = t.neighbor(side, w, h) else { return false }
+    t.focus(next)
+}
+
+/// The active pane and the closest one on that side change places.
+pub fn Tree.swap_side(mut t: Tree, side: Side, w: f32, h: f32) -> bool {
+    let .Some(next) = t.neighbor(side, w, h) else { return false }
+    t.swap(t.active, next)
+}
+
+pub fn Tree.toggle_maximize(mut t: Tree) -> bool {
+    if !t.is_split() { return false }
+    t.maximized = !t.maximized
+    true
+}
+
+/// The panes that show in a room of this size, and the lines between them.
+pub fn Tree.layout(t: Tree, w: f32, h: f32) -> (Vec<(u64, Area)>, Vec<Divider>) {
+    let whole = Area { x: 0.0, y: 0.0, w: std.f32.max(w, 1.0), h: std.f32.max(h, 1.0) }
+    if t.maximized { return ([(t.active, whole)], []) }
+    t.divide(whole)
+}
+
+/// The room of every pane, also while one covers the others.
+pub fn Tree.areas(t: Tree, w: f32, h: f32) -> Vec<(u64, Area)> {
+    t.divide(Area { x: 0.0, y: 0.0, w: std.f32.max(w, 1.0), h: std.f32.max(h, 1.0) }).0
+}
+
+priv fn Tree.divide(t: Tree, whole: Area) -> (Vec<(u64, Area)>, Vec<Divider>) {
+    let panes: Vec<(u64, Area)> = []
+    let lines: Vec<Divider> = []
+    t.divide_at(0, whole, mut panes, mut lines)
+    (panes, lines)
+}
+
+priv fn Tree.divide_at(t: Tree, at: u64, a: Area, mut panes: Vec<(u64, Area)>, mut lines: Vec<Divider>) {
+    match t.nodes[at] {
+        .Pane(id) => panes.push((id, a))
+        .Split { id, upright, ratio, first, second } => {
+            let extent = std.f32.max((if upright { a.w } else { a.h }) - LINE, 2.0)
+            let part = std.f32.clamp(std.f32.round(extent * ratio), 1.0, extent - 1.0)
+            let (one, line, two) = if upright {
+                (Area { w: part, ..a }, Area { x: a.x + part, w: LINE, ..a }, Area { x: a.x + part + LINE, w: extent - part, ..a })
+            } else {
+                (Area { h: part, ..a }, Area { y: a.y + part, h: LINE, ..a }, Area { y: a.y + part + LINE, h: extent - part, ..a })
+            }
+            lines.push(Divider { id, upright, area: line, extent, ratio })
+            t.divide_at(first, one, mut panes, mut lines)
+            t.divide_at(second, two, mut panes, mut lines)
+        }
+    }
+}
+
+/// The closest pane on one side of the active one. None while it covers the others.
+pub fn Tree.neighbor(t: Tree, side: Side, w: f32, h: f32) -> Option<u64> {
+    if t.maximized { return .None }
+    let areas = t.areas(w, h)
+    let from: (f32, f32) = (0.0, 0.0)
+    for (id, a) in areas { if id == t.active { from = a.middle() } }
+    let best: Option<(u64, f32)> = .None
+    for (id, a) in areas {
+        let (x, y) = a.middle()
+        let (dx, dy) = (x - from.0, y - from.1)
+        let is_there = match side { .Left => dx < -1.0, .Right => dx > 1.0, .Up => dy < -1.0, .Down => dy > 1.0 }
+        if !is_there { continue }
+        // Straight ahead counts more than close by.
+        let far = if side is .Left | .Right { dx.abs() + dy.abs() * 2.0 } else { dy.abs() + dx.abs() * 2.0 }
+        if best is .Some(b) && b.1 <= far { continue }
+        best = .Some((id, far))
+    }
+    if best is .Some(b) { .Some(b.0) } else { .None }
+}
+
+pub fn Area.middle(a: Area) -> (f32, f32) { (a.x + a.w * 0.5, a.y + a.h * 0.5) }
+
+pub fn Area.contains(a: Area, x: f32, y: f32) -> bool { x >= a.x && x < a.x + a.w && y >= a.y && y < a.y + a.h }
+
+/// The side that a point is closest to, where a dropped pane goes.
+pub fn Area.side_at(a: Area, x: f32, y: f32) -> Side {
+    let dx = std.f32.clamp((x - a.x) / std.f32.max(a.w, 1.0), 0.0, 1.0) - 0.5
+    let dy = std.f32.clamp((y - a.y) / std.f32.max(a.h, 1.0), 0.0, 1.0) - 0.5
+    if dx.abs() >= dy.abs() { if dx < 0.0 { .Left } else { .Right } } else if dy < 0.0 { .Up } else { .Down }
+}
+
+/// The half on one side, which a dropped pane would take.
+pub fn Area.half(a: Area, side: Side) -> Area {
+    let (w, h) = (a.w * 0.5, a.h * 0.5)
+    match side {
+        .Left => Area { w, ..a }
+        .Right => Area { x: a.x + w, w, ..a }
+        .Up => Area { h, ..a }
+        .Down => Area { y: a.y + h, h, ..a }
+    }
+}

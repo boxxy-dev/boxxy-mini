@@ -1,0 +1,204 @@
+/// What is wrong with installed themes, for `+doctor`.
+namespace bx.theme
+
+@derive(std.Eq, std.Show)
+pub struct Report {
+    pub id: str
+    pub uuid: Option<str> = .None
+    pub schema_version: i64 = 0
+    pub legacy: bool = false
+    pub warnings: Vec<str> = []
+    /// Why the theme can't be used or shared.
+    pub error: Option<str> = .None
+}
+
+priv const SCHEMA: i64 = 2
+priv const MAX_DESCRIPTION: u64 = 160
+
+/// One report for each theme, sorted by id.
+pub fn check(entries: [Entry]) -> Vec<Report> {
+    let sorted = [e.clone() for e in entries if !e.name.starts_with(".") && !std.text.eq_ignore_ascii_case(e.name, "README.md")]
+    sorted.sort_by { a, b => a.name.cmp(b.name) }
+    let reports: Vec<Report> = []
+    let uuids: Map<str, str> = Map.new()
+    for e in sorted {
+        if e.kind == .File || e.kind == .Other { continue }
+        let r = check_package(e)
+        if r.error is .None && r.uuid is .Some(uuid) {
+            if uuids.get_view(uuid) is .Some(other) {
+                r.error = .Some("${r.id}/$THEME: duplicate id '$uuid' (already used by '$other')")
+            } else { uuids.insert(uuid.clone(), r.id.clone()) }
+        }
+        reports.push(r)
+    }
+    let packages = [r.id.clone() for r in reports if r.error is .None]
+    for e in sorted { if e.kind == .File && is_toml(e.name) { reports.push(check_legacy(e, packages)) } }
+    reports.sort_by { a, b => a.id.cmp(b.id).then(a.legacy.cmp(b.legacy)) }
+    reports
+}
+
+pub fn check_package(e: Entry) -> Report {
+    let r = Report { id: e.name.clone() }
+    let refused = if e.kind == .Link { "symlinks are not allowed" }
+        else if is_official(e.name) { "slug is reserved by a built-in theme" }
+        else if !is_valid_id(e.name) { "invalid slug (must be lowercase kebab-case, max $MAX_ID chars)" }
+        else { "" }
+    if refused != "" {
+        r.error = .Some("${e.name}: $refused")
+        return r
+    }
+    try { inspect(e, mut r)? } catch { Error { message } => { r.error = .Some("${e.name}/$message") } }
+    r
+}
+
+priv fn check_legacy(e: Entry, packages: [str]) -> Report {
+    let id = id_of(stem(e.name))
+    let r = Report { id: id.clone(), schema_version: 1, legacy: true }
+    if is_official(id) {
+        r.error = .Some("${e.name}: slug is reserved by a built-in theme")
+        return r
+    }
+    let .Some(text) = e.text else {
+        r.error = .Some("${e.name} can't be read")
+        return r
+    }
+    try { let _ = parse_legacy(id, text)? } catch {
+        Error { message } => {
+            r.error = .Some(message)
+            return r
+        }
+    }
+    r.warnings.push(if packages.any({ p => p == id }) {
+        "${e.name}: legacy v1 theme is shadowed by Themes v2 folder '$id/' and ignored (remove '${e.name}' to clean up)"
+    } else {
+        "${e.name}: legacy v1 single-file theme (still supported; migrate to '$id/$MANIFEST' + '$id/$THEME')"
+    })
+    r
+}
+
+priv fn inspect(e: Entry, mut r: Report) fails { Error } {
+    let id = e.name
+    let _ = text_of(e.files, THEME)?
+    inspect_manifest(id, parse_manifest(text_of(e.files, MANIFEST)?)?, mut r)?
+    inspect_theme(id, parse_look(THEME, text_of(e.files, THEME)?)?, mut r)?
+    if file(e.files, CUSTOM) is .Some(custom) {
+        if custom.kind != .File { fail Error { message: "$CUSTOM must be a regular file" } }
+        inspect_custom(id, parse_look(CUSTOM, text_of(e.files, CUSTOM)?)?, mut r)?
+    }
+    for f in e.files {
+        if f.kind == .Link { fail Error { message: "${f.name}: symlinks are not allowed in theme packages" } }
+        if f.kind == .Folder && !f.name.starts_with(".") { r.warnings.push("$id/${f.name}/: unexpected subdirectory inside theme package") }
+    }
+}
+
+priv fn inspect_manifest(id: str, m: Manifest, mut r: Report) fails { Error } {
+    r.schema_version = m.schema_version
+    if m.schema_version < SCHEMA { fail Error { message: "$MANIFEST: schema_version must be >= $SCHEMA (got ${m.schema_version})" } }
+    if m.schema_version > SCHEMA {
+        r.warnings.push("$id: $MANIFEST uses newer schema_version = ${m.schema_version} (running v$SCHEMA); unknown fields will be ignored")
+    }
+    if !is_semver(m.version) { fail Error { message: "$MANIFEST: [package].version '${m.version}' must be valid SemVer (e.g. '1.0.0')" } }
+    if m.authors.is_empty() { r.warnings.push("$id: [package].authors in $MANIFEST is empty") }
+    let description = m.description.trim()
+    if description == "" { r.warnings.push("$id: [package].description in $MANIFEST is empty") }
+    if std.text.char_count(description) > MAX_DESCRIPTION { r.warnings.push("$id: [package].description exceeds $MAX_DESCRIPTION characters") }
+    if m.license.trim() == "" { r.warnings.push("$id: [package].license in $MANIFEST is empty") }
+    if m.tags.len() > MAX_TAGS {
+        r.warnings.push("$id: [package].tags has more than $MAX_TAGS tags (extra tags are truncated)")
+    } else if m.tags.any({ t => !is_valid_id(t.trim()) }) {
+        r.warnings.push("$id: [package].tags should use lowercase kebab-case strings")
+    }
+    if m.has_homepage && !m.homepage.trim().starts_with("https://") {
+        fail Error { message: "$MANIFEST: [package].homepage must start with 'https://'" }
+    }
+    if m.min_version is .Some(version) && !is_semver(version) {
+        fail Error { message: "$MANIFEST: [package].min_boxxy_version '$version' must be valid SemVer" }
+    }
+    for (key, path) in m.assets { check_path("$MANIFEST: [assets].$key", path.trim())? }
+    let palette = m.palette.trim()
+    if m.has_palette && palette == "" { r.warnings.push("$id: [pairing].recommended_palette in $MANIFEST is empty") }
+    if palette != "" && bx.palettes.find(palette) is .None {
+        r.warnings.push("$id: [pairing].recommended_palette '$palette' does not match any built-in terminal palette")
+    }
+    let partner = m.partner.trim()
+    if m.has_partner && (!is_valid_id(partner) || is_official(partner) || partner == id) {
+        r.warnings.push("$id: [pairing].partner_theme '$partner' must be the slug of another theme")
+    }
+}
+
+/// An asset has to stay inside the folder of its theme.
+priv fn check_path(what: str, path: str) fails { Error } {
+    let inside = path != "" && !path.starts_with("/") && !path.contains("\\") && !path.contains("\0")
+    for part in path.split("/") { if part == "." || part == ".." { inside = false } }
+    if !inside { fail Error { message: "$what: '$path' must be a path inside the theme directory" } }
+}
+
+priv fn inspect_theme(id: str, l: Look, mut r: Report) fails { Error } {
+    if l.id is .Some(raw_id) {
+        r.uuid = uuid_v4(raw_id)
+        if r.uuid is .None { fail Error { message: "$THEME: id '$raw_id' must be a valid UUIDv4" } }
+    } else { r.warnings.push("$id: $THEME omits 'id' (a stable UUIDv4 is required to share it in a store)") }
+    if (l.name ?? "").trim() == "" { fail Error { message: "$THEME: missing non-empty 'name'" } }
+    let .Some(mode) = l.mode else { fail Error { message: "$THEME: missing required 'mode' ('light' or 'dark')" } }
+    check_mode(THEME, mode)?
+    inspect_look(id, THEME, l, mut r)?
+    let (dark, colors) = resolve(l, THEME)?
+    if colors.window.is_dark() != dark {
+        let seems = if dark { "light" } else { "dark" }
+        r.warnings.push("$id: $THEME mode is '${mode.trim()}' but window_bg (${colors.window.hex()}) luminance suggests '$seems'")
+    }
+}
+
+priv fn inspect_custom(id: str, l: Look, mut r: Report) fails { Error } {
+    if l.mode is .Some(mode) { check_mode(CUSTOM, mode)? }
+    inspect_look(id, CUSTOM, l, mut r)?
+}
+
+priv fn check_mode(file: str, mode: str) fails { Error } {
+    let mode = mode.trim()
+    if mode != "light" && mode != "dark" { fail Error { message: "$file: mode must be 'light' or 'dark' (got '$mode')" } }
+}
+
+/// What `THEME.toml` and `custom.toml` have in common.
+priv fn inspect_look(id: str, file: str, l: Look, mut r: Report) fails { Error } {
+    if l.style is .Some(style) && Style.parse(style) is .None {
+        r.warnings.push("$id: unknown style '$style' in $file ('tactile', 'soft' or 'glass'); it is ignored")
+    }
+    check_colors(l.colors, file, "colors", COLOR_KEYS)?
+    check_colors(l.status, file, "status", STATUS_KEYS)?
+    for key in l.colors.unknown { r.warnings.push("$id: unknown [colors] key '$key' in $file") }
+    for key in l.status.unknown { r.warnings.push("$id: unknown [status] key '$key' in $file") }
+}
+
+/// SemVer 2.0: `1.2.3`, maybe with `-pre.1` and `+build`.
+pub fn is_semver(text: str) -> bool {
+    let core = text.trim()
+    if (try std.text.split_once(core, "+")) is .Ok(p) {
+        if !is_idents(p.after) { return false }
+        core = p.before.clone()
+    }
+    if (try std.text.split_once(core, "-")) is .Ok(p) {
+        if !is_idents(p.after) { return false }
+        core = p.before.clone()
+    }
+    let parts = core.split(".")
+    if parts.len() != 3 { return false }
+    for part in parts {
+        if part == "" || part.len() > 10 || (part.len() > 1 && part.starts_with("0")) { return false }
+        let n: u64 = 0
+        for i in 0..part.len() {
+            if !std.text.is_ascii_digit(part.byte(i)) { return false }
+            n = n * 10 + (part.byte(i) - '0').to_u64()
+        }
+        if n > 0xffff_ffff { return false }
+    }
+    true
+}
+
+priv fn is_idents(text: str) -> bool {
+    for part in text.split(".") {
+        if part == "" { return false }
+        for i in 0..part.len() { if !std.text.is_ascii_alnum(part.byte(i)) && part.byte(i) != '-' { return false } }
+    }
+    true
+}

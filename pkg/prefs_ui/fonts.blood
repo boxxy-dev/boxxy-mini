@@ -1,0 +1,129 @@
+/// "Pick a Font": every installed family in its own letters, with a search, a preview and the size.
+/// Nothing changes until Select.
+namespace bx.prefs_ui
+
+/// The terminal shows the desktop's own font for monospaced text under this name.
+priv const USUAL: str = "Monospace"
+const SMALLEST: u16 = 6
+const LARGEST: u16 = 72
+/// How many fonts are loaded in one turn of the window's loop, so that it never waits long.
+priv const AT_ONCE: u64 = 6
+
+struct Chooser {
+    open: bool = false
+    families: Vec<bx.desktop.Family> = []
+    /// The places in `families` of those in the list.
+    shown: Vec<u64> = []
+    search: bx.kit.Input = bx.kit.Input {}
+    monospaced: bool = true
+    family: str = ""
+    size: u16 = 12
+    /// The font slots of the families that were loaded. They stay, because nothing frees a slot.
+    faces: Map<str, u8> = Map.new()
+    /// Whether the chosen one has to be scrolled to.
+    follow: bool = true
+}
+
+pub enum FontEvent {
+    Search(bx.kit.FieldEvent)
+    Monospaced
+    Pick(str)
+    /// Goes that many rows further.
+    Move(i64)
+    Size(u16)
+    Cancel
+    Select
+}
+
+fn Chooser.start(mut c: Chooser, family: str, size: u16) {
+    c.open = true
+    c.search = bx.kit.Input {}
+    c.monospaced = true
+    c.family = family.clone()
+    c.size = std.num.clamp<u16>(size, SMALLEST, LARGEST)
+    c.follow = true
+    c.find()
+}
+
+/// Hands over what is installed, after `Ask.LoadFonts`.
+pub fn Prefs.set_families(mut p: Prefs, families: [bx.desktop.Family]) {
+    let all: Vec<bx.desktop.Family> = [bx.desktop.Family { name: USUAL.clone(), monospaced: true }]
+    for f in families { if std.text.lower(f.name) != std.text.lower(USUAL) { all.push(f.clone()) } }
+    p.chooser.take(move all)
+}
+
+priv fn Chooser.take(mut c: Chooser, move families: Vec<bx.desktop.Family>) {
+    for f in families {
+        if std.text.lower(f.name) == std.text.lower(c.family) {
+            c.family = f.name.clone()
+            // Some fonts for terminals don't say that they are monospaced.
+            if !f.monospaced { c.monospaced = false }
+        }
+    }
+    c.families = move families
+    c.find()
+}
+
+priv fn Chooser.find(mut c: Chooser) {
+    let needle = std.text.lower(c.search.text.value.trim())
+    c.shown = [i for i in 0..c.families.len() if (c.families[i].monospaced || !c.monospaced) && std.text.lower(c.families[i].name).contains(needle)]
+}
+
+/// The place of the chosen family in the list.
+fn Chooser.place(c: Chooser) -> Option<u64> {
+    for i in 0..c.shown.len() { if c.families[c.shown[i]].name == c.family { return .Some(i) } }
+    .None
+}
+
+/// Returns whether the user chose a font.
+fn Chooser.update<Msg>(mut c: Chooser, move e: FontEvent, mut cmds: ui.Cmds<Msg>) -> bool {
+    match move e {
+        .Search(change) => {
+            c.search.update(move change, mut cmds)
+            c.follow = true
+            c.find()
+        }
+        .Monospaced => {
+            c.monospaced = !c.monospaced
+            c.follow = true
+            c.find()
+        }
+        .Pick(family) => {
+            c.family = move family
+            c.follow = false
+        }
+        .Move(by) => if !c.shown.is_empty() {
+            let last = c.shown.len().to_i64() - 1
+            let to = if c.place() is .Some(at) { std.num.clamp<i64>(at.to_i64() + by, 0, last) } else { 0 }
+            c.family = c.families[c.shown[to.to_u64()]].name.clone()
+            c.follow = true
+        }
+        .Size(to) => c.size = std.num.clamp<u16>(to, SMALLEST, LARGEST)
+        .Cancel => c.open = false
+        .Select => if c.open {
+            c.open = false
+            return true
+        }
+    }
+    false
+}
+
+/// Loads some more of the fonts that the list shows, from the chosen one on. They go into the slots
+/// from `first` on. Call it after each turn of the window's loop. Returns whether to draw again.
+pub fn Prefs.work(mut p: Prefs, mut w: ui.Window, first: u8) -> bool needs { ui.WindowHost } {
+    if !p.chooser.open || !p.open { return false }
+    let n = p.chooser.shown.len()
+    let start = p.chooser.place() ?? 0
+    let loaded: u64 = 0
+    for i in 0..n {
+        let slot = first.to_u64() + p.chooser.faces.len()
+        // The last slot is Blood's own.
+        if loaded == AT_ONCE || slot >= 255 { break }
+        let name = p.chooser.families[p.chooser.shown[(start + i) % n]].name.clone()
+        if p.chooser.faces.lookup(name) is .Some(_) { continue }
+        let _ = w.font(slot.to_u8(), bx.kit.font_pattern(if name == USUAL { "monospace" } else { name }, "weight=80"), 0)
+        p.chooser.faces.insert(name, slot.to_u8())
+        loaded += 1
+    }
+    loaded > 0
+}

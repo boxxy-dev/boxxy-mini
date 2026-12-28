@@ -1,0 +1,112 @@
+/// Draws the tab with the updates of installed themes, and says how many there are.
+namespace bx.store_ui
+
+priv const CHECK: f32 = 20.0
+priv const ROW: f32 = 56.0
+
+/// How many updates are how far.
+@derive(Copy)
+struct Counts { open: u64 = 0, running: u64 = 0, done: u64 = 0, marked: u64 = 0 }
+
+fn Counts.of(s: Store) -> Counts {
+    let c = Counts {}
+    for u in s.stock.updates() {
+        if u.is_running() { c.running += 1 } else if u.is_done() { c.done += 1 } else { c.open += 1 }
+        if s.is_marked(u) { c.marked += 1 }
+    }
+    c
+}
+
+/// What the footer says beside its buttons.
+fn Counts.hint(c: Counts) -> str {
+    if c.done > 0 { if c.open > 0 { "${c.done} updated · ${c.open} remaining" } else { "${c.done} updated" } }
+    else if c.marked < c.open { "${c.marked} of ${c.open} selected" }
+    else { "" }
+}
+
+/// The button for all marked updates, and whether it can be pressed.
+fn Counts.button(c: Counts) -> Option<(str, bool)> {
+    if c.running > 0 { .Some(("Updating…", false)) }
+    else if c.open == 0 { .None }
+    else if c.marked == 0 { .Some(("Update Selected", false)) }
+    else if c.marked >= 2 && c.marked == c.open { .Some(("Update All (${c.marked})", true)) }
+    else { .Some(("Update Selected (${c.marked})", true)) }
+}
+
+fn Store.status_line(s: Store, c: Counts) -> str {
+    if c.running > 0 { return if c.running == 1 { "Updating 1 theme…" } else { "Updating ${c.running} themes…" } }
+    if s.stock.load == .Loading { return "Checking installed themes…" }
+    if c.open == 1 { return "1 theme update available." }
+    if c.open > 0 { return "${c.open} theme updates available." }
+    if c.done > 0 { "All updates installed successfully." } else { "All installed themes are up to date." }
+}
+
+/// The second line of an update.
+fn Update.detail(u: Update) -> str {
+    match u.stage {
+        .Some(.Waiting) => return "Waiting…"
+        .Some(.Running) => return "Downloading and installing…"
+        .Some(.Done) => return "Updated to ${u.to}"
+        .Some(.Failed(why)) => return "Update failed — $why"
+        .None => {}
+    }
+    std.text.join([part.clone() for part in ["${u.from} → ${u.to}", u.item.news.clone(), u.changes.clone(), bx.store.size_text(u.item.size)] if !part.is_empty()], " · ")
+}
+
+/// `room` is the width of the tab.
+fn Store.updates_tab(s: Store, k: bx.kit.Kit, _room: f32, mut v: ui.View<Event>) {
+    let t = k.tokens
+    let all = s.stock.updates()
+    k.text(mut v, "status", s.status_line(Counts.of(s)), bx.theme.CAPTION, t.popover_text.alpha(QUIET))
+    v.describe_live_polite()
+    if all.is_empty() {
+        if s.stock.load == .Loading { waiting(k, mut v, "Checking installed themes for updates…") } else { at_rest(k, mut v, "Everything is Up to Date", "All installed Boxxy Store themes are current.") }
+        return
+    }
+    // Room for the shadow of the list.
+    k.scroll(mut v, "updates-${s.visit}", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets { left: 0.0, top: 2.0, right: 6.0, bottom: 8.0 } }) { mut v =>
+        k.text(mut v, "title", "Store Themes", bx.theme.HEADING, t.popover_text)
+        k.list(mut v, "rows", all.len(), t.popover) { mut v, i => s.update_row(k, all[i], mut v) }
+    }
+}
+
+priv fn Store.update_row(s: Store, k: bx.kit.Kit, u: Update, mut v: ui.View<Event>) {
+    let t = k.tokens
+    let slug = u.item.theme.id
+    v.row(slug, ui.Box { min_h: ROW, gap: 12.0, align: .Center, pad: ui.Insets.xy(14.0, 9.0) }) { mut v =>
+        s.check_box(k, u, mut v)
+        quad(k, mut v, u.item.theme)
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            k.text(mut v, "name", u.item.theme.name, bx.theme.BODY, t.card_text)
+            k.text(mut v, "detail", u.detail(), bx.theme.SUBTITLE, if u.stage is .Some(.Failed(_)) { t.danger.text } else { t.card_text.alpha(QUIET) })
+        }
+        if u.edited && !u.is_done() { pill(k, mut v, "edited", "Locally modified", t.warning.fill, t.warning.on, t.control_border) }
+        s.web_button(k, slug, mut v)
+        k.button(mut v, "manage", bx.kit.Button { label: "Manage", tone: .Flat, name: "Show ${u.item.theme.name} among the themes" }, .Reveal(slug.clone()))
+        if u.is_running() { ui.kit.spinner(mut v, "spinner", 18.0, bx.kit.paint(t.accent)) }
+        else if u.is_done() { pill(k, mut v, "done", "Updated", t.card_text.alpha(0.1), t.card_text.alpha(0.9), t.outline(t.ink.alpha(0.6))) }
+        else {
+            let label = if u.stage is .Some(_) { "Retry" } else { "Update" }
+            k.button(mut v, "update", bx.kit.Button { label, name: "$label ${u.item.theme.name}" }, .Install { slug: slug.clone(), apply: false })
+        }
+    }
+}
+
+/// Whether the button for all marked updates takes this one.
+priv fn Store.check_box(s: Store, k: bx.kit.Kit, u: Update, mut v: ui.View<Event>) {
+    let t = k.tokens
+    let on = s.is_marked(u)
+    let look = ui.Style {
+        radius: 5.0, bg: .Some(bx.kit.paint(if on { t.accent } else { t.control })), border: .Some(bx.kit.paint(t.control_border)), border_w: t.border
+        opacity: if u.is_open() { 1.0 } else { 0.48 }, focus_ring_only: true, focus_for: v.scope_id().child("check")
+    }
+    v.row("check", ui.Box { align: .Center, justify: .Center, style: v.style(look), ..ui.Box.fixed(CHECK, CHECK) }) { mut v =>
+        if on { k.icon(mut v, "icon", MARK, t.accent_text) }
+    }
+    if !u.is_open() { return }
+    v.on_click(.Mark(u.item.theme.id.clone()))
+    v.describe_click_label("Update ${u.item.theme.name} with the others")
+    v.describe(if on { ui.CHECKED } else { 0u8 }, "")
+}
+
+const MARK: bx.icons.Want = bx.icons.Want { icon: .ObjectSelect, size: 13.0 }

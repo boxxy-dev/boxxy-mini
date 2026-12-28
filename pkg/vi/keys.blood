@@ -1,0 +1,300 @@
+/// What the keys of Vi mode mean: counts, keys of two parts, and marking.
+namespace bx.vi
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Shape { Letters, Lines, Block }
+
+/// `Char` holds the letter with Shift applied, such as `G`.
+@derive(Copy, std.Eq, std.Show)
+pub enum Key { Char(u32), Left, Right, Up, Down, Home, End, PageUp, PageDown, Enter, Escape, Backspace, Other }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Align { Center, Top, Bottom }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Action {
+    /// Vi mode is over.
+    Quit
+    Move { motion: Motion, count: u64 }
+    /// Scrolls by lines, up above zero.
+    Scroll(i64)
+    /// Scrolls by `times` screens, or halves of one, up above zero.
+    Page { times: i64, half: bool }
+    /// To the first line of the history, the last one, or the one with a number, from 1.
+    Top
+    Bottom
+    Line(u64)
+    Align(Align)
+    Find { sign: u32, forward: bool, till: bool, count: u64 }
+    /// Starts to mark, changes the shape of what is marked, or stops if it has this shape.
+    Mark(Shape)
+    /// Goes to the other end of what is marked.
+    Swap
+    Unmark
+    /// Both copy, and end Vi mode.
+    Yank
+    YankLine
+    Prompt { forward: bool, count: u64 }
+    /// Asks for a text to search for.
+    Search { forward: bool }
+    Again { forward: bool }
+    /// Searches for the word at the cursor.
+    Word { forward: bool }
+    Open
+}
+
+@derive(Copy, std.Eq)
+priv enum Pending {
+    None
+    G
+    Z
+    Y
+    Before
+    After
+    Find { forward: bool, till: bool }
+}
+
+@derive(Copy, std.Eq)
+priv struct LastFind { sign: u32, forward: bool, till: bool }
+
+pub struct Keys {
+    pub active: bool = false
+    pub marking: Option<Shape> = .None
+    /// The way of the last search, so that `n` and `N` go on from it.
+    pub forward: bool = true
+    priv count: Option<u64> = .None
+    priv pending: Pending = .None
+    priv found: Option<LastFind> = .None
+}
+
+priv const MOST: u64 = 9999
+
+pub fn Keys.new() -> Keys { Keys {} }
+
+pub fn Keys.start(mut k: Keys) {
+    k.quit()
+    k.active = true
+}
+
+pub fn Keys.quit(mut k: Keys) {
+    k.active = false
+    k.marking = .None
+    k.unwind()
+}
+
+priv fn Keys.unwind(mut k: Keys) {
+    k.count = .None
+    k.pending = .None
+}
+
+/// Whether the next letter is one to look for, and no command.
+pub fn Keys.takes_letter(k: Keys) -> bool { k.pending is .Find { .. } }
+
+/// What the user has typed of a command so far.
+pub fn Keys.typed(k: Keys) -> str {
+    let out = if k.count is .Some(n) { "$n" } else { "" }
+    out.push(match k.pending {
+        .None => ""
+        .G => "g"
+        .Z => "z"
+        .Y => "y"
+        .Before => "["
+        .After => "]"
+        .Find { forward, till } => if till { if forward { "t" } else { "T" } } else if forward { "f" } else { "F" }
+    })
+    out
+}
+
+pub fn Keys.label(k: Keys) -> str {
+    let mode = match k.marking { .None => "VI NORMAL", .Some(.Letters) => "VI VISUAL", .Some(.Lines) => "VI LINE", .Some(.Block) => "VI BLOCK" }
+    let typed = k.typed()
+    if typed.is_empty() { mode } else { "$mode · $typed" }
+}
+
+priv fn Keys.times(mut k: Keys) -> u64 {
+    let n = k.count ?? 1
+    k.count = .None
+    n
+}
+
+priv fn Keys.go(mut k: Keys, motion: Motion) -> Option<Action> { .Some(.Move { motion, count: k.times() }) }
+
+/// A movement that has no use for a count.
+priv fn Keys.go_once(mut k: Keys, motion: Motion) -> Option<Action> {
+    k.count = .None
+    .Some(.Move { motion, count: 1 })
+}
+
+priv fn Keys.wait(mut k: Keys, p: Pending) -> Option<Action> {
+    k.pending = p
+    .None
+}
+
+priv fn Keys.end(mut k: Keys, a: Action) -> Option<Action> {
+    k.quit()
+    .Some(a)
+}
+
+priv fn Keys.mark(mut k: Keys, s: Shape) -> Option<Action> {
+    k.unwind()
+    k.marking = if k.marking == .Some(s) { .None } else { .Some(s) }
+    .Some(.Mark(s))
+}
+
+priv fn Keys.look(mut k: Keys, forward: bool, a: Action) -> Option<Action> {
+    k.count = .None
+    k.forward = forward
+    .Some(a)
+}
+
+/// Takes a key. `other` is set if Alt or Super is held. None if there is nothing to do yet.
+pub fn Keys.press(mut k: Keys, key: Key, ctrl: bool = false, other: bool = false) -> Option<Action> {
+    if !k.active || other { return .None }
+    if key is .Escape && !ctrl {
+        if !(k.pending is .None) || k.count is .Some(_) {
+            k.unwind()
+            return .None
+        }
+        if k.marking is .Some(_) {
+            k.marking = .None
+            return .Some(.Unmark)
+        }
+        return k.end(.Quit)
+    }
+    if ctrl { return k.press_ctrl(key) }
+    if !(k.pending is .None) { return k.finish(key) }
+    if key is .Char(c) && c >= '0' && c <= '9' && (c > '0' || k.count is .Some(_)) {
+        k.count = .Some(std.num.min((k.count ?? 0) * 10 + (c - '0').to_u64(), MOST))
+        return .None
+    }
+    match key {
+        .Char(c) => k.press_letter(c)
+        .Left | .Backspace => k.go(.Left)
+        .Right => k.go(.Right)
+        .Up => k.go(.Up)
+        .Down => k.go(.Down)
+        .Home => k.go_once(.First)
+        .End => k.go_once(.Last)
+        .PageUp => .Some(.Page { times: k.times().to_i64(), half: false })
+        .PageDown => .Some(.Page { times: -k.times().to_i64(), half: false })
+        .Enter => {
+            k.count = .None
+            .Some(.Open)
+        }
+        .Escape | .Other => {
+            k.unwind()
+            .None
+        }
+    }
+}
+
+/// The second key of a command.
+priv fn Keys.finish(mut k: Keys, key: Key) -> Option<Action> {
+    let first = k.pending
+    let given = k.count
+    k.unwind()
+    let .Char(c) = key else { return .None }
+    let count = given ?? 1
+    match first {
+        .Find { forward, till } => {
+            if c < ' ' { return .None }
+            k.found = .Some(LastFind { sign: c, forward, till })
+            .Some(.Find { sign: c, forward, till, count })
+        }
+        .G => match c {
+            'g' => .Some(if given is .Some(n) { .Line(n) } else { .Top })
+            'e' => .Some(.Move { motion: .PartBackEnd, count })
+            'E' => .Some(.Move { motion: .WordBackEnd, count })
+            'x' => .Some(.Open)
+            _ => .None
+        }
+        .Z => match c { 'z' => .Some(.Align(.Center)), 't' => .Some(.Align(.Top)), 'b' => .Some(.Align(.Bottom)), _ => .None }
+        .Y => if c == 'y' { k.end(.YankLine) } else { .None }
+        .Before => if c == '[' { .Some(.Prompt { forward: false, count }) } else { .None }
+        .After => if c == ']' { .Some(.Prompt { forward: true, count }) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn Keys.press_letter(mut k: Keys, c: u32) -> Option<Action> {
+    match c {
+        'q' | 'i' => k.end(.Quit)
+        'h' => k.go(.Left)
+        'j' => k.go(.Down)
+        'k' => k.go(.Up)
+        'l' | ' ' => k.go(.Right)
+        '0' => k.go_once(.First)
+        '^' | '_' => k.go_once(.FirstText)
+        '$' => k.go_once(.Last)
+        'H' => k.go_once(.High)
+        'M' => k.go_once(.Middle)
+        'L' => k.go_once(.Low)
+        'w' => k.go(.Part)
+        'b' => k.go(.PartBack)
+        'e' => k.go(.PartEnd)
+        'W' => k.go(.Word)
+        'B' => k.go(.WordBack)
+        'E' => k.go(.WordEnd)
+        '%' => k.go_once(.Bracket)
+        '{' => k.go(.ParagraphUp)
+        '}' => k.go(.ParagraphDown)
+        'G' => {
+            let line = k.count
+            k.count = .None
+            .Some(if line is .Some(n) { .Line(n) } else { .Bottom })
+        }
+        'g' => k.wait(.G)
+        'z' => k.wait(.Z)
+        '[' => k.wait(.Before)
+        ']' => k.wait(.After)
+        'f' => k.wait(.Find { forward: true, till: false })
+        'F' => k.wait(.Find { forward: false, till: false })
+        't' => k.wait(.Find { forward: true, till: true })
+        'T' => k.wait(.Find { forward: false, till: true })
+        ';' | ',' => {
+            let count = k.times()
+            let .Some(f) = k.found else { return .None }
+            .Some(.Find { sign: f.sign, forward: f.forward == (c == ';'), till: f.till, count })
+        }
+        'v' => k.mark(.Letters)
+        'V' => k.mark(.Lines)
+        'o' | 'O' => {
+            k.count = .None
+            if k.marking is .Some(_) { .Some(.Swap) } else { .None }
+        }
+        'y' => {
+            k.count = .None
+            if k.marking is .Some(_) { k.end(.Yank) } else { k.wait(.Y) }
+        }
+        'Y' => k.end(.YankLine)
+        '/' => k.look(true, .Search { forward: true })
+        '?' => k.look(false, .Search { forward: false })
+        'n' => k.look(k.forward, .Again { forward: k.forward })
+        'N' => k.look(k.forward, .Again { forward: !k.forward })
+        '*' => k.look(true, .Word { forward: true })
+        '#' => k.look(false, .Word { forward: false })
+        _ => {
+            k.unwind()
+            .None
+        }
+    }
+}
+
+priv fn Keys.press_ctrl(mut k: Keys, key: Key) -> Option<Action> {
+    let .Char(c) = key else { return .None }
+    let low = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+    if low == 'c' { return k.end(.Quit) }
+    if low == 'v' { return k.mark(.Block) }
+    let n = (k.count ?? 1).to_i64()
+    let a: Action = match low {
+        'd' => .Page { times: -n, half: true }
+        'u' => .Page { times: n, half: true }
+        'f' => .Page { times: -n, half: false }
+        'b' => .Page { times: n, half: false }
+        'e' => .Scroll(-n)
+        'y' => .Scroll(n)
+        _ => return .None
+    }
+    k.unwind()
+    .Some(a)
+}

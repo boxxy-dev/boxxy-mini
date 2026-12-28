@@ -1,0 +1,35 @@
+/// How the program looked when it was last closed.
+namespace bx.settings
+
+pub const STATE_FILE: str = "state.json"
+
+@derive(std.Eq, std.Show)
+pub struct State {
+    pub sidebar_visible: bool = false
+    pub active_sidebar_page: str = "bookmarks"
+    pub window_width: i32 = 1200
+    pub window_height: i32 = 800
+    pub is_maximized: bool = false
+    /// The desktop's font at the last start, such as `Lexend, 11`, for use until the desktop answers.
+    pub interface_font: Option<str> = .None
+}
+
+priv const MIN_WIDTH: i32 = 320
+priv const MIN_HEIGHT: i32 = 240
+
+impl Kept for State {
+    fn defaults() -> Self { State {} }
+
+    fn visit(mut s: Self, mut io: Io) {
+        io.field(mut s.sidebar_visible, "sidebar_visible")
+        io.field(mut s.active_sidebar_page, "active_sidebar_page")
+        io.field(mut s.window_width, "window_width")
+        io.field(mut s.window_height, "window_height")
+        io.field(mut s.is_maximized, "is_maximized")
+        io.field(mut s.interface_font, "interface_font")
+        if s.window_width < MIN_WIDTH { s.window_width = MIN_WIDTH }
+        if s.window_height < MIN_HEIGHT { s.window_height = MIN_HEIGHT }
+    }
+
+    fn migrate(mut _m: Members) {}
+}

@@ -1,0 +1,192 @@
+/// The shortcuts in use: the defaults with the user's changes, and what each key does.
+namespace bx.keys
+
+/// The user's chords for an action. Empty when the user turned it off.
+@derive(std.Eq, std.Show)
+pub struct Override { pub action: Action, pub chords: Vec<Chord> }
+
+/// Something in `keybindings.toml` that was skipped.
+@derive(std.Eq, std.Show)
+pub struct Warning { pub key: str, pub message: str }
+
+/// Keys that start an action. Those of wider scopes come first.
+@derive(Copy)
+pub struct Entry { pub action: Action, pub scope: Scope, pub chord: Chord }
+
+pub struct Keymap {
+    /// The actions of the app and of its extension.
+    pub specs: Vec<Spec>
+    /// Only what differs from the defaults.
+    pub overrides: Vec<Override>
+    pub warnings: Vec<Warning>
+    /// Lines for actions that this program doesn't have, which stay in the file.
+    pub unknown: Vec<Unknown>
+    /// The file they were read from, to notice when someone edits it.
+    pub stamp: Option<bx.core.Stamp>
+    /// The chords of each of `specs`.
+    priv chords: Vec<Vec<Chord>>
+    priv entries: Vec<Entry>
+}
+
+pub struct Unknown { pub key: str, pub chords: Vec<str> }
+
+/// `ACTIONS`, for a program without an extension.
+pub fn actions() -> Vec<Spec> { [s.clone() for s in ACTIONS] }
+
+/// Applies `overrides` to the defaults of `specs`. Those that change nothing are left out.
+pub fn keymap(move specs: Vec<Spec>, overrides: [Override]) -> Keymap {
+    let k = Keymap { specs, overrides: [], warnings: [], unknown: [], stamp: .None, chords: [], entries: [] }
+    for s in k.specs {
+        let defaults = chords_of(s.defaults)
+        let chords = defaults.clone()
+        for o in overrides { if o.action == s.action { chords = o.chords.clone() } }
+        if chords != defaults { k.overrides.push(Override { action: s.action, chords: chords.clone() }) }
+        k.chords.push(chords)
+    }
+    for scope in [Scope.Window, .Pane, .Terminal] {
+        for i in 0..k.specs.len() { if k.specs[i].scope == scope { add_entries(mut k, i) } }
+    }
+    k
+}
+
+priv fn add_entries(mut k: Keymap, i: u64) {
+    let action = k.specs[i].action
+    let scope = k.specs[i].scope
+    let own: Vec<Entry> = [Entry { action, scope, chord: c } for c in k.chords[i]]
+    if !own.is_empty() && !k.is_customized(action) {
+        // A chord that some action lists itself beats a hidden one, which the user can't see.
+        for c in chords_of(k.specs[i].hidden) { if k.owner_of(c, .None) is .None { own.push(Entry { action, scope, chord: c }) } }
+    }
+    k.entries.append_move(move own)
+}
+
+priv fn chords_of(texts: str) -> Vec<Chord> {
+    let out: Vec<Chord> = []
+    for text in texts.split_whitespace() { if (try parse(text)) is .Ok(c) { out.push(c) } }
+    out
+}
+
+priv fn Keymap.index(k: Keymap, action: Action) -> Option<u64> {
+    for i in 0..k.specs.len() { if k.specs[i].action == action { return .Some(i) } }
+    .None
+}
+
+/// The chords of an action. Empty when it has none.
+pub fn Keymap.chords_for(k: Keymap, action: Action) -> Vec<Chord> {
+    let .Some(i) = k.index(action) else { return [] }
+    k.chords[i].clone()
+}
+
+/// The first shortcut of an action as text, for menus and badges.
+pub fn Keymap.label(k: Keymap, action: Action) -> Option<str> {
+    let chords = k.chords_for(action)
+    if chords.is_empty() { .None } else { .Some(chords[0].text()) }
+}
+
+pub fn Keymap.is_customized(k: Keymap, action: Action) -> bool { k.overrides.any({ o => o.action == action }) }
+
+/// Another action than `except` that lists the same keys.
+pub fn Keymap.owner_of(k: Keymap, chord: Chord, except: Option<Action>) -> Option<Action> {
+    for i in 0..k.specs.len() {
+        if except == .Some(k.specs[i].action) { continue }
+        for c in k.chords[i] { if c.same_keys(chord) { return .Some(k.specs[i].action) } }
+    }
+    .None
+}
+
+/// Gives an action these chords, or none. With `displace`, other actions lose the ones they share.
+pub fn Keymap.set(k: Keymap, action: Action, chords: [Chord], displace: bool) -> Keymap {
+    let next: Vec<Override> = [o.clone() for o in k.overrides if o.action != action]
+    if displace {
+        for i in 0..k.specs.len() {
+            let other = k.specs[i].action
+            if other == action { continue }
+            let left: Vec<Chord> = [c for c in k.chords[i] if !chords.any({ n => n.same_keys(c) })]
+            if left.len() == k.chords[i].len() { continue }
+            next.retain { o => o.action != other }
+            next.push(Override { action: other, chords: left })
+        }
+    }
+    next.push(Override { action, chords: [c for c in chords] })
+    k.changed(next)
+}
+
+/// Gives an action its default chords back.
+pub fn Keymap.reset(k: Keymap, action: Action) -> Keymap {
+    k.changed([o.clone() for o in k.overrides if o.action != action])
+}
+
+pub fn Keymap.reset_all(k: Keymap) -> Keymap { k.changed([]) }
+
+priv fn Keymap.changed(k: Keymap, overrides: Vec<Override>) -> Keymap {
+    Keymap { unknown: k.unknown.clone(), stamp: k.stamp, ..keymap(k.specs.clone(), overrides) }
+}
+
+/// What the terminal is doing.
+@derive(Copy, std.Eq, std.Show)
+pub enum Mode { Normal, Search, Vi }
+
+/// Where the keyboard is. `typing` means that it is in a text field there.
+@derive(Copy, std.Eq, std.Show)
+pub enum Focus {
+    Terminal(Mode)
+    SearchBar
+    /// A layer that an extension puts over a pane.
+    PaneLayer { typing: bool }
+    TabOverview { typing: bool }
+    /// The command palette, suggestions or a menu.
+    Popover
+    /// The sidebar, the tabs and the rest of the window.
+    Chrome { typing: bool }
+}
+
+/// The action for a pressed key. `fallback` is the key at the same place on a Latin keyboard, for
+/// other alphabets. `can_perform` is asked for chords that are `performable`.
+pub fn Keymap.resolve(k: Keymap, key: Key, fallback: Option<Key>, mods: Mods, focus: Focus, can_perform: Action -> bool) -> Option<Action> {
+    if key == .Modifier { return .None }
+    let second: Option<Action> = .None
+    for e in k.entries {
+        let exact = e.chord.same_keys(Chord { key, mods })
+        let similar = second is .None && fallback is .Some(f) && e.chord.same_keys(Chord { key: f, mods })
+        if !exact && !similar { continue }
+        if !works_in(e, focus) || (e.chord.performable && !can_perform(e.action)) { continue }
+        if exact { return .Some(e.action) }
+        second = .Some(e.action)
+    }
+    second
+}
+
+/// The shortcuts that work while the keyboard is in `focus`.
+pub fn Keymap.working_in(k: Keymap, focus: Focus) -> Vec<Entry> { [e for e in k.entries if works_in(e, focus)] }
+
+/// Whether a shortcut may work while the keyboard is in `focus`.
+pub fn works_in(e: Entry, focus: Focus) -> bool {
+    match focus {
+        // Only the palette's own shortcut, which closes it again.
+        .Popover => e.action == .CommandPalette
+        .Terminal(mode) => match mode {
+            .Normal => true
+            .Search => e.scope != .Terminal || e.action == .Search
+            .Vi => e.action == .ToggleViMode || (!is_vi_key(e.chord) && (e.chord.is_command() || e.chord.is_bare_function_key()))
+        }
+        .SearchBar => e.action == .Search || (e.scope != .Terminal && !edits_text(e.chord))
+        .PaneLayer { typing } => e.scope != .Terminal && !(typing && edits_text(e.chord))
+        .TabOverview { typing } => e.scope == .Window && !(typing && edits_text(e.chord))
+        .Chrome { typing } => (e.scope == .Window || e.action is .ZoomIn | .ZoomOut | .ResetZoom) && !(typing && edits_text(e.chord))
+    }
+}
+
+priv fn is_one_of(c: Chord, letters: str) -> bool {
+    if c.key is .Char(ch) && ch < 128 { letters.contains(std.text.from_scalar(ch)) } else { false }
+}
+
+/// Keys with Ctrl that Vi mode uses itself.
+priv fn is_vi_key(c: Chord) -> bool { c.mods == CTRL && is_one_of(c, "dufbveyc") }
+
+/// Keys that text fields need: those that type or move, and the usual ones with Ctrl.
+priv fn edits_text(c: Chord) -> bool {
+    if !c.is_command() { return !c.is_bare_function_key() }
+    let sideways = c.key is .Left | .Right | .Home | .End
+    if c.mods == CTRL { return sideways || is_one_of(c, "cvxazy") || c.key is .Backspace | .Delete | .Up | .Down }
+    c.mods == CTRL_SHIFT && (sideways || is_one_of(c, "z"))
+}

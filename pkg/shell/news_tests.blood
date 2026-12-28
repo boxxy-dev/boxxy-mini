@@ -1,0 +1,50 @@
+namespace bx.shell
+
+priv fn told(mut r: Rig) -> Vec<str> {
+    let asks: Vec<Ask> = std.mem.replace(mut r.f.asks, [])
+    let out: Vec<str> = []
+    for a in asks { if a is .Notify { title, text, .. } { out.push("$title/$text") } }
+    out
+}
+
+test "only messages that the user would miss leave the window" {
+    let r = Rig.new(2)
+    let seen = r.f.tabs.items[0].panes.active
+    let other = r.f.tabs.items[1].panes.active
+    r.f.report(seen, "Build", "done")
+    assert told(mut r).is_empty()
+    r.f.report(other, "Build", "done")
+    assert told(mut r) == ["Build/done"]
+    // The window lies behind another one.
+    r.tell(.Window(ui.WindowInfo { w: 1200.0, h: 800.0, scale: 1.0, focused: false }))
+    r.f.report(seen, "", "done")
+    assert told(mut r) == ["tab0/done"]
+    r.f.report(seen, " ", "\n")
+    assert told(mut r).is_empty()
+}
+
+test "a program can't flood the desktop, or smuggle control characters" {
+    let r = Rig.new(2)
+    let other = r.f.tabs.items[1].panes.active
+    r.f.tick(5)
+    for i in 0..20 { r.f.report(other, "n$i", "a\x1b[31mb\nc") }
+    let all = told(mut r)
+    assert all.len() == 5 && all[4] == "n4/a [31mb c"
+    r.f.tick(5 + 10_000_000_000)
+    let long = ""
+    for _ in 0..2000 { long.push("é") }
+    r.f.report(other, "t", long)
+    let next = told(mut r)
+    assert next.len() == 1 && next[0].ends_with("é…") && next[0].len() < 1100
+}
+
+test "a click on a message shows its pane" {
+    let r = Rig.new(3)
+    let _ = r.f.tabs.select(2)
+    let _ = r.f.split(.Right)
+    let left = r.f.tabs.items[2].panes.panes()[0]
+    let _ = r.f.tabs.select(0)
+    r.f.open_overview()
+    assert r.f.show_pane(left) && r.f.tabs.active == 2 && r.f.active_pane() == .Some(left) && !r.f.shows_overview()
+    assert !r.f.show_pane(4711)
+}

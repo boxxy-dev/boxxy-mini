@@ -1,0 +1,354 @@
+/// The theme store: loads its catalog, installs and removes its themes, and looks for updates now and
+/// then. A second process of the program does the work, so that the windows don't wait. It does one thing
+/// at a time, whichever window asked for it, and goes on when the dialog closes.
+namespace bx.mini
+
+const STORE_TASK: str = "+store-task"
+/// This program, also after an update has replaced its file.
+priv const OWN_PROGRAM: str = "/proc/self/exe"
+priv const STORE: str = "https://boxxy-dev.github.io/boxxy-store"
+priv const STORE_PAGE: str = "https://boxxy.dev/store/themes/"
+priv const STORE_KEY: str = "asset-updates"
+
+priv struct Order { slug: str, apply: bool, replace_edits: bool, win: u64 }
+
+priv enum Doing { Nothing, Loading, Installing(Order) }
+
+linear struct Storekeeper {
+    /// None for prepared screens.
+    priv source: Option<bx.store.Source>
+    /// Where the second process finds the themes.
+    priv dir: str = ""
+    /// What all windows show.
+    stock: bx.store_ui.Stock = bx.store_ui.Stock {}
+    /// The windows still have to take over `stock`.
+    priv is_new: bool = false
+    /// The kept catalog was read.
+    priv is_read: bool = false
+    /// The themes that `stock` knows about.
+    priv themes: Vec<bx.theme.Theme> = []
+    priv job: Option<bx.store.Job> = .None
+    priv doing: Doing = .Nothing
+    priv orders: Vec<Order> = []
+    /// The catalog has to be loaded next, also if its checksum is the same.
+    priv load: Option<bool> = .None
+    /// None if this copy never looks for updates by itself, as with `--dev`.
+    priv checks: Option<bx.store.Checks> = .None
+    priv next_check: u64 = 0
+    priv next_glance: u64 = 0
+    /// The user may be told about updates.
+    priv tells: bool = false
+}
+
+fn Storekeeper.none() -> Storekeeper { Storekeeper { source: .None } }
+
+priv fn store_dialog() -> bx.store_ui.Store { bx.store_ui.Store { app: APP_NAME, web: STORE_PAGE } }
+
+priv fn store_source(dir: str) -> bx.store.Source needs { std.sys.Env } {
+    // Tests put a server on this computer in the place of the real one.
+    let other = std.sys.Env.var_non_empty("BOXXY_MINI_STORE") ?? ""
+    bx.store.Source { address: if other.starts_with("http://127.0.0.1:") { other } else { STORE }, cache: std.path.join(dir, "cache/store"), themes: themes_dir(dir), agent: "$NAME/$VERSION" }
+}
+
+fn open_store(place: bx.core.Place) -> Storekeeper needs { std.sys.Env, std.sys.Fs, ui.WindowHost } {
+    let source = store_source(place.config_dir)
+    let checks: Option<bx.store.Checks> = if place.slug is .None { .Some(bx.store.open_checks(source.cache)) } else { .None }
+    Storekeeper { source: .Some(source), dir: place.config_dir.clone(), checks, next_check: ui.WindowHost.now_ns() + bx.store.SETTLE }
+}
+
+/// The second process.
+fn run_store_task(dir: str, task: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } { bx.store.run_job(store_source(dir), task) }
+
+fn Storekeeper.close(move s: Storekeeper) needs { std.sys.Process } {
+    let Storekeeper { job, .. } = move s
+    if move job is .Some(j) { j.stop() }
+}
+
+priv fn Storekeeper.looks_by_itself(s: Storekeeper, settings: bx.settings.Settings) -> bool { s.checks is .Some(_) && settings.enable_asset_update_checks }
+
+/// When there is something to do next.
+fn Storekeeper.due(s: Storekeeper, settings: bx.settings.Settings) -> Option<u64> {
+    if s.job is .Some(_) { .Some(s.next_glance) } else if s.looks_by_itself(settings) { .Some(s.next_check) } else { .None }
+}
+
+/// The themes in use: one, or the two that follow the desktop.
+fn themes_in_use(s: bx.settings.Settings, themes: [bx.theme.Theme]) -> Vec<str> {
+    if !s.follow_system_scheme { return [bx.theme.find(s.app_theme_id, themes).id.clone()] }
+    if bx.theme.system_pair(s.app_theme_id, themes) is .Some(pair) { [pair.0.id.clone(), pair.1.id.clone()] } else { [bx.theme.DARK_ID.clone(), bx.theme.LIGHT_ID.clone()] }
+}
+
+/// Takes over what the user changed in the settings or in the themes folder.
+fn Storekeeper.follow(mut s: Storekeeper, k: Memory) needs { std.sys.Fs } {
+    if !s.is_read { return }
+    if s.themes != k.themes { s.look(k) }
+    s.stock.used = themes_in_use(k.settings, k.themes)
+    s.stock.palette = k.settings.palette.clone()
+    s.is_new = true
+}
+
+/// Looks at what is installed.
+priv fn Storekeeper.look(mut s: Storekeeper, k: Memory) needs { std.sys.Fs } {
+    let .Some(source) = s.source else { return }
+    s.themes = k.themes.clone()
+    s.stock.states = bx.store.states(s.stock.items, source.themes)
+    s.is_new = true
+}
+
+/// Reads the catalog of the last time.
+priv fn Storekeeper.read(mut s: Storekeeper, k: Memory) needs { std.sys.Fs } {
+    let .Some(source) = s.source else { return }
+    if bx.store.kept(source) is .Some(items) { s.stock.items = items }
+    s.is_read = true
+    s.look(k)
+    s.follow(k)
+}
+
+priv fn Storekeeper.want_load(mut s: Storekeeper, refresh: bool) {
+    s.load = .Some(refresh || s.load == .Some(true))
+    s.stock.load = .Loading
+    s.is_new = true
+}
+
+priv fn Storekeeper.set_stage(mut s: Storekeeper, slug: str, stage: bx.store_ui.Stage) {
+    for i in 0..s.stock.jobs.len() { if s.stock.jobs[i].slug == slug { s.stock.jobs[i].stage = stage.clone() } }
+    s.is_new = true
+}
+
+priv fn Storekeeper.order(mut s: Storekeeper, o: Order) {
+    if s.stock.is_busy(o.slug) { return }
+    let from = if s.stock.state(o.slug) is .Outdated { version, .. } { version.clone() } else { "" }
+    s.stock.jobs.retain { j => j.slug != o.slug }
+    s.stock.jobs.push(bx.store_ui.Progress { slug: o.slug.clone(), from })
+    s.orders.push(o.clone())
+    s.is_new = true
+}
+
+priv fn Storekeeper.start(mut s: Storekeeper, task: bx.store.Task, now: u64) -> bool needs { std.sys.Process } {
+    let none = std.mem.replace(mut s.job, bx.store.start(OWN_PROGRAM, [STORE_TASK, s.dir.clone()], task))
+    if move none is .Some(j) { j.stop() }
+    s.next_glance = now + GLANCE
+    s.job is .Some(_)
+}
+
+/// What the second process said, if it has ended.
+priv fn Storekeeper.hear(mut s: Storekeeper, now: u64) -> Option<bx.store.News> needs { std.sys.Process } {
+    if s.job is .None || now < s.next_glance { return .None }
+    s.next_glance = now + GLANCE
+    let job = std.mem.replace(mut s.job, .None)
+    let .Some(j) = move job else { return .None }
+    if j.is_done() { return .Some(j.finish()) }
+    let none = std.mem.replace(mut s.job, .Some(move j))
+    if move none is .Some(other) { other.stop() }
+    .None
+}
+
+/// Seconds since 1970.
+priv fn wall_seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// Looks for updates without being asked. Without a theme from the store, nobody is asked anything.
+priv fn Shared.check_store(mut m: Shared, now: u64) needs { std.sys.Fs, std.sys.Clock } {
+    m.store.next_check = bx.store.next_check(now, now)
+    let .Some(source) = m.store.source else { return }
+    if !bx.store.has_any(source.themes) { return }
+    if !m.store.is_read { m.store.read(m.kept) }
+    m.store.tells = true
+    if m.store.checks is .Some(c) && c.may_check(wall_seconds()) { m.store.want_load(false) }
+}
+
+/// Starts what comes next. A new catalog goes first, because it says what to install.
+priv fn Shared.start_store_job(mut m: Shared, mut state: State, now: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, ui.WindowHost } {
+    if m.store.load is .Some(refresh) {
+        m.store.load = .None
+        m.store.doing = .Loading
+        // What was done since the last check has been seen.
+        m.store.stock.jobs.retain { j => j.stage is .Waiting | .Running }
+        m.store.is_new = true
+        let checks = m.store.checks.clone()
+        if checks is .Some(c) {
+            c.begin(wall_seconds())
+            m.store.checks = .Some(c)
+        }
+        if !m.store.start(.Load { refresh }, now) { m.take_store_news(mut state, .Failed { why: "The program can't start itself", offline: false }) }
+        return
+    }
+    if m.store.orders.is_empty() { return }
+    let .Ok(o) = try m.store.orders.remove(0) else { return }
+    m.store.doing = .Installing(o.clone())
+    m.store.set_stage(o.slug, .Running)
+    let sum = if m.store.stock.item(o.slug) is .Some(item) { item.sum.clone() } else { "" }
+    if !m.store.start(.Install { slug: o.slug.clone(), sum, replace_edits: o.replace_edits }, now) { m.take_store_news(mut state, .Failed { why: "The program can't start itself", offline: false }) }
+}
+
+/// Takes in what the second process did.
+priv fn Shared.take_store_news(mut m: Shared, mut state: State, news: bx.store.News) needs { std.sys.Fs, std.sys.Stdio } {
+    let doing = std.mem.replace(mut m.store.doing, .Nothing)
+    m.store.is_new = true
+    match move doing {
+        .Nothing => {}
+        .Loading => {
+            m.store.stock.load = .Idle
+            m.store.stock.notice = ""
+            if news is .Failed { why, offline } {
+                say("could not load the store: $why")
+                if m.store.stock.items.is_empty() { m.store.stock.load = .Failed(why.clone()) } else {
+                    m.store.stock.notice = if offline { "Offline — showing the themes as they were last time." } else { "Refresh failed ($why)" }
+                }
+            }
+            if news is .Loaded { m.store.read(m.kept) }
+        }
+        .Installing(o) => {
+            let name = if m.store.stock.item(o.slug) is .Some(item) { item.theme.name.clone() } else { o.slug.clone() }
+            let was_update = m.store.stock.job(o.slug) is .Some(j) && !j.from.is_empty()
+            match news {
+                .Installed { local } => {
+                    m.store.set_stage(o.slug, .Done)
+                    m.reread_themes()
+                    if o.apply { m.use_theme(local, false) }
+                    m.tell_store(mut state, o.win, if o.apply { "Installed and applied $name" } else if was_update { "Updated $name" } else { "Installed $name" })
+                }
+                .Failed { why, .. } => {
+                    m.store.set_stage(o.slug, .Failed(why.clone()))
+                    m.reread_themes()
+                    m.tell_store(mut state, o.win, if was_update { "Failed to update $name: $why" } else { "Failed to install $name: $why" })
+                }
+                .Loaded => {}
+            }
+        }
+    }
+}
+
+/// A theme may have changed in what the windows don't show, so this always looks at the files.
+priv fn Shared.reread_themes(mut m: Shared) needs { std.sys.Fs } {
+    if m.kept.dir is .Some(dir) { m.kept.themes = read_themes(dir) }
+    m.kept.is_new = true
+    m.store.look(m.kept)
+}
+
+priv fn Shared.use_theme(mut m: Shared, id: str, follow_system: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    m.kept.settings.app_theme_id = id.clone()
+    m.kept.settings.follow_system_scheme = follow_system
+    m.kept.save()
+    m.kept.is_new = true
+}
+
+priv fn store_note(mut f: bx.shell.Frame<Features>, text: str) { f.toasts.push(bx.shell.Message { text: text.clone(), key: "store" }) }
+
+/// Says something in the window that asked, or else in the one that had the keyboard last.
+priv fn Shared.tell_store(m: Shared, mut state: State, win: u64, text: str) {
+    if state.windows.is_empty() { return }
+    let i = window_for(state, .Some(win))
+    store_note(mut state.windows[i].frame, text)
+    state.windows[i].dirty = true
+}
+
+/// Carries out what the dialog of a window asks for. Returns whether the window has to be drawn again.
+fn Shared.serve_store(mut m: Shared, mut f: bx.shell.Frame<Features>, win: u64) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let asks: Vec<bx.store_ui.Ask> = std.mem.replace(mut f.ext.store.asks, [])
+    if asks.is_empty() || m.store.source is .None { return !asks.is_empty() }
+    for ask in asks { match ask {
+        .Load { refresh } => {
+            if !m.store.is_read { m.store.read(m.kept) }
+            m.store.want_load(refresh)
+        }
+        .Install { slug, apply, replace_edits } => m.store.order(Order { slug: slug.clone(), apply, replace_edits, win })
+        .Remove { slug, dark } => m.remove_from_store(mut f, slug, dark)
+        .Apply(id) => {
+            m.use_theme(id, false)
+            store_note(mut f, "Applied ${bx.theme.find(id, m.kept.themes).name}")
+        }
+        .Follow(id) => m.use_theme(id, true)
+        .Palette(name) => {
+            m.kept.settings.palette = name.clone()
+            m.kept.save()
+            m.kept.is_new = true
+            store_note(mut f, "Applied '$name' terminal palette")
+        }
+        .OpenThemes => if m.kept.dir is .Some(dir) {
+            write_themes_guide(dir)
+            open_or_say(mut f, themes_dir(dir))
+        }
+        .OpenAddress(address) => if !bx.desktop.open_address(address) { store_note(mut f, "Could not open this page in your browser.") }
+        .Copy { text, note } => {
+            f.with_terminal() { mut p => p.copy_this(text) }
+            store_note(mut f, note)
+        }
+        .Seen => m.quiet_store()
+    } }
+    true
+}
+
+priv fn Shared.remove_from_store(mut m: Shared, mut f: bx.shell.Frame<Features>, slug: str, dark: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(local) = m.store.stock.state(slug).local() else { return }
+    let .Some(dir) = m.kept.dir.clone() else { return }
+    if m.store.stock.is_busy(slug) { return }
+    let was_used = m.store.stock.is_used(slug) || std.text.eq_ignore_ascii_case(m.kept.settings.app_theme_id, local)
+    let name = if m.store.stock.item(slug) is .Some(item) { item.theme.name.clone() } else { slug.clone() }
+    if (try remove_theme(dir, local)).is_ok() {
+        if was_used { m.use_theme(if dark { bx.theme.DARK_ID } else { bx.theme.LIGHT_ID }, m.kept.settings.follow_system_scheme) }
+        m.store.stock.jobs.retain { j => j.slug != slug }
+        store_note(mut f, "Removed $name")
+    } else { store_note(mut f, "Failed to remove $name") }
+    m.reread_themes()
+}
+
+/// The updates that the user can be told about.
+priv fn Storekeeper.offered(s: Storekeeper) -> Vec<bx.store.Item> {
+    let .Some(checks) = s.checks else { return [] }
+    [u.item.clone() for u in s.stock.updates() if u.stage is .None && !checks.is_dismissed(u.item)]
+}
+
+/// Doesn't tell about the updates again until there is something newer.
+priv fn Shared.quiet_store(mut m: Shared) needs { std.sys.Fs } {
+    let items = [u.item.clone() for u in m.store.stock.updates()]
+    let checks = m.store.checks.clone()
+    if checks is .Some(c) {
+        c.dismiss(items)
+        m.store.checks = .Some(c)
+    }
+}
+
+fn Shared.answer_store_toast(mut m: Shared, mut state: State, i: u64, key: str, act: bool) needs { std.sys.Fs } {
+    if key != STORE_KEY { return }
+    // Something else may wait for an answer. Then the message comes back.
+    if act { let _ = state.windows[i].frame.ext.show_store(.Updates) } else { m.quiet_store() }
+    state.windows[i].dirty = true
+}
+
+/// Tells about updates in one window, while there is no new version of the program and nobody looks at the
+/// store.
+priv fn Shared.show_store_toast(m: Shared, mut state: State) {
+    let items: Vec<bx.store.Item> = []
+    let is_quiet = !m.store.tells || !m.store.looks_by_itself(m.kept.settings) || state.windows.any({ w => w.frame.tells_update() || w.frame.ext.is_busy() })
+    if !is_quiet { items = m.store.offered() }
+    let text = if items.is_empty() { "" } else if items.len() == 1 { "Update available for ${items[0].theme.name}" } else { "${items.len()} asset updates available" }
+    let has_it = false
+    for i in 0..state.windows.len() {
+        if !state.windows[i].frame.toasts.has(STORE_KEY) { continue }
+        if text.is_empty() || has_it || !state.windows[i].frame.toasts.says(STORE_KEY, text) {
+            state.windows[i].frame.toasts.withdraw(STORE_KEY)
+            state.windows[i].dirty = true
+        } else { has_it = true }
+    }
+    if text.is_empty() || has_it || state.windows.is_empty() { return }
+    let i = window_for(state, .None)
+    state.windows[i].frame.toasts.push(bx.shell.Message { text, key: STORE_KEY, action: "Review" })
+    state.windows[i].dirty = true
+}
+
+/// Does what is due, and shows it in all windows.
+fn Shared.follow_store(mut m: Shared, mut state: State) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, ui.WindowHost } {
+    if m.store.source is .None || state.windows.is_empty() { return }
+    let now = ui.WindowHost.now_ns()
+    if m.store.job is .Some(_) {
+        if m.store.hear(now) is .Some(news) { m.take_store_news(mut state, news) }
+    } else if m.store.looks_by_itself(m.kept.settings) && now >= m.store.next_check { m.check_store(now) }
+    if m.store.job is .None { m.start_store_job(mut state, now) }
+    if m.store.is_new {
+        m.store.is_new = false
+        for i in 0..state.windows.len() {
+            state.windows[i].frame.ext.store.set_stock(m.store.stock)
+            state.windows[i].dirty = true
+        }
+    }
+    m.show_store_toast(mut state)
+}

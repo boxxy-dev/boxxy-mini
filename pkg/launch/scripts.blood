@@ -1,0 +1,240 @@
+/// The integration scripts. A folder with control characters in its name is not reported, because
+/// those would end the report early and reach the terminal as commands.
+namespace bx.launch
+
+priv const BASH: str = r##"# Shell integration for Bash. Written by the terminal, so changes get lost.
+if [[ "$-" != *i* ]]; then builtin return; fi
+
+if [[ -n "${BX_SHELL_LOGIN:-}" ]]; then
+    builtin unset BX_SHELL_LOGIN
+    [[ -r /etc/profile ]] && builtin source /etc/profile
+    for _bx_rc in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
+        if [[ -r "$_bx_rc" ]]; then
+            builtin source "$_bx_rc"
+            break
+        fi
+    done
+else
+    for _bx_rc in /etc/bash.bashrc /etc/bash/bashrc /etc/bashrc; do
+        if [[ -r "$_bx_rc" ]]; then
+            builtin source "$_bx_rc"
+            break
+        fi
+    done
+    [[ -r "$HOME/.bashrc" ]] && builtin source "$HOME/.bashrc"
+fi
+builtin unset _bx_rc
+
+if [[ -z "${_bx_loaded:-}" ]]; then
+    _bx_loaded=1
+    _bx_running=""
+    _bx_last_folder=""
+
+    __bx_precmd() {
+        builtin local ret="$1"
+        if [[ "$_bx_running" != "0" ]]; then
+            _bx_ps1="$PS1"
+            _bx_ps2="$PS2"
+            # Readline redraws only the last prompt line after a resize, hence redraw=0.
+            PS1='\[\e]133;A;cl=line;redraw=0\a\]'"$PS1"'\[\e]133;B\a\]'
+        fi
+        if [[ -n "$_bx_running" ]]; then
+            builtin printf '\e]133;D;%s\a' "$ret"
+        fi
+        if [[ "$_bx_last_folder" != "$PWD" && "$PWD" != *[[:cntrl:]]* ]]; then
+            _bx_last_folder="$PWD"
+            builtin printf '\e]7;file://%s%s\a' "${HOSTNAME:-localhost}" "${PWD//%/%25}"
+        fi
+        _bx_running=0
+    }
+
+    __bx_preexec() {
+        PS1="$_bx_ps1"
+        PS2="$_bx_ps2"
+        builtin printf '\e]133;C\a'
+        _bx_running=1
+    }
+
+    if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 3) )); then
+        _bx_ps0='${ __bx_preexec; }'
+    else
+        _bx_ps0='$(__bx_preexec >/dev/tty)'
+    fi
+
+    __bx_hook() {
+        builtin local ret=$?
+        __bx_precmd "$ret"
+        if [[ "${PS0:-}" != *"$_bx_ps0"* ]]; then
+            # In front, because others, such as vte.sh, end PS0 with a backslash, which would
+            # escape our '$' and print the hook instead of running it.
+            PS0="${_bx_ps0}${PS0:-}"
+        fi
+        return "$ret"
+    }
+
+    # PROMPT_COMMAND can be a text, or a list since Bash 5.1.
+    if [[ -z "${PROMPT_COMMAND[*]:-}" ]]; then
+        PROMPT_COMMAND="__bx_hook"
+    elif [[ $(builtin declare -p PROMPT_COMMAND 2>/dev/null) == "declare -a"* ]]; then
+        PROMPT_COMMAND+=(__bx_hook)
+    else
+        [[ "${PROMPT_COMMAND}" =~ \;[[:space:]]*$ ]] || PROMPT_COMMAND+=";"
+        PROMPT_COMMAND+=" __bx_hook"
+    fi
+fi
+"##
+
+/// Zsh looks for its files in `ZDOTDIR`, which leads to ours. Each of them reads the user's file
+/// with the user's `ZDOTDIR`, which that file may change.
+priv const ZSH_ENV: str = r##"# Shell integration for Zsh. Written by the terminal, so changes get lost.
+_bx_dir="$ZDOTDIR"
+if [[ -n "${BX_SHELL_ZDOTDIR+x}" ]]; then export ZDOTDIR="$BX_SHELL_ZDOTDIR"; else unset ZDOTDIR; fi
+[[ -f "${ZDOTDIR:-$HOME}/.zshenv" ]] && builtin source "${ZDOTDIR:-$HOME}/.zshenv"
+if [[ -n "${ZDOTDIR+x}" ]]; then export BX_SHELL_ZDOTDIR="$ZDOTDIR"; else unset BX_SHELL_ZDOTDIR; fi
+export ZDOTDIR="$_bx_dir"
+"##
+
+priv const ZSH_PROFILE: str = r##"# Shell integration for Zsh. Written by the terminal, so changes get lost.
+if [[ -n "${BX_SHELL_ZDOTDIR+x}" ]]; then export ZDOTDIR="$BX_SHELL_ZDOTDIR"; else unset ZDOTDIR; fi
+[[ -f "${ZDOTDIR:-$HOME}/.zprofile" ]] && builtin source "${ZDOTDIR:-$HOME}/.zprofile"
+if [[ -n "${ZDOTDIR+x}" ]]; then export BX_SHELL_ZDOTDIR="$ZDOTDIR"; else unset BX_SHELL_ZDOTDIR; fi
+export ZDOTDIR="$_bx_dir"
+"##
+
+/// The last of ours. `ZDOTDIR` stays the user's from here on, so Zsh finds `.zlogin` by itself.
+priv const ZSH_RC: str = r##"# Shell integration for Zsh. Written by the terminal, so changes get lost.
+if [[ -n "${BX_SHELL_ZDOTDIR+x}" ]]; then export ZDOTDIR="$BX_SHELL_ZDOTDIR"; else unset ZDOTDIR; fi
+unset BX_SHELL_ZDOTDIR _bx_dir
+[[ -f "${ZDOTDIR:-$HOME}/.zshrc" ]] && builtin source "${ZDOTDIR:-$HOME}/.zshrc"
+
+if [[ -o interactive && -z "${_bx_loaded:-}" ]]; then
+    typeset -g _bx_loaded=1
+    typeset -gi _bx_running=0
+
+    __bx_folder() {
+        [[ "$PWD" == *[[:cntrl:]]* ]] || builtin printf '\e]7;file://%s%s\a' "${HOST:-localhost}" "${PWD//\%/%25}"
+    }
+
+    __bx_precmd() {
+        builtin local -i ret=$?
+        if ! builtin zle; then
+            if (( _bx_running )); then
+                builtin printf '\e]133;D;%d\a' "$ret"
+                (( _bx_running = 0 ))
+            fi
+            __bx_folder
+            builtin printf '\e]133;A;cl=line\a'
+        fi
+        if [[ -o prompt_percent ]] && [[ "${PS1:-}" != *$'\e]133;B\a'* ]]; then
+            _bx_ps1="$PS1"
+            # Marks inside PS1 come back with every redraw (resize, Ctrl+L).
+            PS1=$'%{\e]133;A;cl=line\a%}'"$PS1"$'%{\e]133;B\a%}'
+            _bx_marked_ps1="$PS1"
+        fi
+        if [[ -o prompt_percent ]] && [[ "${PS2:-}" != *$'\e]133;P;k=s\a'* ]]; then
+            _bx_ps2="$PS2"
+            PS2=$'%{\e]133;P;k=s\a%}'"$PS2"
+            _bx_marked_ps2="$PS2"
+        fi
+    }
+
+    __bx_preexec() {
+        [[ -n "${_bx_ps1+x}" && "$PS1" == "$_bx_marked_ps1" ]] && PS1="$_bx_ps1"
+        [[ -n "${_bx_ps2+x}" && "$PS2" == "$_bx_marked_ps2" ]] && PS2="$_bx_ps2"
+        (( _bx_running = 1 ))
+        builtin printf '\e]133;C\a'
+    }
+
+    autoload -Uz add-zsh-hook
+    add-zsh-hook chpwd __bx_folder
+    add-zsh-hook precmd __bx_precmd
+    add-zsh-hook preexec __bx_preexec
+fi
+"##
+
+priv const FISH: str = r##"# Shell integration for Fish. Written by the terminal, so changes get lost.
+function __bx_restore_data_dirs
+    set -q BX_SHELL_DATA_DIR; or return
+    if set -q XDG_DATA_DIRS
+        set --function --path dirs "$XDG_DATA_DIRS"
+        if set --function at (contains --index "$BX_SHELL_DATA_DIR" $dirs)
+            set --erase --function dirs[$at]
+        end
+        if set -q dirs[1]
+            set --global --export --unpath XDG_DATA_DIRS "$dirs"
+        else
+            set --erase --global XDG_DATA_DIRS
+        end
+    end
+    set --erase BX_SHELL_DATA_DIR
+end
+
+__bx_restore_data_dirs
+functions -e __bx_restore_data_dirs
+
+status --is-interactive; or exit 0
+
+function __bx_setup --on-event fish_prompt
+    functions -e __bx_setup
+
+    function __bx_prompt_start --on-event fish_prompt --on-event fish_posterror
+        if test "$__bx_state" != prompt
+            echo -en "\e]133;D\a"
+        end
+        set --global __bx_state prompt
+        echo -en "\e]133;A;click_events=1\a"
+    end
+
+    function __bx_output_start --on-event fish_preexec
+        set --global __bx_state running
+        echo -en "\e]133;C\a"
+    end
+
+    function __bx_output_end --on-event fish_postexec
+        set --global __bx_state done
+        echo -en "\e]133;D;$status\a"
+    end
+
+    function __bx_folder --on-variable PWD
+        if status --is-command-substitution; or set -q INSIDE_EMACS
+            return
+        end
+        printf \e\]7\;file://%s%s\a $hostname (string escape --style=url $PWD)
+    end
+
+    set --global fish_handle_reflow 1
+    __bx_prompt_start
+    __bx_folder
+end
+"##
+
+priv const NUSHELL: str = r##"# Shell integration for Nushell. Written by the terminal, so changes get lost.
+if 'BX_SHELL_DATA_DIR' in $env {
+    if 'XDG_DATA_DIRS' in $env {
+        let _bx_dir = $env.BX_SHELL_DATA_DIR
+        let _bx_rest = (
+            if (($env.XDG_DATA_DIRS | describe) | str starts-with "list") {
+                $env.XDG_DATA_DIRS | where { |p| $p != $_bx_dir } | str join ":"
+            } else {
+                $env.XDG_DATA_DIRS | split row ":" | where { |p| ($p != "") and ($p != $_bx_dir) } | str join ":"
+            }
+        )
+        if ($_bx_rest | is-empty) {
+            hide-env XDG_DATA_DIRS
+        } else {
+            $env.XDG_DATA_DIRS = $_bx_rest
+        }
+    }
+    hide-env BX_SHELL_DATA_DIR
+}
+
+$env.config = ($env.config? | default {} | upsert shell_integration {
+    osc2: true
+    osc7: true
+    osc8: true
+    osc9_9: false
+    osc133: true
+    osc633: false
+    reset_application_mode: true
+})
+"##

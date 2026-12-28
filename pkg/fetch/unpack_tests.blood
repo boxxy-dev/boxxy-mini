@@ -1,0 +1,64 @@
+namespace bx.fetch
+
+priv fn shape() -> Shape { Shape { top: "app", inside: ["bin/app", "share/"], most_bytes: 1000, most_files: 3 } }
+
+priv fn entry(path: str, body: str = "x", mode: u32 = 0o644) -> (tar.Header, str) { (tar.Header { path: path.clone(), size: body.len(), mode }, body.clone()) }
+
+/// An archive with these entries, as bytes of a `.tar.gz`.
+priv fn pack(entries: [(tar.Header, str)]) -> Vec<u8> fails { tar.Error } {
+    let out: Vec<u8> = []
+    // It would refuse harmful paths by itself.
+    let w = tar.Writer.for_format(.Pax, tar.Options.raw())
+    for (h, body) in entries { w.write_entry(h, body, mut out)? }
+    w.finish(mut out)?
+    std.compress.gzip.compress(out)
+}
+
+/// What unpacking them says.
+priv fn try_out(bytes: Vec<u8>) -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("unpack")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let (archive, to) = ("${dir.path()}/a.tar.gz", "${dir.path()}/to")
+    std.sys.Fs.write(archive, bytes)?
+    std.sys.Fs.make_dir_all(to)?
+    let done = try unpack(archive, to, shape())
+    if std.sys.Fs.exists("${dir.path()}/evil")? { return "it got out" }
+    match done { .Ok(_) => "", .Err(e) => "${e.why}" }
+}
+
+test "an archive is unpacked without its top folder" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("unpack")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let archive = "${dir.path()}/a.tar.gz"
+        std.sys.Fs.write(archive, pack([(tar.Header.dir("app"), ""), (tar.Header.dir("app/bin"), ""), entry("app/bin/app", "run", 0o755), entry("app/share/a/b.txt", "text", 0o600)])?)?
+        unpack(archive, dir.path(), shape())?
+        assert std.sys.Fs.read_text("${dir.path()}/bin/app")? == "run" && std.sys.Fs.read_text("${dir.path()}/share/a/b.txt")? == "text"
+        let runs = std.sys.Fs.stat("${dir.path()}/bin/app")?.mode & 0o100
+        assert runs != 0 && std.sys.Fs.stat("${dir.path()}/share/a/b.txt")?.mode & 0o111 == 0
+    }
+}
+
+test "harmful and broken archives are refused" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let bad = [
+            [entry("app/../../evil")].to_vec(), [entry("../evil")].to_vec(), [entry("/tmp/evil")].to_vec(), [entry("other/bin/app")].to_vec()
+            [entry("app/share/../../../evil")].to_vec(), [entry("app/install.sh")].to_vec(), [entry("app/bin/other")].to_vec(), [entry("app/bin/app/x")].to_vec(), [entry("app")].to_vec()
+            [(tar.Header.symlink("app/share/a", "/etc"), "")].to_vec(), [entry("app/bin/app"), (tar.Header.hardlink("app/share/a", "app/bin/app"), "")].to_vec()
+            [entry("app/share/a"), entry("app/share/a")].to_vec()
+        ].to_vec()
+        for list in bad {
+            let said = try_out(pack(list)?)?
+            assert said.contains("BadArchive")
+        }
+        assert try_out(pack([entry("app/share/a", " ".repeat(1001))])?)?.contains("TooLarge")
+        assert try_out(pack([entry("app/share/a"), entry("app/share/b"), entry("app/share/c"), entry("app/share/d")])?)?.contains("TooLarge")
+        assert try_out(pack([entry("app/share/a", " ".repeat(400_000))])?)?.contains("TooLarge")
+        let good = pack([entry("app/bin/app", "run")])?
+        assert try_out(good)? == ""
+        assert try_out(good[0..good.len() - 12].to_vec())?.contains("BadArchive")
+        assert try_out(good[0..20].to_vec())?.contains("BadArchive")
+        assert try_out(std.bytes.of_str("not an archive"))?.contains("BadArchive")
+        assert try_out([])?.contains("BadArchive")
+    }
+}

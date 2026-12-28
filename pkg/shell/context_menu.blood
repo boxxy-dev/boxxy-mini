@@ -1,0 +1,121 @@
+/// The right-click menu of a terminal.
+namespace bx.shell
+
+struct ContextMenu {
+    pane: u64
+    /// Where the pointer was, in the window.
+    x: f32
+    y: f32
+    /// The address or path under the pointer.
+    link: Option<str>
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ContextEvent {
+    Close
+    Copy
+    CopyLink
+    Paste
+    SelectAll
+    Reset
+    SplitRight
+    SplitDown
+    ToggleMaximize
+    CloseSplit
+    ToggleSidebar
+    TabOverview
+    OpenInFiles
+    Commands
+    Preferences
+}
+
+priv const CONTEXT_WIDTH: f32 = 234.0
+priv const CONTEXT_MARGIN: f32 = 8.0
+priv const CONTEXT_PAD: f32 = 7.0
+priv const ITEM: f32 = 34.0
+
+/// Opens the menu at a point in a pane.
+pub fn Frame.open_context<E>(mut f: Frame<E>, pane: u64, x: f32, y: f32, link: Option<str> = .None) {
+    let .Some(a) = f.area_of(pane) else { return }
+    let l = layout(f)
+    f.context = .Some(ContextMenu { pane, x: l.left + a.x + x, y: l.header + a.y + y, link: link.clone() })
+}
+
+fn Frame.on_context<E: bx.ext.Extension<M>, M>(mut f: Frame<E>, e: ContextEvent) {
+    let menu: Option<ContextMenu> = std.mem.replace(mut f.context, .None)
+    let .Some(c) = move menu else { return }
+    let (pane, link) = (c.pane, c.link.clone())
+    let .Some(i) = f.at(pane) else { return }
+    match e {
+        .Close => {}
+        .Copy => { let _ = f.live[i].pane.copy_text() }
+        .CopyLink => if link is .Some(text) { f.live[i].pane.copy_this(text) }
+        .Paste => f.live[i].pane.paste_clipboard()
+        .SelectAll => f.live[i].pane.select_all()
+        .Reset => f.live[i].pane.reset()
+        .SplitRight => { let _ = f.split(.Right) }
+        .SplitDown => { let _ = f.split(.Down) }
+        .ToggleMaximize => f.toggle_maximize()
+        .CloseSplit => f.request_close(.Pane(pane))
+        .ToggleSidebar => f.toggle_sidebar()
+        .TabOverview => f.open_overview()
+        .OpenInFiles => f.open_files(i)
+        .Commands => { let _ = f.act(.CommandPalette) }
+        .Preferences => { let _ = f.act(.Preferences) }
+    }
+}
+
+/// Right and down from the pointer, or to the other side where there is no room.
+priv fn beside(at: f32, size: f32, room: f32) -> f32 {
+    if at + size + CONTEXT_MARGIN <= room { return at }
+    if at >= size + CONTEXT_MARGIN { at - size } else { std.num.max<f32>(room - size - CONTEXT_MARGIN, 0.0) }
+}
+
+fn Frame.context_view<E, M: std.Clone + std.Storable>(f: Frame<E>, mut v: ui.View<Event<M>>) {
+    let .Some(c) = f.context else { return }
+    let .Some(i) = f.at(c.pane) else { return }
+    let k = f.kit
+    let line = k.outline_of(.Popup)
+    // Its height is needed before it is drawn: six items, two strips and the gaps, and what
+    // is added without a header bar.
+    let strip = ITEM + 2.0 * k.tokens.border
+    let height = 6.0 * ITEM + 2.0 * (strip + 12.0) + 9.0 * 2.0 + 2.0 * (CONTEXT_PAD + line) + if f.settings.hide_headerbar { 2.0 * ITEM + 13.0 } else { 0.0 }
+    let at = ui.Float { dx: beside(c.x, CONTEXT_WIDTH, f.width), dy: beside(c.y, height, f.height) }
+    let popup = bx.kit.Popup { at, width: .Fixed(CONTEXT_WIDTH), pad: CONTEXT_PAD, gap: 2.0 }
+    k.popup(mut v, "context", popup, .Context(.Close)) { mut v =>
+        let is_address = if c.link is .Some(l) { l.starts_with("http") || l.starts_with("mailto:") } else { true }
+        let copies = [
+            bx.kit.Segment { label: "Copy", disabled: !f.live[i].pane.can_copy() }
+            bx.kit.Segment { label: if is_address { "Copy Link" } else { "Copy Path" }, disabled: c.link is .None }
+        ]
+        v.col("copies", ui.Box { pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 8.0 } }) { mut v =>
+            k.menu_strip(mut v, "strip", copies, |n| -> Event<M> { .Context(if n == 0 { .Copy } else { .CopyLink }) })
+        }
+        context_item(k, mut v, "paste", "Paste", .Paste)
+        context_item(k, mut v, "all", "Select All", .SelectAll)
+        context_item(k, mut v, "reset", "Reset", .Reset)
+        let is_split = f.is_split(c.pane)
+        let is_large = f.tabs.shown_panes() is .Some(p) && p.maximized
+        let splits = [
+            bx.kit.Segment { icon: .Some(.SplitVertical), name: "Split Vertical" }
+            bx.kit.Segment { icon: .Some(.SplitHorizontal), name: "Split Horizontal" }
+            bx.kit.Segment { icon: .Some(if is_large { .ViewRestore } else { .ViewFullscreen }), name: if is_large { "Restore Split" } else { "Maximize Split" }, disabled: !is_split }
+            bx.kit.Segment { icon: .Some(.SplitClose), name: "Close Split", disabled: !is_split }
+        ]
+        v.col("splits", ui.Box { pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 8.0 } }) { mut v =>
+            k.menu_strip(mut v, "strip", splits, |n| -> Event<M> { .Context(match n { 0 => .SplitRight, 1 => .SplitDown, 2 => .ToggleMaximize, _ => .CloseSplit }) })
+        }
+        if f.settings.hide_headerbar {
+            context_item(k, mut v, "sidebar", if f.sidebar.open { "Close Sidebar" } else { "Open Sidebar" }, .ToggleSidebar)
+            context_item(k, mut v, "overview", "Tabs Overview", .TabOverview)
+            k.menu_line(mut v, "line")
+        }
+        context_item(k, mut v, "files", "Open in Files", .OpenInFiles)
+        context_item(k, mut v, "commands", "Command Palette", .Commands)
+        context_item(k, mut v, "preferences", "Preferences", .Preferences)
+    }
+}
+
+priv fn context_item<M>(k: bx.kit.Kit, mut v: ui.View<Event<M>>, key: str, label: str, e: ContextEvent) {
+    k.menu_item(mut v, key, bx.kit.MenuItem { label: label.clone(), large: true }, .Context(e))
+}

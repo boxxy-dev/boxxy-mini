@@ -1,0 +1,36 @@
+namespace bx.pane
+
+test "a path becomes one word for a shell" {
+    for (path, want) in [
+        ("/opt/app-1.0/bin/run+debug@2x.sh", "/opt/app-1.0/bin/run+debug@2x.sh"), ("/tmp/日本語.rs", "/tmp/日本語.rs")
+        ("/tmp/my file's name.png", "'/tmp/my file'\\''s name.png'"), ("/tmp/$$HOME;echo_test", "'/tmp/$$HOME;echo_test'")
+        ("-flag.txt", "'-flag.txt'"), ("", "''")
+    ] { assert quote_path(path) == want }
+    assert dropped_files(["/a/b.rs", "/a/c d.rs"]) == "/a/b.rs '/a/c d.rs'"
+}
+
+test "dropped files become paths, and text stays text" {
+    let list = "# comment\r\nfile:///tmp/project/image.png\r\nfile://workstation/tmp/My%20Docs/-flag.md\r\n"
+    assert dropped_text(list) == "/tmp/project/image.png '/tmp/My Docs/-flag.md'"
+    assert dropped_text("https://example.com/docs?a=1&b=2") == "https://example.com/docs?a=1&b=2"
+    assert dropped_text("echo hello") == "echo hello"
+}
+
+test "marked text in an editor leaves out line numbers and the rest of the screen" {
+    let p = a_pane(20, 4)
+    p.show("\x1b[?1049h\x1b[H 1 \x1b[7mfirst\x1b[0m\r\n 2 \x1b[7msec\x1b[0mond\r\n 3 third", 0)
+    assert marked_text(p.state.term, Spot { row: 0, col: 3 }, Spot { row: 1, col: 5 }) == .Some("first\nsec")
+    assert marked_text(p.state.term, Spot { row: 1, col: 5 }, Spot { row: 0, col: 3 }) == .Some("first\nsec")
+}
+
+test "without a mark it is the text between two cells" {
+    let p = a_pane(20, 3)
+    p.show("one two\r\nthree four", 0)
+    assert marked_text(p.state.term, Spot { row: 0, col: 4 }, Spot { row: 1, col: 4 }) == .Some("two\nthree")
+}
+
+test "a mark that was only painted counts too" {
+    let p = a_pane(12, 3)
+    p.show("\x1b[?1049h\x1b[Hab\x1b[44mcd\x1b[K\x1b[0m\r\n\x1b[44mef\x1b[0mgh", 0)
+    assert marked_text(p.state.term, Spot { row: 0, col: 2 }, Spot { row: 1, col: 1 }) == .Some("cd\nef")
+}

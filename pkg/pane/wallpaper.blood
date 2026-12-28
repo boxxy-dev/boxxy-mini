@@ -1,0 +1,27 @@
+/// The user's background image. It lies once behind all panes, not in each of them.
+namespace bx.pane
+
+/// Sharp on large screens without taking more memory than they need.
+priv const MOST: u64 = 1920
+
+pub struct Wallpaper { priv path: Option<str> = .None, priv image: Option<ui.ImageId> = .None }
+
+pub fn Wallpaper.none() -> Wallpaper { Wallpaper {} }
+
+/// Shows the image at `path` from now on. A file that is no image shows nothing. Returns whether to
+/// draw again.
+pub fn Wallpaper.work(mut b: Wallpaper, path: Option<str>, mut w: ui.Window) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    if path == b.path { return false }
+    b.path = path.clone()
+    if b.image is .Some(old) { w.release_image(old) }
+    b.image = .None
+    if path is .Some(p) && load(p, MOST) is .Some(l) { b.image = .Some(w.upload_image(l.pixels.view_of(), l.w, l.h)) }
+    true
+}
+
+pub fn Wallpaper.view<Msg>(b: Wallpaper, mut v: ui.View<Msg>, size: ui.Size) {
+    if b.image is .Some(picture) {
+        v.image("wallpaper", size, picture)
+        v.decorative()
+    }
+}

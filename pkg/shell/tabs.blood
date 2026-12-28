@@ -1,0 +1,251 @@
+/// The tabs of a window: their order, which one shows, and what the user gave them. What runs in
+/// their panes is kept elsewhere, by the id of the pane.
+namespace bx.shell
+
+/// The dot of a tab: one of nine tags, or any other color.
+@derive(Copy, std.Eq, std.Show)
+pub enum TabColor { Blue, Teal, Green, Yellow, Orange, Red, Pink, Purple, Slate, Custom(bx.theme.Rgb) }
+
+/// The tags, without custom colors.
+pub const TAGS: [TabColor; 9] = [.Blue, .Teal, .Green, .Yellow, .Orange, .Red, .Pink, .Purple, .Slate]
+
+pub fn TabColor.rgb(c: TabColor) -> bx.theme.Rgb {
+    match c {
+        .Blue => bx.theme.Rgb.from_u32(0x3584e4)
+        .Teal => bx.theme.Rgb.from_u32(0x2190a4)
+        .Green => bx.theme.Rgb.from_u32(0x3a944a)
+        .Yellow => bx.theme.Rgb.from_u32(0xc88800)
+        .Orange => bx.theme.Rgb.from_u32(0xed5b00)
+        .Red => bx.theme.Rgb.from_u32(0xe62d42)
+        .Pink => bx.theme.Rgb.from_u32(0xd56199)
+        .Purple => bx.theme.Rgb.from_u32(0x9141ac)
+        .Slate => bx.theme.Rgb.from_u32(0x6f8396)
+        .Custom(own) => own
+    }
+}
+
+pub fn TabColor.name(c: TabColor) -> str {
+    match c {
+        .Blue => "Blue"
+        .Teal => "Teal"
+        .Green => "Green"
+        .Yellow => "Yellow"
+        .Orange => "Orange"
+        .Red => "Red"
+        .Pink => "Pink"
+        .Purple => "Purple"
+        .Slate => "Slate"
+        .Custom(_) => "Custom"
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct Tab {
+    pub id: u64
+    /// The title that the user gave it.
+    pub custom: Option<str> = .None
+    pub color: Option<TabColor> = .None
+    pub panes: bx.splits.Tree
+    /// It wants to be looked at. The bell rings until this time, and then rests.
+    pub bell: Option<u64> = .None
+}
+
+/// A tab that is being dragged.
+@derive(Copy, std.Eq, std.Show)
+pub struct TabDrag {
+    pub id: u64
+    /// Its place before the drag, which Escape brings back.
+    pub origin: u64
+}
+
+pub struct Tabs {
+    pub items: Vec<Tab> = []
+    pub active: u64 = 0
+    pub drag: Option<TabDrag> = .None
+    priv next_id: u64 = 1
+}
+
+pub fn Tabs.new() -> Tabs { Tabs {} }
+
+pub fn Tabs.position(t: Tabs, id: u64) -> Option<u64> {
+    for i in 0..t.items.len() { if t.items[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The id of the tab that shows. None only while there is no tab.
+pub fn Tabs.active_id(t: Tabs) -> Option<u64> { if t.active < t.items.len() { .Some(t.items[t.active].id) } else { .None } }
+
+/// The panes of the tab that shows.
+pub fn Tabs.shown_panes(t: Tabs) -> Option<bx.splits.Tree> { if t.active < t.items.len() { .Some(t.items[t.active].panes.clone()) } else { .None } }
+
+/// The place of the tab that a pane is in.
+pub fn Tabs.tab_with(t: Tabs, pane: u64) -> Option<u64> {
+    for i in 0..t.items.len() { if t.items[i].panes.has(pane) { return .Some(i) } }
+    .None
+}
+
+/// Adds a tab with a pane at the end and shows it.
+pub fn Tabs.add(mut t: Tabs, pane: u64 = 0) -> u64 {
+    let id = t.next_id
+    t.next_id += 1
+    t.items.push(Tab { id, panes: bx.splits.Tree.new(pane) })
+    t.active = t.items.len() - 1
+    id
+}
+
+/// Puts in a tab from another window and shows it. It gets a new id.
+pub fn Tabs.insert(mut t: Tabs, at: u64, move tab: Tab) -> u64 {
+    let id = t.next_id
+    t.next_id += 1
+    tab.id = id
+    tab.bell = .None
+    let _ = t.items.push(tab)
+    let last = t.items.len() - 1
+    t.active = last
+    let _ = t.reorder(last, std.num.min(at, last))
+    id
+}
+
+/// A random color for the next tab, among those that the fewest tabs have.
+pub fn Tabs.fresh_color(t: Tabs, seed: u64) -> TabColor {
+    let uses = [[tab.id for tab in t.items if tab.color == .Some(c)].len() for c in TAGS]
+    let fewest = t.items.len()
+    for n in uses { fewest = std.num.min(fewest, n) }
+    let free = [TAGS[i] for i in 0..TAGS.len() if uses[i] == fewest]
+    free[std.rand.splitmix_word(seed, t.next_id) % free.len()]
+}
+
+/// Shows a tab, whose bell has then done its work. False if there is no such tab.
+pub fn Tabs.select(mut t: Tabs, at: u64) -> bool {
+    if at >= t.items.len() { return false }
+    t.active = at
+    t.items[at].bell = .None
+    true
+}
+
+/// The next tab, or the previous one, around the ends.
+pub fn Tabs.step(mut t: Tabs, back: bool) {
+    let n = t.items.len()
+    if n > 1 { let _ = t.select(if back { (t.active + n - 1) % n } else { (t.active + 1) % n }) }
+}
+
+/// Takes a tab out. The one that shows stays, or its neighbor takes over.
+pub fn Tabs.remove(mut t: Tabs, id: u64) -> bool {
+    let .Some(at) = t.position(id) else { return false }
+    if t.drag is .Some(d) && d.id == id { t.drag = .None }
+    t.items.retain { tab => tab.id != id }
+    let n = t.items.len()
+    let next = if t.active > at || (t.active >= n && t.active > 0) { t.active - 1 } else { t.active }
+    t.active = next
+    let _ = t.select(next)
+    true
+}
+
+/// The ids of all other tabs, for closing them.
+pub fn Tabs.others(t: Tabs, id: u64) -> Vec<u64> { [tab.id for tab in t.items if tab.id != id] }
+
+/// Moves a tab to another place. The same one keeps showing.
+pub fn Tabs.reorder(mut t: Tabs, from: u64, to: u64) -> bool {
+    let n = t.items.len()
+    if from >= n || to >= n || from == to { return false }
+    let shown = t.items[t.active].id
+    let moved = t.items[from].clone()
+    let rest = [t.items[i].clone() for i in 0..n if i != from]
+    let out: Vec<Tab> = []
+    for i in 0..rest.len() {
+        if i == to { out.push(moved.clone()) }
+        out.push(rest[i].clone())
+    }
+    if to == rest.len() { out.push(moved) }
+    t.items = out
+    t.active = t.position(shown) ?? 0
+    true
+}
+
+/// Picks a tab up, which also shows it.
+pub fn Tabs.start_drag(mut t: Tabs, id: u64) {
+    let .Some(origin) = t.position(id) else { return }
+    let _ = t.select(origin)
+    t.drag = .Some(TabDrag { id, origin })
+}
+
+/// Gives the dragged tab the place `slot`. True if that is another one.
+pub fn Tabs.drag_to(mut t: Tabs, slot: u64) -> bool {
+    let .Some(d) = t.drag else { return false }
+    let .Some(from) = t.position(d.id) else { return false }
+    t.reorder(from, slot)
+}
+
+/// Lets go of the dragged tab, or brings it back to where it was.
+pub fn Tabs.end_drag(mut t: Tabs, cancel: bool) {
+    let .Some(d) = t.drag else { return }
+    t.drag = .None
+    if cancel && t.position(d.id) is .Some(from) { let _ = t.reorder(from, d.origin) }
+}
+
+pub fn Tabs.rename(mut t: Tabs, id: u64, title: str) {
+    let .Some(at) = t.position(id) else { return }
+    let own = title.trim()
+    t.items[at].custom = if own.is_empty() { .None } else { .Some(own.clone()) }
+}
+
+pub fn Tabs.paint(mut t: Tabs, id: u64, color: Option<TabColor>) { if t.position(id) is .Some(at) { t.items[at].color = color } }
+
+/// How long a bell moves.
+priv const RINGING: u64 = 1_800_000_000
+/// Shorter commands end before anyone looks away.
+priv const LONG_COMMAND: u64 = 5_000_000_000
+
+/// Rings the bell of a tab, unless it is the one that shows.
+pub fn Tabs.ring(mut t: Tabs, id: u64, now: u64) {
+    let .Some(at) = t.position(id) else { return }
+    if at != t.active { t.items[at].bell = .Some(now + RINGING) }
+}
+
+/// When the last bell comes to rest. None while none rings.
+pub fn Tabs.rings_until(t: Tabs, now: u64) -> Option<u64> {
+    let last: Option<u64> = .None
+    for tab in t.items { if tab.bell is .Some(until) && until > now { last = .Some(std.num.max(last ?? 0, until)) } }
+    last
+}
+
+/// Whether a command that ended is worth a bell: a long one, and not a program that someone was
+/// using, like an editor.
+pub fn deserves_bell(program: Option<str>, full_screen: bool, took: u64) -> bool {
+    let is_job = if program is .Some(name) { bx.procs.kind_of(name, full_screen) == .Command } else { true }
+    is_job && !full_screen && took >= LONG_COMMAND
+}
+
+pub const TAB_MAX: f32 = 250.0
+pub const TAB_MIN: f32 = 120.0
+pub const TAB_HEIGHT: f32 = 34.0
+/// The room for the button that opens a tab.
+priv const ADD_ROOM: f32 = 30.0
+
+/// How wide each of `count` tabs is. Below the smallest width they scroll.
+pub fn tab_width(room: f32, count: u64, gap: f32) -> f32 {
+    if count == 0 { return TAB_MAX }
+    let n = count.to_f32()
+    let usable = std.num.max<f32>(room - ADD_ROOM - gap * 2.0 - (n - 1.0) * gap, TAB_MIN)
+    std.num.clamp<f32>(usable / n, TAB_MIN, TAB_MAX)
+}
+
+/// How much of the strip shows at once.
+pub fn strip_width(room: f32, count: u64, gap: f32) -> f32 {
+    let all = count.to_f32() * (tab_width(room, count, gap) + gap) - gap
+    std.num.clamp<f32>(all, 0.0, std.num.max<f32>(room - ADD_ROOM - gap * 2.0, 0.0))
+}
+
+/// The place of a dragged tab whose left edge is at `left`: it changes where that edge passes the
+/// middle of a neighbor.
+pub fn slot_at(left: f32, width: f32, count: u64, gap: f32) -> u64 {
+    if count == 0 { return 0 }
+    let steps = std.num.max<f32>(std.f32.round(left / (width + gap)), 0.0)
+    std.num.min(steps.to_u64(), count - 1)
+}
+
+/// How far the strip has to be scrolled so that tab `at` shows, starting from `now`.
+pub fn scroll_to(at: u64, now: f32, width: f32, gap: f32, shown: f32) -> f32 {
+    let left = at.to_f32() * (width + gap)
+    if left < now { left } else if left + width > now + shown { left + width - shown } else { now }
+}

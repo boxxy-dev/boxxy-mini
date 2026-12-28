@@ -1,0 +1,72 @@
+/// Carries out the actions, and prints what they find.
+namespace bx.cli
+
+/// What the app says about itself.
+pub struct About {
+    /// For people, such as `Example App`.
+    pub name: str
+    /// What users type to start it.
+    pub program: str
+    pub version: str
+    /// The commit that it was built from. Empty if nobody knows.
+    pub commit: str = ""
+    /// Who made this build, such as `release` or `source`.
+    pub channel: str
+    /// Whether it finds and installs new versions itself.
+    pub updates_itself: bool = false
+    /// How its environment variables start, as in `bx.core.Product`.
+    pub env: str
+    /// Options that only this app has.
+    pub own: Vec<Opt> = []
+}
+
+pub fn About.full_version(a: About) -> str { if a.commit.is_empty() { a.version.clone() } else { "${a.version}+${a.commit}" } }
+
+@derive(std.Json)
+struct VersionReport { name: str, version: str, commit: str, full_version: str, channel: str, arch: str, os: str, self_update_available: bool }
+
+/// Prints why a command line can't be used, and returns the exit code for that.
+pub fn refuse(about: About, r: Refused) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let i = ink_for(2)
+    std.sys.Stdio.eprintln("${i.red("error:")} ${r.why}")
+    for t in r.tips { std.sys.Stdio.eprintln("  ${i.cyan("tip:")} $t") }
+    std.sys.Stdio.eprintln("Run '${about.program} -h' for help.")
+    2
+}
+
+/// Carries out everything but `Launch`, and returns the exit code. `themes` is what is in the themes
+/// folder, and only `Doctor` needs it.
+pub fn run(about: About, task: Task, place: bx.core.Place, themes: [bx.theme.Entry]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let i = ink_for(1)
+    let code: u8 = 0
+    let text = match task {
+        .Launch(_) => ""
+        .Help { action, full } => help_text(about, action, full, i)
+        .Version { json } => version_text(about, json, i)
+        .Env { json } => env_text(about, json, i)
+        .Keybinds { json, only } => {
+            let (text, warnings) = keybinds_text(std.path.join(place.config_dir, bx.keys.FILE), json, only, i)
+            let e = ink_for(2)
+            // JSON has them inside.
+            if !json { for w in warnings { std.sys.Stdio.eprintln("${e.yellow("warning:")} $w") } }
+            text
+        }
+        .Completions(shell) => completions(about, shell)
+        .Doctor { json } => {
+            let report = examine(about, place, themes)
+            if !report.ok { code = 1 }
+            if json { pretty(report) } else { report_text(about, report, i) }
+        }
+    }
+    // Nobody reads on, as with `| head`.
+    if (try std.sys.Stdio.write_out(text)).is_err() { return 1 }
+    code
+}
+
+fn pretty<T: std.Json>(x: T) -> str { "${std.json.encode_pretty(x)}\n" }
+
+priv fn version_text(about: About, json: bool, i: Ink) -> str needs { std.sys.Env } {
+    let arch = match std.os.uname_arch() { .Some(.Aarch64) => "aarch64", .Some(_) => "x86_64", .None => "unknown" }
+    if json { return pretty(VersionReport { name: about.program.clone(), version: about.version.clone(), commit: about.commit.clone(), full_version: about.full_version(), channel: about.channel.clone(), arch, os: "linux", self_update_available: about.updates_itself }) }
+    "${i.bold(about.name)} ${about.full_version()} (${about.channel}, linux/$arch)\n"
+}

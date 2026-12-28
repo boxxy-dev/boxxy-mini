@@ -1,0 +1,218 @@
+/// Dropdowns: a button that shows what is chosen, and a popup to choose from, with a search field
+/// for long lists.
+///
+/// The popup marks one row, moved by the mouse or the arrow keys, whichever was used last. The
+/// keyboard stays where it is, on the button or in the search field.
+namespace bx.kit
+
+pub struct Choice {
+    pub label: str
+    pub detail: str = ""
+    pub icon: Option<bx.icons.Icon> = .None
+    pub disabled: bool = false
+}
+
+pub struct Dropdown {
+    /// The button it is open at.
+    pub open: Option<ui.Id> = .None
+    /// The marked choice.
+    pub marked: Option<u64> = .None
+    pub search: Input = Input {}
+    priv search_in: Option<ui.Id> = .None
+    /// Whether the mark has to be scrolled to.
+    priv follow: bool = false
+    /// Where the pointer was last. A list that scrolls below it doesn't count as pointing.
+    priv pointer: Option<(f32, f32)> = .None
+}
+
+/// A popup with a search field needs `search_in`: the id of the popup, which is the scope that the app
+/// draws it in and its key.
+pub fn Dropdown.new(search_in: Option<ui.Id> = .None) -> Dropdown { Dropdown { search_in } }
+
+pub enum DropdownEvent {
+    /// Its button, with that button's id.
+    Toggle(ui.Id)
+    Close
+    /// Moves the mark over that many rows, around the ends.
+    Step(i64)
+    First
+    Last
+    /// The pointer is on a choice, at this place in the window.
+    Point { choice: u64, x: f32, y: f32 }
+    Pick(u64)
+    PickMarked
+    Search(FieldEvent)
+}
+
+/// The numbers of the choices that match the search.
+pub fn Dropdown.shown(d: Dropdown, choices: [Choice]) -> Vec<u64> {
+    let words = [w.clone() for w in d.search.text.value.lower().split_whitespace()]
+    [i for i in 0..choices.len() if words.is_empty() || has_all(choices[i].label.lower(), words)]
+}
+
+priv fn has_all(text: str, words: [str]) -> bool { words.all({ w => text.contains(w) }) }
+
+priv fn Dropdown.mark(mut d: Dropdown, choice: Option<u64>) {
+    d.marked = choice
+    d.follow = true
+}
+
+/// The number of the choice when one was made.
+pub fn Dropdown.update<Msg>(mut d: Dropdown, move e: DropdownEvent, choices: [Choice], current: Option<u64>, mut cmds: ui.Cmds<Msg>) -> Option<u64> {
+    let usable = [i for i in d.shown(choices) if !choices[i].disabled]
+    let n = usable.len()
+    match move e {
+        .Toggle(button) => if d.open is .Some(_) { d.close(mut cmds) } else {
+            d.open = .Some(button)
+            d.pointer = .None
+            d.search = Input {}
+            let start: Option<u64> = .None
+            for i in 0..choices.len() { if !choices[i].disabled && (start is .None || current == .Some(i)) { start = .Some(i) } }
+            d.mark(start)
+            if d.search_in is .Some(popup) { cmds.focus(popup.child("search").child("text")) }
+        }
+        .Close => d.close(mut cmds)
+        .Step(by) => if n > 0 {
+            let at: i64 = if by > 0 { -1 } else { 0 }
+            for i in 0..n { if d.marked == .Some(usable[i]) { at = i.to_i64() } }
+            let count = n.to_i64()
+            d.mark(.Some(usable[(((at + by) % count + count) % count).to_u64()]))
+        }
+        .First => if n > 0 { d.mark(.Some(usable[0])) }
+        .Last => if n > 0 { d.mark(.Some(usable[n - 1])) }
+        .Point { choice, x, y } => {
+            let moved = d.pointer != .Some((x, y))
+            d.pointer = .Some((x, y))
+            if moved && !choices[choice].disabled {
+                d.marked = .Some(choice)
+                d.follow = false
+            }
+        }
+        .Pick(i) => return d.pick(.Some(i), choices, mut cmds)
+        .PickMarked => {
+            let marked = d.marked
+            return d.pick(marked, choices, mut cmds)
+        }
+        .Search(change) => {
+            let before = d.search.text.value.clone()
+            d.search.update(move change, mut cmds)
+            if d.search.text.value != before {
+                let first: Option<u64> = .None
+                for i in d.shown(choices) { if !choices[i].disabled { first = .Some(i); break } }
+                d.mark(first)
+            }
+        }
+    }
+    .None
+}
+
+priv fn Dropdown.pick<Msg>(mut d: Dropdown, choice: Option<u64>, choices: [Choice], mut cmds: ui.Cmds<Msg>) -> Option<u64> {
+    let i = choice?
+    if choices[i].disabled { return .None }
+    d.close(mut cmds)
+    .Some(i)
+}
+
+priv fn Dropdown.close<Msg>(mut d: Dropdown, mut cmds: ui.Cmds<Msg>) {
+    if d.open is .Some(button) { cmds.focus(button) }
+    d.open = .None
+    d.marked = .None
+}
+
+pub struct DropdownButton {
+    /// What is chosen. Empty shows `hint`.
+    pub label: str
+    pub hint: str = "Select…"
+    /// What is chosen with it, for screen readers.
+    pub name: str
+    pub width: ui.Sizing = .Hug
+    pub compact: bool = false
+    /// No fill until it is pointed at.
+    pub flat: bool = false
+    pub disabled: bool = false
+}
+
+const CHEVRON: f32 = 13.0
+const CHECK: f32 = 18.0
+priv const CHOICE: f32 = 30.0
+priv const CHOICE_RADIUS: f32 = 4.0
+priv const POPUP_PAD: f32 = 4.0
+priv const CHOICES_HEIGHT: f32 = 248.0
+
+pub fn Kit.dropdown<Msg>(k: Kit, mut v: ui.View<Msg>, key: str, b: DropdownButton, open: bool, send: |move DropdownEvent| -> Msg) {
+    let t = k.tokens
+    let id = v.scope_id().child(key)
+    let lit = open && !b.disabled
+    let p = if lit { Paint { fill: t.accent, text: t.accent_text, hover: t.accent, press: t.accent } } else { Tone.paint(if b.flat { .Flat } else { .Plain }, t, false) }
+    let style = ui.Style { radius: if b.compact { SMALL_RADIUS } else { t.radius.md }, ..control(p, b.disabled, id) }
+    if !b.flat {
+        style.border = .Some(paint(t.control_border))
+        style.border_w = t.border
+        style = shaded(style, t.shadow_control, if lit || b.disabled { 0.0 } else { t.press_shift })
+    }
+    let pad = if b.compact { ui.Insets.xy(10.0, 3.0) } else { ui.Insets.xy(12.0, 5.0) }
+    v.row(key, ui.Box { w: b.width, min_h: if b.compact { 28.0 } else { 34.0 }, gap: 8.0, align: .Center, pad, style: v.style(style) }) { mut v =>
+        let text = if b.flat { bx.theme.BODY } else { bx.theme.HEADING }
+        let (shown, ink) = if b.label.is_empty() { (b.hint.clone(), faded(p.text, if lit { 1.0 } else { 0.56 })) } else { (b.label.clone(), p.text) }
+        if b.width is .Hug { k.text(mut v, "label", shown, text, ink) } else { k.line(mut v, "label", shown, text, ink) }
+        k.icon(mut v, "arrow", bx.icons.Want { icon: if lit { .Up } else { .Down }, size: CHEVRON }, faded(p.text, if lit { 1.0 } else { 0.80 }))
+    }
+    finish(mut v, b.name, b.disabled, send(.Toggle(id)))
+    v.describe(if b.disabled { ui.DISABLED } else if open { ui.EXPANDED } else { 0u8 }, b.label)
+}
+
+pub struct Choices {
+    pub key: str
+    pub min_width: f32 = 180.0
+    pub max_width: f32 = 360.0
+    /// The text of the empty search field, if there is one.
+    pub search: str = ""
+}
+
+/// The open popup of `d`, or nothing. Draw it where `Kit.popup` says.
+pub fn Kit.choices<Msg: std.Clone>(k: Kit, mut v: ui.View<Msg>, c: Choices, d: Dropdown, choices: [Choice], current: Option<u64>, send: |move DropdownEvent| -> Msg) {
+    let .Some(button) = d.open else { return }
+    let popup = Popup { at: ui.Float { anchor: button, gap: 4.0 }, min_width: c.min_width, max_width: c.max_width }
+    k.popup(mut v, c.key, popup, send(.Close)) { mut v =>
+        v.key(.Up, ui.Mods {}, send(.Step(-1)))
+        v.key(.Down, ui.Mods {}, send(.Step(1)))
+        v.key(.Enter, ui.Mods {}, send(.PickMarked))
+        v.key(.Tab, ui.Mods {}, send(.Close))
+        if c.search.is_empty() {
+            v.key(.Space, ui.Mods {}, send(.PickMarked))
+            v.key(.Home, ui.Mods {}, send(.First))
+            v.key(.End, ui.Mods {}, send(.Last))
+        } else {
+            k.field(mut v, "search", Field { hint: c.search.clone(), icon: .Some(.EditFind), below: k.tokens.popover, height: 36.0, bare: true }, d.search, |move e| send(.Search(move e)))
+        }
+        k.choice_list(mut v, d, choices, current, send)
+    }
+}
+
+priv fn Kit.choice_list<Msg>(k: Kit, mut v: ui.View<Msg>, d: Dropdown, choices: [Choice], current: Option<u64>, send: |move DropdownEvent| -> Msg) {
+    let style = v.style(ui.Style { scroll_bar: .Some(k.scroll_bar()) })
+    let g = v.open_scroll("list", ui.Box { max_h: CHOICES_HEIGHT, pad: ui.Insets.all(POPUP_PAD), gap: 2.0, style })
+    for i in d.shown(choices) {
+        k.choice(mut v, i, choices[i], current == .Some(i), d.marked == .Some(i), d.follow)
+        if choices[i].disabled { continue }
+        v.on_click(send(.Pick(i)))
+        v.decorative()
+        v.on_input_masked(ui.InputMask.of(.Move), |move e| .Send(send(.Point { choice: i, x: e.rect.x + e.x, y: e.rect.y + e.y })))
+    }
+    v.end(move g)
+}
+
+priv fn Kit.choice<Msg>(k: Kit, mut v: ui.View<Msg>, i: u64, c: Choice, chosen: bool, marked: bool, follow: bool) {
+    let t = k.tokens
+    let ink = if marked { t.accent_text } else { t.popover_text }
+    let look = ui.Style {
+        radius: CHOICE_RADIUS, opacity: if c.disabled { 0.45 } else { 1.0 }, reveal: marked && follow
+        bg: if marked { .Some(paint(t.accent)) } else if chosen { .Some(paint(faded(t.accent, 0.22))) } else { .None }
+    }
+    v.row_ix(i, ui.Box { h: .Fixed(CHOICE), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(look) }) { mut v =>
+        if c.icon is .Some(icon) { k.icon(mut v, "icon", bx.icons.Want { icon, size: 16.0 }, ink) }
+        k.text(mut v, "label", c.label, if chosen { bx.theme.HEADING } else { bx.theme.BODY }, ink)
+        if c.detail.is_empty() { v.space() } else { k.line(mut v, "detail", c.detail, bx.theme.BODY, faded(ink, 0.7)) }
+        if chosen { k.icon(mut v, "check", bx.icons.Want { icon: .ObjectSelect, size: CHECK }, ink) } else { v.spacer("check", .Fixed(CHECK), .Fixed(CHECK)) }
+    }
+}

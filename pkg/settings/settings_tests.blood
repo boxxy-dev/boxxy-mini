@@ -1,0 +1,122 @@
+namespace bx.settings.tests
+
+/// The settings from this text of `settings.json`.
+priv fn read(text: str) -> bx.settings.Settings { 
+    let (s, _) = (try bx.settings.parse<bx.settings.Settings>(text)).ok() ?? (bx.settings.Settings { font_name: "broken" }, [])
+    s
+}
+
+test "old names of the desktop's theme become an official theme" {
+    for (text, theme, follow) in [
+        ("{ \"app_theme_mode\": \"default_gtk\", \"color_scheme\": \"default\", \"app_theme_id\": \"boxxy-dark\" }", "boxxy-dark", true)
+        ("{ \"app_theme_mode\": \"DefaultGtk\", \"color_scheme\": \"light\" }", "boxxy-light", false)
+        ("{ \"app_theme_mode\": \"DefaultGtk\" }", "boxxy-dark", true)
+        ("{ \"app_theme_id\": \"system-follow\" }", "boxxy-dark", true)
+        ("{ \"app_theme_id\": \" System-Light\", \"follow_system_scheme\": true }", "boxxy-light", false)
+        ("{ \"app_theme_id\": \"system-dark\" }", "boxxy-dark", false)
+        ("{ \"app_theme_mode\": \"boxxy\", \"app_theme_id\": \"catppuccin-mocha\" }", "catppuccin-mocha", false)
+        ("{ \"app_theme_id\": \" \", \"follow_system_scheme\": true }", "boxxy-dark", true)
+    ] {
+        let s = read(text)
+        assert s.app_theme_id == theme && s.follow_system_scheme == follow
+    }
+}
+
+test "a value that can't be used falls back to its default and spoils nothing else" {
+    let (s, refused) = bx.settings.parse<bx.settings.Settings>("{ \"interface_style\": \"paper\", \"font_size\": \"big\", \"opacity\": 1, \"padding\": 4, \"pane_move_handle\": \"splits_only\", \"cursor_shape\": \"ibeam\" }")?
+    assert s.interface_style == .Theme && s.font_size == 12 && s.opacity == 1.0 && s.padding == 4
+    assert s.pane_move_handle == .SplitPanesOnly && s.cursor_shape == .IBeam
+    assert refused == ["font_size", "interface_style"]
+    assert read("{ \"interface_style\": \"glass\", \"custom_accent_color\": null }").interface_style == .Glass
+    assert read("") == bx.settings.Settings {} && read("{}") == bx.settings.Settings {}
+}
+
+test "only the user's own pattern for paths counts as one" {
+    let s = bx.settings.Settings {}
+    assert s.own_path_regex() is .None
+    s.custom_regex = "https?://[^\\s\"'<>]+|/[\\w.@:/-]+|~[\\w.@:/-]+|\\.{1,2}/[\\w.@:/-]+"
+    assert s.own_path_regex() is .None
+    s.custom_regex = " foo+ "
+    assert s.own_path_regex() == .Some("foo+")
+}
+
+test "saving changes only what was changed" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("settings")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), bx.settings.FILE)
+        let s = bx.settings.open<bx.settings.Settings>(path)
+        assert s.is_new && s.problem is .None && s.commit()? == [] && bx.core.stamp(path) is .None
+
+        std.sys.Fs.write_atomic(path, "{ \"zz\": { \"b\": 1.50, \"a\": [null] }, \"font_size\": \"big\", \"app_theme_mode\": \"default_gtk\", \"padding\": 3 }")?
+        assert s.reload() == ["follow_system_scheme", "padding"] && !s.is_new && s.reload() == []
+        s.now.opacity = 0.75
+        s.now.custom_accent_color = .Some("#ff7eb6")
+        assert s.is_changed() && s.commit()? == ["custom_accent_color", "opacity"] && !s.is_changed()
+        let text = std.sys.Fs.read_text(path)?
+        let first = text.find("\"zz\"")?
+        assert first < text.find("\"padding\": 3")? && text.contains("1.50") && text.contains("\"font_size\": \"big\"") && text.contains("\"opacity\": 0.75")
+        assert !text.contains("app_theme_mode") && !text.contains("cursor_shape")
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+        assert bx.settings.open<bx.settings.Settings>(path).now == s.now
+    }
+}
+
+test "two windows don't undo each other's changes, and a preview survives a reload" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("settings_two")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), bx.settings.FILE)
+        let a = bx.settings.open<bx.settings.Settings>(path)
+        let b = bx.settings.open<bx.settings.Settings>(path)
+        a.now.font_size = 15
+        assert a.commit()? == ["font_size"]
+        b.now.padding = 20
+        assert b.reload() == ["font_size"] && b.now.padding == 20 && b.is_changed()
+        a.now.colored_tabs = true
+        assert a.commit()? == ["colored_tabs"]
+        assert b.commit()? == ["padding"] && b.now.font_size == 15 && b.now.colored_tabs
+        assert a.reload() == ["padding"]
+        // Back to the default counts as a change too.
+        a.now.font_size = 12
+        assert a.commit()? == ["font_size"] && b.reload() == ["font_size"] && b.now.font_size == 12
+    }
+}
+
+test "a broken file is left alone, and the message doesn't quote it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("settings_broken")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), bx.settings.FILE)
+        for broken in ["{\n \"app_theme_id\": secret", "[1]", "{ \"a\": 1 } x"] {
+            std.sys.Fs.write_atomic(path, broken)?
+            let s = bx.settings.open<bx.settings.Settings>(path)
+            assert s.now == bx.settings.Settings {} && !s.is_new
+            assert s.problem is .Some(p) && !p.contains("secret")
+            s.now.padding = 1
+            let refused: Option<Vec<str>> = try s.commit()
+            assert refused is .None && s.now.padding == 1
+            assert std.sys.Fs.read_text(path)? == broken
+            std.sys.Fs.write_atomic(path, "{ \"font_size\": 9 }")?
+            assert s.commit()? == ["padding"] && s.now.font_size == 9 && s.problem is .None
+        }
+    }
+}
+
+test "the state remembers the window and refuses tiny ones" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("state")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), bx.settings.STATE_FILE)
+        let s = bx.settings.open<bx.settings.State>(path)
+        assert s.now == bx.settings.State {}
+        s.now.window_width = 1410
+        s.now.interface_font = .Some("Lexend 11")
+        assert s.commit()? == ["window_width", "interface_font"]
+        let again = bx.settings.open<bx.settings.State>(path)
+        assert again.now == s.now
+        std.sys.Fs.write_atomic(path, "{ \"window_width\": 5, \"window_height\": -1 }")?
+        let _ = again.reload()
+        assert again.now.window_width == 320 && again.now.window_height == 240
+    }
+}

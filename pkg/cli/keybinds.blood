@@ -1,0 +1,51 @@
+/// `+keybinds`: the shortcuts, and what they get in the way of.
+namespace bx.cli
+
+@derive(std.Json)
+struct Row { id: str, category: str, title: str, shortcuts: Vec<str>, customized: bool, shadowed: Vec<str>, overrides: Vec<str> }
+
+@derive(std.Json)
+struct KeybindsReport { config_path: str, bindings: Vec<Row>, warnings: Vec<str> }
+
+/// The text to print, and what is wrong in the file.
+fn keybinds_text(path: str, json: bool, only: Only, i: Ink) -> (str, Vec<str>) needs { std.sys.Fs } {
+    let k = if only == .Default { bx.keys.keymap(bx.keys.actions(), []) } else { bx.keys.load(path, bx.keys.actions()) }
+    let warnings = ["${w.key}: ${w.message}" for w in k.warnings]
+    let rows: Vec<Row> = []
+    for category in [bx.keys.Category.General, .Terminal, .SplitPanes, .Tabs] {
+        for s in k.specs { if s.category == category && (only != .Custom || k.is_customized(s.action)) { rows.push(row(k, s)) } }
+    }
+    if json { return (pretty(KeybindsReport { config_path: path.clone(), bindings: rows, warnings: warnings.clone() }), warnings) }
+    let out = "${i.dim("File:")} $path\n"
+    if rows.is_empty() { out.push("${i.dim("No customized shortcuts.")}\n") }
+    let group = ""
+    for r in rows {
+        if r.category != group {
+            group = r.category.clone()
+            out.push("\n${i.bold(group)}\n")
+        }
+        let keys = if r.shortcuts.is_empty() { i.dim("disabled") } else { i.cyan(std.text.join(r.shortcuts, ", ")) }
+        out.push("  ${pad(r.title, 34)} $keys${if r.customized { " ${i.yellow("[custom]")}" } else { "" }}\n")
+        for s in r.shadowed { out.push("    ${i.yellow("!")} $s\n") }
+        for o in r.overrides { out.push("    ${i.yellow("⚡")} overrides $o\n") }
+    }
+    (out, warnings)
+}
+
+priv fn title_of(k: bx.keys.Keymap, a: bx.keys.Action) -> str {
+    for s in k.specs { if s.action == a { return s.title.clone() } }
+    ""
+}
+
+priv fn row(k: bx.keys.Keymap, s: bx.keys.Spec) -> Row {
+    let shadowed: Vec<str> = []
+    for st in k.statuses(s.action) { if st.loser_to is .Some(winner) { shadowed.push("${st.chord.text()} is taken by ${title_of(k, winner)}") } }
+    let overrides: Vec<str> = []
+    for c in k.costs(s.action) {
+        match c {
+            .Action { chord, action, .. } => overrides.push("${chord.text()} -> ${title_of(k, action)}")
+            .Terminal { chord, what, .. } => overrides.push("${chord.text()} -> $what")
+        }
+    }
+    Row { id: s.id.clone(), category: s.category.title(), title: s.title.clone(), shortcuts: [c.text() for c in k.chords_for(s.action)], customized: k.is_customized(s.action), shadowed, overrides }
+}

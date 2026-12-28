@@ -1,0 +1,118 @@
+namespace bx.shell
+
+priv fn three() -> Tabs {
+    let t = Tabs.new()
+    for _ in 0..3 { let _ = t.add() }
+    let _ = t.select(0)
+    t
+}
+
+priv fn order(t: Tabs) -> Vec<u64> { [tab.id for tab in t.items] }
+
+test "a dragged tab takes the places it passes, and Escape brings it back" {
+    let t = three()
+    t.start_drag(1)
+    assert t.drag_to(2)
+    assert !t.drag_to(2)
+    assert order(t) == [2, 3, 1]
+    assert t.active == 2
+    t.end_drag(true)
+    assert order(t) == [1, 2, 3]
+    assert t.active == 0
+    assert t.drag is .None
+    t.start_drag(1)
+    let _ = t.drag_to(1)
+    t.end_drag(false)
+    assert order(t) == [2, 1, 3]
+    assert t.active_id() == .Some(1)
+}
+
+test "a tab that goes away keeps the shown one, and ids stay unique" {
+    let t = three()
+    let _ = t.select(2)
+    assert t.remove(1)
+    assert t.active_id() == .Some(3)
+    assert t.remove(3)
+    assert t.active_id() == .Some(2)
+    assert !t.remove(9)
+    assert t.add() == 4
+    assert t.remove(4)
+    assert t.remove(2)
+    assert t.active_id() is .None
+}
+
+test "closing the first of several tabs shows the one after it" {
+    let t = three()
+    assert t.remove(1)
+    assert t.active_id() == .Some(2)
+}
+
+test "next and previous go around the ends" {
+    let t = three()
+    t.step(true)
+    assert t.active == 2
+    t.step(false)
+    assert t.active == 0
+    assert !t.select(7)
+}
+
+test "tabs get narrower down to a limit, and then scroll" {
+    assert tab_width(2000.0, 2, 4.0) == TAB_MAX
+    assert tab_width(300.0, 8, 4.0) == TAB_MIN
+    let some = tab_width(1000.0, 5, 4.0)
+    assert some > TAB_MIN && some < TAB_MAX
+    assert strip_width(300.0, 8, 4.0) == 262.0
+    assert strip_width(2000.0, 1, 4.0) == TAB_MAX
+}
+
+test "a dragged tab changes place at the middle of its neighbor" {
+    assert slot_at(-40.0, 100.0, 3, 0.0) == 0
+    assert slot_at(49.0, 100.0, 3, 0.0) == 0
+    assert slot_at(51.0, 100.0, 3, 0.0) == 1
+    assert slot_at(900.0, 100.0, 3, 0.0) == 2
+}
+
+test "the strip scrolls just far enough" {
+    assert scroll_to(0, 50.0, 100.0, 0.0, 250.0) == 0.0
+    assert scroll_to(1, 50.0, 100.0, 0.0, 250.0) == 50.0
+    assert scroll_to(4, 50.0, 100.0, 0.0, 250.0) == 250.0
+}
+
+test "only long jobs ring, and only in tabs that don't show" {
+    let long: u64 = 5_000_000_000
+    assert deserves_bell(.Some("cargo"), false, long)
+    assert deserves_bell(.None, false, long)
+    assert !deserves_bell(.Some("cargo"), false, long - 1)
+    assert !deserves_bell(.Some("nvim"), false, long)
+    assert !deserves_bell(.Some("cargo"), true, long)
+    let t = three()
+    t.ring(1, 10)
+    assert t.rings_until(10) is .None
+    t.ring(2, 10)
+    assert t.rings_until(10) == .Some(1_800_000_010)
+    assert t.rings_until(1_800_000_010) is .None
+    let _ = t.select(1)
+    assert t.items[1].bell is .None
+}
+
+test "an empty title gives the automatic one back" {
+    let t = three()
+    t.rename(2, "  Deploy ")
+    assert t.items[1].custom == .Some("Deploy")
+    t.rename(2, " ")
+    assert t.items[1].custom is .None
+    t.paint(2, .Some(.Red))
+    assert t.items[1].color == .Some(.Red)
+}
+
+test "new tabs get colors that few others have" {
+    for seed in 0..5 {
+        let t = Tabs.new()
+        for _ in 0..TAGS.len() {
+            let color = t.fresh_color(seed)
+            let id = t.add()
+            t.paint(id, .Some(color))
+        }
+        for c in TAGS { assert t.items.any({ tab => tab.color == .Some(c) }) }
+    }
+}

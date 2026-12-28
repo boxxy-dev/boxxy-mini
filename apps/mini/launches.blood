@@ -1,0 +1,72 @@
+/// Starts of the program: what they ask for, and how the copy that already runs carries that out.
+namespace bx.mini
+
+/// What a start asks for, as it goes from one copy to another.
+@derive(std.Json, std.Default)
+struct Request {
+    launch: bx.cli.Launch = bx.cli.Launch {}
+    /// Lets the window come to the front. Whoever started the program gives it.
+    token: str = ""
+}
+
+/// The copies that share settings are one. Others don't hear of each other, also with `--config-dir`.
+priv fn socket_name(place: bx.core.Place) -> str { "launch-${std.enc.hex_str(std.hash.blake3(std.bytes.of_str(place.config_dir))[0..6])}" }
+
+/// The folder that the program was started in, by the name that the user knows it by.
+priv fn here() -> str needs { std.sys.Env, std.sys.Fs, std.sys.FsSys } {
+    let real = std.sys.cwd() ?? "/"
+    let named = std.sys.Env.var_non_empty("PWD") ?? return real
+    if !named.starts_with("/") { return real }
+    let a = (try std.sys.Fs.resolve(named)).ok()
+    if a == .Some(real.clone()) { named } else { real }
+}
+
+priv fn program_of(l: bx.cli.Launch) -> bx.shell.Program { bx.shell.Program { command: l.command.clone(), hold: l.hold } }
+
+/// Opens a tab with what a start asks for.
+fn open_launch(mut f: bx.shell.Frame<Features>, l: bx.cli.Launch) {
+    let id = f.open_tab(l.folder, program_of(l))
+    if l.title is .Some(t) { f.tabs.rename(id, t) }
+}
+
+/// Carries out what later copies were asked to do.
+fn Shared.take_launches(mut m: Shared, mut r: ui.app.Runner<u64, Sent>, mut state: State) needs { std.sys.Env, std.sys.Fs, std.os.Libc, ui.WindowHost, ui.ChromeHost } {
+    for text in m.door.take() {
+        let .Ok(q) = try std.json.decode<Request>(text) else { continue }
+        m.launch(mut r, mut state, q)
+    }
+}
+
+priv fn Shared.launch(mut m: Shared, mut r: ui.app.Runner<u64, Sent>, mut state: State, q: Request) needs { std.sys.Env, std.sys.Fs, ui.WindowHost, ui.ChromeHost } {
+    let i = state.find(state.recent) ?? 0
+    if i >= state.windows.len() { return }
+    let opens_window = q.launch.target is .Default | .NewWindow
+    if opens_window && m.has_room(mut state, i) {
+        let new = m.window(state.windows[i].own)
+        let l = q.launch.clone()
+        if l.is_plain() { l.folder = state.windows[i].frame.next_folder() }
+        open_launch(mut new.frame, l)
+        new.token = q.token.clone()
+        state.windows.push(move new)
+        r.wake_now()
+        return
+    }
+    if q.launch.target == .NewTab { open_launch(mut state.windows[i].frame, q.launch) }
+    raise(mut r, mut state, i, q.token)
+}
+
+/// Brings a window to the front, if whoever asks for it was allowed to by the user.
+priv fn raise(mut r: ui.app.Runner<u64, Sent>, mut state: State, i: u64, token: str) needs { ui.WindowHost, ui.ChromeHost } {
+    state.windows[i].dirty = true
+    if !token.is_empty() && state.windows[i].is_open { let _ = ui.activate_window(r.window_handle(state.windows[i].id), token) }
+}
+
+/// Shows the pane whose message the user clicked, wherever it is by now.
+fn follow_click(mut r: ui.app.Runner<u64, Sent>, mut state: State, c: bx.desktop.Click) needs { ui.WindowHost, ui.ChromeHost } {
+    for i in 0..state.windows.len() {
+        if state.windows[i].frame.show_pane(c.key) {
+            raise(mut r, mut state, i, c.token)
+            return
+        }
+    }
+}

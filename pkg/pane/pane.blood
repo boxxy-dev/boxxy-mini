@@ -1,0 +1,443 @@
+/// One terminal: what it shows, what the user does in it, and what it asks of the app.
+namespace bx.pane
+
+/// What the pane is told. The app passes on what its view and its loop send.
+pub enum Event {
+    Input(ui.InputEvent)
+    Search(SearchEvent)
+    /// A timer of `next_wake` is due, or there is output. `work` does the rest.
+    Wake
+}
+
+/// What the app has to know or do.
+@derive(std.Eq, std.Show)
+pub enum Notice {
+    Title(str)
+    Folder(str)
+    Bell
+    /// The shell started a command, or it ended after so many nanoseconds.
+    Started
+    Finished { code: Option<i32>, took: u64 }
+    /// A program took or left the full screen.
+    FullScreen(bool)
+    Progress
+    Notification { title: str, body: str }
+    Open(Target)
+    /// The right-click menu, at a point in the pane. `link` is the address or path there.
+    Menu { x: f32, y: f32, link: Option<str> }
+    /// The user wants larger text, by so many steps, or smaller below zero.
+    Zoom(i32)
+    /// Nothing has the terminal open anymore. End the shell.
+    Ended
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Progress { pub state: vt.ProgressState = .Hidden, pub amount: f32 = 0.0 }
+
+/// Things that `work` does, because they need the window or files.
+enum Task {
+    Copy(str)
+    Paste
+    /// A program asked for the clipboard (OSC 52).
+    Tell { selection: str, term: vt.OscTerminator }
+    Open(Link)
+    /// Look what is at a cell, for the menu.
+    Menu { x: f32, y: f32 }
+}
+
+priv const SECOND: u64 = 1_000_000_000
+priv const PILL_TIME: u64 = SECOND
+priv const BAR_TIME: u64 = 750_000_000
+priv const RETRY: u64 = 10_000_000
+
+pub struct Pane {
+    pub title: str = ""
+    pub folder: Option<str> = .None
+    pub progress: Progress = Progress {}
+    /// Whether the shell runs a command. Needs its integration.
+    pub busy: bool = false
+    /// Things for the app since it last looked, oldest first.
+    pub notices: Vec<Notice> = []
+    /// Another pane of the tab has the focus.
+    pub dimmed: bool = false
+    priv zoom: f32 = 1.0
+    priv state: ui.terminal.PaneState
+    priv shell: Option<bx.procs.Id> = .None
+    priv fd: Option<i32> = .None
+    priv ended: bool = false
+    /// The shell has to hear of the new size.
+    priv resized: bool = false
+    priv options: Options
+    priv faces: Faces
+    priv width: f32 = 0.0
+    priv height: f32 = 0.0
+    priv scale: f32 = 1.0
+    /// The font has to be measured again.
+    priv stale: bool = true
+    /// Has had a size before, so that a new one is worth telling.
+    priv settled: bool = false
+    /// Input that the shell has not taken yet.
+    priv unsent: std.bytes.Bytes
+    priv retry_at: Option<u64> = .None
+    priv tasks: Vec<Task> = []
+    priv started: Option<u64> = .None
+    priv full: bool = false
+    priv pill_until: Option<u64> = .None
+    priv pointer: Pointer
+    priv links: Links
+    priv hover: Option<Link> = .None
+    priv bar: Bar
+    /// The last text that a program put on the clipboard, for when the desktop loses it.
+    priv yanked: Option<str> = .None
+    /// The last text from outside. A program that copies it back must not take over the clipboard.
+    priv pasted: Option<str> = .None
+    priv shape: Option<str> = .None
+    /// Whether typing hid the pointer.
+    priv typed: bool = false
+    priv preview: Option<Preview> = .None
+    priv dropped: Vec<ui.ImageId> = []
+    priv search: Search = Search {}
+    priv vi: Vi = Vi {}
+}
+
+/// How many lines a pane keeps above the screen.
+priv const HISTORY: u64 = 10_000
+
+pub fn Pane.new(o: Options) -> Pane {
+    let kind: ui.terminal.ThemeKind = if o.dark { .Dark } else { .Light }
+    let state = ui.terminal.PaneState.with_scrollback(24, 80, kind, HISTORY, .Other)
+    state.focused = false
+    let p = Pane { state: move state, options: o.clone(), faces: Faces {}, pointer: Pointer.new(), links: Links {}, bar: Bar {}, unsent: std.bytes.Bytes.new() }
+    p.apply()
+    p
+}
+
+/// Takes over changed settings or another theme.
+pub fn Pane.configure(mut p: Pane, o: Options) {
+    p.options = o.clone()
+    p.apply()
+}
+
+priv fn is_dark(c: vt.Rgb) -> bool { bx.theme.Rgb { r: c.r, g: c.g, b: c.b }.color().luminance() < 0.18 }
+
+fn Pane.apply(mut p: Pane) {
+    let colors = colors_of(p.options)
+    let s = p.options.settings.clone()
+    let dark = is_dark(colors.bg)
+    p.state.set_custom_theme(move colors, if dark { .Dark } else { .Light })
+    p.state.term.set_default_cursor(cursor_shape(s.cursor_shape), s.cursor_blinking)
+    p.state.cursor_blink_enabled = s.cursor_blinking
+    p.state.bg_alpha = std.f32.clamp(s.opacity.to_f32(), 0.0, 1.0)
+    p.links.set_own(s.own_path_regex())
+    p.stale = true
+    p.refresh()
+}
+
+/// The color behind the text, as see-through as the user wants it.
+pub fn Pane.background(p: Pane) -> bx.theme.Color {
+    let c = p.state.term.palette_color(.Background)
+    bx.theme.Rgb { r: c.r, g: c.g, b: c.b }.color().alpha(p.state.bg_alpha)
+}
+
+/// The width that `place` was told.
+pub fn Pane.room(p: Pane) -> f32 { p.width }
+
+/// Where the pane is drawn, in points, and how many pixels a point has.
+pub fn Pane.place(mut p: Pane, width: f32, height: f32, scale: f32, now: u64) {
+    if width == p.width && height == p.height && scale == p.scale { return }
+    if scale != p.scale { p.stale = true }
+    p.width = width
+    p.height = height
+    p.scale = scale
+    if !p.stale { p.fit(now) }
+}
+
+pub fn Pane.set_faces(mut p: Pane, f: Faces) {
+    p.faces = f
+    p.stale = true
+}
+
+/// Gives the terminal the rows and columns that fit. The first size counts at once, so that the
+/// shell starts with it.
+fn Pane.fit(mut p: Pane, now: u64) {
+    if p.width <= 1.0 || p.height <= 1.0 { return }
+    let next = p.state.metrics.grid_for(p.width, p.height)
+    if next != p.state.term.size() && p.settled { p.pill_until = .Some(now + PILL_TIME) }
+    if p.settled {
+        p.ask(.Resize { width_pt: p.width, height_pt: p.height }, now)
+        return
+    }
+    p.settled = true
+    p.state.term.resize(next.rows, next.cols)
+    let (metrics, size) = (p.state.metrics, p.state.font_size_pt)
+    p.state.set_metrics(metrics, size)
+    p.refresh()
+}
+
+/// The size for the order that starts the shell. Call `place` and `work` before.
+pub fn Pane.size(p: Pane) -> bx.launch.Size {
+    let g = p.state.term.size()
+    let m = p.state.metrics
+    bx.launch.Size {
+        columns: g.cols.to_u16(), rows: g.rows.to_u16()
+        width: std.f32.round(g.cols.to_f32() * m.cell_w * m.scale_factor).to_u16()
+        height: std.f32.round(g.rows.to_f32() * m.cell_h * m.scale_factor).to_u16()
+    }
+}
+
+pub fn Pane.is_measured(p: Pane) -> bool { p.settled && !p.stale }
+
+/// Tells the pane its shell. The app keeps the shell itself, passes it to `read` and `write`, and
+/// ends it.
+pub fn Pane.attach(mut p: Pane, shell: bx.launch.Shell) {
+    p.fd = .Some(shell.fd())
+    p.shell = .Some(shell.id)
+    p.ended = false
+}
+
+pub fn Pane.shell_id(p: Pane) -> Option<bx.procs.Id> { p.shell }
+
+/// The file to wait for output on. None once the shell has ended.
+pub fn Pane.fd(p: Pane) -> Option<i32> { if p.ended { .None } else { p.fd } }
+
+/// Shows output of a program without a shell, for prepared screens.
+pub fn Pane.show(mut p: Pane, output: str, now: u64) {
+    let actions: Vec<ui.terminal.PaneAction> = []
+    p.state.feed(std.bytes.of_str(output), now, mut actions)
+    p.take(move actions, now)
+    p.after_output(now)
+}
+
+/// Lets Blood's terminal handle an input, and takes what it asks for.
+fn Pane.ask(mut p: Pane, input: ui.terminal.PaneInput, now: u64) {
+    let actions: Vec<ui.terminal.PaneAction> = []
+    p.state.handle_input(input, now, mut actions)
+    p.take(move actions, now)
+}
+
+/// Shows changes that were made to the terminal directly.
+fn Pane.refresh(mut p: Pane) {
+    p.state.snap_dirty = true
+    p.state.flush_snapshot()
+    p.state.dirty = true
+    p.show_vi()
+}
+
+pub fn Pane.focus(mut p: Pane, on: bool, now: u64) {
+    if p.state.focused != on { p.ask(.Focus(on), now) }
+}
+
+pub fn Pane.is_focused(p: Pane) -> bool { p.state.focused }
+
+fn Pane.send(mut p: Pane, bytes: [u8]) { p.unsent.push_bytes(bytes) }
+
+fn Pane.to_bottom(mut p: Pane) {
+    if p.state.term.viewport_offset() == 0 { return }
+    p.state.term.scroll(.Bottom)
+    p.refresh()
+}
+
+/// Types `text` as if the user did.
+pub fn Pane.type_text(mut p: Pane, text: str) {
+    p.to_bottom()
+    p.send(std.bytes.of_str(text))
+}
+
+pub fn Pane.paste(mut p: Pane, text: str) {
+    if text.is_empty() { return }
+    p.to_bottom()
+    vt.encode_paste_into(text, p.state.term.modes().bracketed_paste, mut p.unsent)
+}
+
+/// Pastes what was dropped on the pane: files as quoted paths, and text as it is.
+pub fn Pane.drop_text(mut p: Pane, text: str) { p.paste(dropped_text(text)) }
+
+/// Pastes the clipboard, at the next `work`.
+pub fn Pane.paste_clipboard(mut p: Pane) { p.tasks.push(.Paste) }
+
+/// What copying would take: the selection, what is marked in a full-screen program, or the last text
+/// that a program copied itself.
+fn Pane.copyable(p: Pane) -> Option<str> {
+    if p.state.term.selection() is .Some(_) {
+        let text = p.state.term.selected_text()
+        if !text.is_empty() { return .Some(text) }
+    }
+    if p.pointer.passive_from is .Some(a) && p.pointer.passive_to is .Some(b) {
+        if marked_text(p.state.term, a, b) is .Some(text) { return .Some(text) }
+    }
+    p.pointer.copied.clone()
+}
+
+pub fn Pane.can_copy(p: Pane) -> bool {
+    (p.state.term.selection() is .Some(_)) || (p.pointer.passive_to is .Some(_)) || (p.pointer.copied is .Some(_))
+}
+
+/// Copies any text at the next `work`.
+pub fn Pane.copy_this(mut p: Pane, text: str) { p.tasks.push(.Copy(text.clone())) }
+
+/// Copies at the next `work`. False if there is nothing to copy.
+pub fn Pane.copy_text(mut p: Pane) -> bool {
+    let .Some(text) = p.copyable() else { return false }
+    p.tasks.push(.Copy(move text))
+    true
+}
+
+pub fn Pane.select_all(mut p: Pane) {
+    let (rows, cols) = (p.state.term.total_rows(), p.state.term.cols())
+    if rows == 0 || cols == 0 { return }
+    p.state.term.set_selection(vt.Selection { anchor: vt.AbsPoint { abs_row: 0, col: 0 }, focus: vt.AbsPoint { abs_row: rows - 1, col: cols - 1 }, kind: .Char })
+    p.refresh()
+    let _ = p.copy_text()
+}
+
+/// Empties the terminal and its history, and lets the shell draw its prompt again.
+pub fn Pane.clear(mut p: Pane) {
+    p.state.term.clear_scrollback()
+    p.refresh()
+    p.send("\x0c")
+}
+
+pub fn Pane.reset(mut p: Pane) {
+    p.end_vi()
+    p.pointer.forget()
+    p.state.term.reset()
+    p.refresh()
+}
+
+/// Goes to the previous command, or the next one.
+pub fn Pane.jump_prompt(mut p: Pane, back: bool, now: u64) {
+    let t = p.state.term.scrollback_len()
+    let top = t - std.num.min(p.state.term.viewport_offset(), t)
+    if p.state.term.is_alt_screen() || t == 0 { return }
+    let row = if back { p.state.term.prev_prompt_row(top) } else if top == t { return } else { p.state.term.next_prompt_row(top) }
+    let to = match row { .Some(r) => std.num.min(r, t), .None => if back { return } else { t } }
+    p.scroll(.Delta(top.to_i64() - to.to_i64()), now)
+}
+
+fn Pane.scroll(mut p: Pane, to: vt.ScrollTarget, now: u64) {
+    let before = p.state.term.viewport_offset()
+    p.state.term.scroll(to)
+    if p.state.term.viewport_offset() == before { return }
+    p.bar.until = .Some(now + BAR_TIME)
+    p.refresh()
+    p.find_hover()
+}
+
+/// Adds up parts of a step from the wheel and from touchpads. Turning back starts over.
+fn Pane.zoom_by(mut p: Pane, steps: f32) {
+    if p.pointer.zoom * steps < 0.0 { p.pointer.zoom = 0.0 }
+    let whole = std.f32.trunc(p.pointer.zoom + steps)
+    p.pointer.zoom += steps - whole
+    if whole != 0.0 { p.notices.push(.Zoom(whole.to_i32())) }
+}
+
+/// How much larger than usual the user wants all text of the desktop.
+pub fn Pane.set_zoom(mut p: Pane, to: f32) {
+    let next = std.f32.clamp(to, MIN_ZOOM, MAX_ZOOM)
+    if (next - p.zoom).abs() < 0.0001 { return }
+    p.zoom = next
+    p.stale = true
+}
+
+pub fn Pane.update(mut p: Pane, move e: Event, now: u64) {
+    match move e {
+        .Input(i) => p.on_input(move i, now)
+        .Search(s) => p.on_search(move s, now)
+        .Wake => {}
+    }
+}
+
+/// When `work` has something to do next without input or output. None at rest.
+pub fn Pane.next_wake(p: Pane, now: u64) -> Option<u64> {
+    let best = p.state.next_tick_deadline_ns(now)
+    for at in [p.retry_at, p.pill_until, p.bar.until, p.pointer.edge_at] {
+        if at is .Some(t) { best = .Some(if best is .Some(b) { std.num.min(b, t) } else { t }) }
+    }
+    best
+}
+
+/// Takes what Blood's terminal asks for.
+fn Pane.take(mut p: Pane, move actions: Vec<ui.terminal.PaneAction>, now: u64) {
+    for a in move actions {
+        match move a {
+            .SendBytes(b) => p.send(b.view_of())
+            .ResizePty { .. } => { p.resized = true }
+            .CopyText(text) => p.program_copied(move text)
+            .Bell => p.notices.push(.Bell)
+            .TitleChanged(t) => {
+                p.title = t.clone()
+                p.notices.push(.Title(t))
+            }
+            .CwdChanged(f) => {
+                let path = path_of(f) ?? f.clone()
+                p.folder = .Some(path.clone())
+                p.notices.push(.Folder(path))
+            }
+            .PromptMark(m) => p.on_mark(m, now)
+            .OscExt(e) => p.on_extra(move e)
+            .OpenLink(_) | .RequestPaste | .TmuxControl(_) => {}
+        }
+    }
+}
+
+fn Pane.on_mark(mut p: Pane, m: vt.PromptEvent, now: u64) {
+    match m {
+        .CommandExecuted => {
+            p.busy = true
+            p.started = .Some(now)
+            p.notices.push(.Started)
+        }
+        .CommandEnd { exit_code } => {
+            let .Some(since) = p.started else { return }
+            p.busy = false
+            p.started = .None
+            p.notices.push(.Finished { code: exit_code, took: now.saturating_sub(since) })
+        }
+        .PromptStart | .CommandStart => {}
+    }
+}
+
+fn Pane.on_extra(mut p: Pane, move e: vt.OscExtEvent) {
+    match move e {
+        .Progress { state, progress } => {
+            let next = Progress { state, amount: (progress ?? 0).to_f32() / 100.0 }
+            if next == p.progress { return }
+            p.progress = next
+            p.state.dirty = true
+            p.notices.push(.Progress)
+        }
+        .Notification { title, body } => p.notices.push(.Notification { title, body })
+        .KittyNotification { notification, .. } => {
+            if notification.done && !notification.payload.is_empty() {
+                p.notices.push(.Notification { title: notification.app_name.clone(), body: notification.payload.clone() })
+            }
+        }
+        .Clipboard { selection, data, term } => if data is .None { p.tasks.push(.Tell { selection, term }) }
+        .PointerShape(name) => { p.shape = name }
+        _ => {}
+    }
+}
+
+/// A program put text on the clipboard (OSC 52).
+fn Pane.program_copied(mut p: Pane, move text: str) {
+    if text.is_empty() {
+        p.pointer.copied = .None
+        p.yanked = .None
+        return
+    }
+    p.pointer.copied = .Some(text.clone())
+    p.yanked = .Some(text.clone())
+    if p.state.focused && p.pasted != .Some(text.clone()) { p.tasks.push(.Copy(move text)) }
+}
+
+fn Pane.after_output(mut p: Pane, now: u64) {
+    let full = p.state.term.is_alt_screen()
+    if full != p.full {
+        p.full = full
+        p.pointer.forget()
+        p.notices.push(.FullScreen(full))
+    }
+    p.find_hover()
+    p.follow_vi()
+    let _ = now
+}

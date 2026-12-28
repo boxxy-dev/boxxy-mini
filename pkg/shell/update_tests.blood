@@ -1,0 +1,59 @@
+namespace bx.shell
+
+priv fn an_offer(state: UpdateState) -> UpdateOffer {
+    UpdateOffer { app: "Example", current: "aaaa111", new: "bbbb222", released: "December 23, 2026", changes: "https://example.org/changes", page: "https://example.org/releases", state }
+}
+
+priv fn button(name: str) -> ui.Id { ui.key("root").child("update-middle").child("update").child("answers").child(name) }
+
+test "an update is downloaded and installed when the user says so" {
+    let r = Rig.new(1)
+    r.f.offer_update(an_offer(.Found))
+    // The next check an hour later finds it again.
+    r.f.offer_update(an_offer(.Found))
+    assert r.f.toasts.queue.len() == 1 && r.f.toasts.shown() is .Some(s) && s.1.text == "A new version of Example is available"
+    // It waits for an answer.
+    assert !r.f.toasts.tick(0) && r.f.toasts.due() is .None && !r.f.toasts.tick(3_600_000_000_000)
+    r.tell(.Toast(.Act))
+    assert r.f.update_dialog.open && r.f.toasts.queue.is_empty() && r.f.asks.is_empty() && !r.f.live[0].pane.is_focused()
+    r.tell(.Update(.SeeChanges))
+    assert r.f.update_dialog.open && r.f.asks == [.Open(.Address("https://example.org/changes"))]
+    // While it is open, nothing changes in it.
+    r.f.offer_update(an_offer(.Ready))
+    assert r.f.update_dialog.offer == .Some(an_offer(.Found))
+    r.f.asks.clear()
+    r.tell(.Update(.Download))
+    assert !r.f.update_dialog.open && r.f.asks == [.Update(.Download)]
+    r.settle()
+    assert r.f.live[0].pane.is_focused()
+
+    r.f.asks.clear()
+    r.f.offer_update(an_offer(.Ready))
+    r.tell(.Toast(.Act))
+    r.tell(.Update(.Restart))
+    assert r.f.asks == [.Update(.Restart)]
+}
+
+test "an update can wait" {
+    let r = Rig.new(1)
+    r.f.offer_update(an_offer(.Ready))
+    r.tell(.Toast(.Act))
+    r.wait()
+    assert r.w.rect_of(button("later")) is .Some(_) && r.w.rect_of(button("go")) is .Some(_)
+    r.settle()
+    r.key(.Escape, ui.Mods {})
+    assert !r.f.update_dialog.open && r.f.asks == [.Update(.Later)] && r.f.toasts.queue.is_empty()
+    // A second press while it moves out does nothing.
+    r.tell(.Update(.Restart))
+    assert r.f.asks.len() == 1
+}
+
+test "without curl, the dialog leads to the download" {
+    let r = Rig.new(1)
+    r.f.offer_update(an_offer(.NoCurl))
+    r.tell(.Toast(.Act))
+    r.wait()
+    assert r.w.rect_of(button("changes")) is .None
+    r.tell(.Update(.OpenPage))
+    assert r.f.asks == [.Open(.Address("https://example.org/releases"))] && !r.f.update_dialog.open
+}

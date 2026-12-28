@@ -1,0 +1,83 @@
+/// A small server on this computer, for the tests of everything that fetches.
+namespace bx.fetch
+
+/// What it says when asked for `path`: each answer once, and the last one from then on.
+pub struct Page {
+    pub path: str
+    pub answers: Vec<Answer>
+}
+
+pub struct Answer {
+    pub status: u32 = 200
+    pub body: Vec<u8> = []
+    /// Breaks off after half of the body.
+    pub is_cut: bool = false
+    /// Sends on to this address.
+    pub to: str = ""
+}
+
+priv const STOP: str = "/stop"
+
+/// Listens on a free port of this computer.
+pub fn local_listener() -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } { std.os.tcp_listen(0x7f00_0001, 0, 16)? }
+
+/// The address that pages are below of.
+pub fn local_address(listener: std.os.Fd) -> str needs { std.os.Libc } { "http://127.0.0.1:${std.os.port_of(listener) ?? 0}" }
+
+/// Answers until `stop_server`. Returns what it was asked, with all headers and data. Run it in a task of its own.
+pub fn serve(listener: std.os.Fd, pages: Vec<Page>) -> Vec<str> needs { std.os.Libc } {
+    let asked: Vec<str> = []
+    let turns = [0u64 for _ in pages]
+    while true {
+        let came = try std.os.accept(listener)
+        let .Ok(fd) = move came else { return asked }
+        defer std.os.close_quiet(move fd)
+        let request = hear_request(fd)
+        let words = request.split(" ")
+        let path = if words.len() > 1 { words[1].clone() } else { "" }
+        if path == STOP { return asked }
+        asked.push(request)
+        let answer = Answer { status: 404 }
+        for i in 0..pages.len() {
+            if pages[i].path != path || pages[i].answers.is_empty() { continue }
+            let a = pages[i].answers[std.num.min<u64>(turns[i], pages[i].answers.len() - 1)]
+            answer = Answer { status: a.status, body: a.body.clone(), is_cut: a.is_cut, to: a.to.clone() }
+            turns[i] += 1
+        }
+        let more = if answer.to.is_empty() { "" } else { "Location: ${answer.to}\r\n" }
+        let _ = try std.os.send_all(fd, "HTTP/1.1 ${answer.status} X\r\n${more}Content-Length: ${answer.body.len()}\r\nConnection: close\r\n\r\n")
+        let _ = try std.os.send_all(fd, answer.body[0..if answer.is_cut { answer.body.len() / 2 } else { answer.body.len() }])
+    }
+    asked
+}
+
+priv fn hear_request(fd: std.os.Fd) -> str needs { std.os.Libc } {
+    let heard = std.bytes.Bytes.new()
+    while heard.len() < 1_048_576 {
+        let buf = [0u8; 4096]
+        let n = std.os.recv(fd, mut buf) ?? 0
+        if n == 0 { break }
+        heard.push_bytes(buf[0..n])
+        let text = std.text.from_utf8_lossy(heard)
+        if (try text.find("\r\n\r\n")).ok() is .Some(end) && heard.len() >= end + 4 + length_of(text[0..end]) { break }
+    }
+    std.text.from_utf8_lossy(heard)
+}
+
+/// How long the body of a request is.
+priv fn length_of(head: str) -> u64 {
+    for line in head.lines() {
+        let lower = std.text.lower(line)
+        if lower.starts_with("content-length:") { return std.num.parse_u64(lower["content-length:".len()..].trim()) ?? 0 }
+    }
+    0
+}
+
+pub fn stop_server(address: str) needs { std.os.Libc } {
+    let at = address.rfind(":") ?? return
+    let port = std.num.parse_u32(address[at + 1..]) ?? 0
+    let made = try std.os.tcp_connect(0x7f00_0001, port.to_u16(), .None)
+    let .Ok(fd) = move made else { return }
+    let _ = try std.os.send_all(fd, "GET $STOP HTTP/1.1\r\n\r\n")
+    std.os.close_quiet(move fd)
+}

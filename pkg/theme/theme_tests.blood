@@ -1,0 +1,42 @@
+namespace bx.theme.tests
+
+priv fn hex(code: str) -> bx.theme.Rgb { bx.theme.Rgb.parse(code) ?? bx.theme.Rgb { r: 1, g: 2, b: 3 } }
+
+test "only opaque hex colors are read" {
+    assert hex("#00ACC1").hex() == "#00acc1" && hex(" #ff7eb6 ").hex() == "#ff7eb6" && hex("#112233Ff").hex() == "#112233"
+    for bad in ["", "#", "#11223300", "#11223380", "red; } * { padding: 9px", "#12345", "#12345g", "00acc1", "#ääa"] {
+        assert bx.theme.Rgb.parse(bad) is .None
+    }
+}
+
+test "text is white on dark fills and ink on light ones" {
+    for dark in ["#1d1d20", "#1d4ed8", "#e63946"] { assert hex(dark).text_on() == bx.theme.PAPER }
+    for light in ["#00acc1", "#7ec868", "#ffe066", "#ff7eb6"] { assert hex(light).text_on() == bx.theme.INK }
+}
+
+test "colors survive OKLCH and get readable on cards" {
+    for code in ["#7ec868", "#000000", "#ffffff", "#808080", "#ff0000", "#0000ff"] { assert hex(code).oklch().rgb().hex() == code }
+    assert hex("#ffe066").readable_on(false).oklch().lightness <= 0.53
+    assert hex("#1d4ed8").readable_on(true).oklch().lightness >= 0.73
+}
+
+test "the official themes are found by id or name, and replace unknown ones" {
+    for id in ["boxxy-dark", " Boxxy Dark ", "", "no-such-theme"] { assert bx.theme.find(id, []) == bx.theme.boxxy_dark() }
+    assert bx.theme.find("BOXXY-LIGHT", []) == bx.theme.boxxy_light()
+    assert bx.theme.is_official("Boxxy-Dark") && !bx.theme.is_official("boxxy")
+}
+
+test "another accent brings its own text color and changes nothing else" {
+    let own = bx.theme.boxxy_dark().colors
+    let t = bx.theme.effective("boxxy-dark", false, false, "#ff7eb6", [])
+    assert t.colors == bx.theme.Colors { accent: hex("#ff7eb6"), accent_text: bx.theme.INK, ..own }
+    assert bx.theme.effective("boxxy-dark", false, false, "pink", []).colors == own
+}
+
+test "text sizes are those of an 11 point font" {
+    let near: f32 = 0.0001
+    assert std.f32.abs(bx.theme.BASE_SIZE - 11.0 * 96.0 / 72.0) < near
+    for (text, factor) in [(bx.theme.TITLE_1, 1.81f32), (bx.theme.TITLE_2, 1.36), (bx.theme.TITLE_4, 1.18), (bx.theme.BODY, 1.0), (bx.theme.SUBTITLE, 0.8333333), (bx.theme.CAPTION, 0.82)] {
+        assert std.f32.abs(text.size - bx.theme.BASE_SIZE * factor) < near
+    }
+}

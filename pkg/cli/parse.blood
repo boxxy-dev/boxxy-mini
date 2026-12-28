@@ -1,0 +1,288 @@
+/// Reads the command line. It works as in Ghostty: options, a folder, or an action such as `+doctor`,
+/// and `-e` takes everything after it.
+namespace bx.cli
+
+@derive(Copy, std.Eq, std.Json, std.Show)
+pub enum Target { Default, NewWindow, NewTab, Present }
+
+/// What a start is to open.
+@derive(std.Eq, std.Json, std.Show)
+pub struct Launch {
+    pub target: Target = .Default
+    pub folder: Option<str> = .None
+    /// A program with its arguments, or a single line for the shell. Empty for the user's shell.
+    pub command: Vec<str> = []
+    /// Keep the pane after its program ended.
+    pub hold: bool = false
+    pub title: Option<str> = .None
+}
+
+/// Whether it asks for nothing but a shell.
+pub fn Launch.is_plain(l: Launch) -> bool { l.folder is .None && l.command.is_empty() && !l.hold && l.title is .None }
+
+@derive(std.Eq, std.Show)
+pub enum Task {
+    Launch(Launch)
+    Version { json: bool }
+    Doctor { json: bool }
+    Env { json: bool }
+    Keybinds { json: bool, only: Only }
+    Completions(str)
+    /// For an action, or the whole program. `full` also shows the options for development.
+    Help { action: str, full: bool }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Only { All, Default, Custom }
+
+pub struct Parsed {
+    pub start: bx.core.StartOptions
+    pub task: Task
+    /// Options of the app's own, with their values.
+    pub own: Vec<(str, str)> = []
+}
+
+pub fn Parsed.has(p: Parsed, name: str) -> bool { p.value(name) is .Some(_) }
+
+pub fn Parsed.value(p: Parsed, name: str) -> Option<str> {
+    for (n, v) in p.own { if n == name { return .Some(v.clone()) } }
+    .None
+}
+
+/// Why a command line can't be used, and what may help.
+@derive(std.Show)
+pub struct Refused { pub why: str, pub tips: Vec<str> = [] }
+
+/// No wrong name with more differences than this is likely to mean another.
+priv const TYPOS: u64 = 3
+
+/// `args` are those after the program's name, `cwd` is where relative folders start, and `own` are the
+/// options that only this app has.
+pub fn parse(args: [str], cwd: str, own: [Opt] = []) -> Parsed needs { std.sys.Fs } fails { Refused } {
+    let r = Reader { args: [a.clone() for a in args], own: [o.clone() for o in own], cwd: cwd.clone() }
+    while r.at < r.args.len() {
+        let word = r.args[r.at].clone()
+        r.at += 1
+        if word == "--" {
+            if r.at < r.args.len() { r.take_command("--", "")? }
+        } else if word.starts_with("--") { r.long(word[2..].clone())? }
+        else if word.starts_with("-") && word.len() > 1 { r.shorts(word)? }
+        else { r.word(word)? }
+        if r.answer is .Some(t) { return Parsed { start: r.start.clone(), task: t.clone() } }
+    }
+    let task = r.task()?
+    Parsed { start: r.start, task, own: r.found }
+}
+
+priv struct Reader {
+    args: Vec<str>
+    at: u64 = 0
+    own: Vec<Opt>
+    cwd: str
+    start: bx.core.StartOptions = bx.core.StartOptions {}
+    action: Option<Action> = .None
+    /// The options without a value that were there.
+    flags: Vec<str> = []
+    found: Vec<(str, str)> = []
+    launch: Launch = Launch {}
+    /// The one word that is no option.
+    operand: Option<str> = .None
+    /// Asked for help or the version, which ends the reading.
+    answer: Option<Task> = .None
+}
+
+/// Whether the words so far lead to a window.
+priv fn Reader.opens(r: Reader) -> bool { if r.action is .Some(a) { a.name == NEW_WINDOW || a.name == NEW_TAB } else { true } }
+
+priv fn Reader.options(r: Reader) -> Vec<Opt> {
+    let out = start_options()
+    if r.opens() {
+        out.append_move(launch_options())
+        for o in r.own { out.push(o.clone()) }
+    } else if r.action is .Some(a) {
+        out.append_move(a.options.clone())
+        out.push(Opt { name: "help", short: "h", help: "" })
+    }
+    out
+}
+
+priv fn Reader.long(mut r: Reader, text: str) fails { Refused } {
+    let name = text.clone()
+    let value: Option<str> = .None
+    if (try text.find("=")).ok() is .Some(cut) {
+        name = text[0..cut].clone()
+        value = .Some(text[cut + 1..].clone())
+    }
+    let all = r.options()
+    let .Some(o) = find_opt(all, name) else { fail r.unknown("--$name", all) }
+    if o.kind == .Command {
+        r.take_command("--$name", value ?? "")?
+        return
+    }
+    if o.kind == .Flag {
+        if value is .Some(_) { fail Refused { why: "--$name takes no value" } }
+        r.flag(name, true)
+        return
+    }
+    if value is .None { value = r.next() }
+    let .Some(v) = value else { fail Refused { why: "--$name needs a value: --$name ${o.value}" } }
+    r.set(name, v)
+}
+
+/// One or more letters after a single dash. The first one that takes a value takes the rest.
+priv fn Reader.shorts(mut r: Reader, word: str) fails { Refused } {
+    let all = r.options()
+    let i: u64 = 1
+    while i < word.len() {
+        let end = word.floor_char_boundary(i + 1)
+        if end == i { end = word.len() }
+        let letter = word[i..end].clone()
+        i = end
+        let .Some(o) = find_short(all, letter) else { fail r.unknown("-$letter", all) }
+        let rest = word[i..].clone()
+        if o.kind == .Command {
+            r.take_command("-$letter", rest)?
+            return
+        }
+        if o.kind == .Flag {
+            r.flag(o.name, false)
+            continue
+        }
+        let value: Option<str> = if rest.is_empty() { r.next() } else { .Some(rest) }
+        let .Some(v) = value else { fail Refused { why: "-$letter needs a value: -$letter ${o.value}" } }
+        r.set(o.name, v)
+        return
+    }
+}
+
+priv fn Reader.next(mut r: Reader) -> Option<str> {
+    if r.at >= r.args.len() { return .None }
+    r.at += 1
+    .Some(r.args[r.at - 1].clone())
+}
+
+priv fn Reader.flag(mut r: Reader, name: str, long: bool) {
+    match name {
+        "help" => { r.answer = .Some(.Help { action: if r.action is .Some(a) { a.name.clone() } else { "" }, full: long }) }
+        "version" => { r.answer = .Some(.Version { json: false }) }
+        "dev" => { r.start.dev = true }
+        "ephemeral" => { r.start.ephemeral = true }
+        "sync-settings" => { r.start.sync_settings = true }
+        "hold" => { r.launch.hold = true }
+        _ => r.flags.push(name.clone())
+    }
+    if find_opt(r.own, name) is .Some(_) { r.found.push((name.clone(), "")) }
+}
+
+priv fn Reader.set(mut r: Reader, name: str, value: str) {
+    match name {
+        "instance" => { r.start.instance = .Some(value.clone()) }
+        "config-dir" => { r.start.config_dir = .Some(resolve(r.cwd, value)) }
+        "working-directory" => { r.launch.folder = .Some(value.clone()) }
+        "title" => { r.launch.title = if value.trim().is_empty() { .None } else { .Some(value.trim()) } }
+        _ => r.found.push((name.clone(), value.clone()))
+    }
+}
+
+/// Takes the rest of the line as a command. `first` is what was written directly behind the option.
+priv fn Reader.take_command(mut r: Reader, option: str, first: str) fails { Refused } {
+    if !r.opens() && r.action is .Some(a) { fail Refused { why: "$option can't be used with +${a.name}" } }
+    let command: Vec<str> = if first.is_empty() { [] } else { [first.clone()] }
+    while r.next() is .Some(word) { command.push(word) }
+    if command.is_empty() { fail Refused { why: "$option needs a command, for example: $option btop" } }
+    r.launch.command = command
+}
+
+/// The first word can be an action. Any other one is the folder, or what the action works with.
+priv fn Reader.word(mut r: Reader, word: str) fails { Refused } {
+    if r.action is .None && r.operand is .None && word.starts_with("+") && word.len() > 1 {
+        let name = word[1..].clone()
+        let .Some(a) = find_action(name) else {
+            let tips = similar(name, [a.name.clone() for a in actions()], "+")
+            tips.push("to open a folder whose name starts with '+', write './$word'")
+            fail Refused { why: "there is no action '$word'", tips }
+        }
+        // What came before belongs to a window.
+        if (a.name != NEW_WINDOW && a.name != NEW_TAB) && (!r.flags.is_empty() || !r.found.is_empty() || r.launch != Launch {}) {
+            fail Refused { why: "$word can't be used with options that open a window" }
+        }
+        r.action = .Some(a)
+        return
+    }
+    let takes = r.opens() || (if r.action is .Some(a) { !a.value.is_empty() } else { false })
+    if !takes || r.operand is .Some(_) { fail Refused { why: "'$word' is one word too many", tips: ["a command comes after -e, for example: -e $word"] } }
+    r.operand = .Some(word.clone())
+}
+
+priv fn Reader.has(r: Reader, name: str) -> bool { r.flags.any({ f => f == name }) }
+
+priv fn Reader.task(r: Reader) -> Task needs { std.sys.Fs } fails { Refused } {
+    let json = r.has("json")
+    if r.action is .Some(a) {
+        match a.name {
+            "version" => return .Version { json }
+            "doctor" => return .Doctor { json }
+            "env" => return .Env { json }
+            "keybinds" => {
+                if r.has("default") && r.has("custom") { fail Refused { why: "--default and --custom can't be used together" } }
+                return .Keybinds { json, only: if r.has("default") { .Default } else if r.has("custom") { .Custom } else { .All } }
+            }
+            "completions" => {
+                let shell = std.text.lower(r.operand ?? "")
+                if shell == "nu" { shell = "nushell" }
+                if !a.choices.any({ c => c == shell }) { fail Refused { why: "+completions needs one of these shells: ${std.text.join(a.choices, ", ")}" } }
+                return .Completions(shell)
+            }
+            "help" => {
+                let asked = r.operand ?? ""
+                let name = if asked.starts_with("+") { asked[1..].clone() } else { asked }
+                if name.is_empty() { return .Help { action: "", full: true } }
+                let .Some(about) = find_action(name) else { fail Refused { why: "there is no action '+$name'", tips: similar(name, [a.name.clone() for a in actions()], "+") } }
+                return .Help { action: about.name, full: true }
+            }
+            _ => {}
+        }
+    }
+    let targets: Vec<Target> = []
+    if r.has("new-window") || r.is_action(NEW_WINDOW) { targets.push(.NewWindow) }
+    if r.has("tab") || r.is_action(NEW_TAB) { targets.push(.NewTab) }
+    if r.has("present") { targets.push(.Present) }
+    if targets.len() > 1 { fail Refused { why: "use only one of --new-window, --tab and --present" } }
+    let l = r.launch.clone()
+    if !targets.is_empty() { l.target = targets[0] }
+    let asked = if l.folder is .Some(_) { l.folder.clone() } else { r.operand.clone() }
+    l.folder = if asked is .Some(path) { .Some(folder_at(resolve(r.cwd, path))) }
+        // A command works on what is where it was typed, not where some other tab is.
+        else if !l.command.is_empty() { .Some(r.cwd.clone()) }
+        else { .None }
+    .Launch(l)
+}
+
+priv fn Reader.is_action(r: Reader, name: str) -> bool { if r.action is .Some(a) { a.name == name } else { false } }
+
+/// Tidies `.` and `..` away without following links, so that the folder keeps the name that the user gave it.
+priv fn resolve(cwd: str, path: str) -> str { std.path.normalize(if path.starts_with("/") { path.clone() } else { std.path.join(cwd, path) }) }
+
+/// The folder of a file, or `path` itself.
+priv fn folder_at(path: str) -> str needs { std.sys.Fs } {
+    let .Some(found) = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok() else { return path.clone() }
+    if found.kind == .Dir { path.clone() } else { std.path.parent(path) ?? path.clone() }
+}
+
+priv fn Reader.unknown(r: Reader, word: str, all: [Opt]) -> Refused {
+    let tips = if word.starts_with("--") { similar(word[2..].clone(), [o.name.clone() for o in all], "--") } else { [] }
+    if r.opens() { tips.push("options for a command come after -e, for example: -e ls $word") }
+    Refused { why: "there is no option '$word'", tips }
+}
+
+/// Which of `names` was probably meant.
+priv fn similar(word: str, names: [str], start: str) -> Vec<str> {
+    let best: Option<(u64, str)> = .None
+    for n in names {
+        let .Some(d) = std.text.damerau_levenshtein(std.text.lower(word), n, TYPOS) else { continue }
+        // Short names are close to everything.
+        if d * 2 > n.len() { continue }
+        if best is .None || (best is .Some(b) && d < b.0) { best = .Some((d, n.clone())) }
+    }
+    if best is .Some(b) { ["did you mean '$start${b.1}'?"] } else { [] }
+}

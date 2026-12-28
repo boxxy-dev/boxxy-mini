@@ -1,0 +1,122 @@
+/// Setting a shortcut by pressing it: what was pressed so far, and what it would get in the way of.
+namespace bx.prefs_ui
+
+@derive(Copy)
+struct Recorder {
+    action: bx.keys.Action
+    /// Waits to be saved.
+    pending: Option<bx.keys.Chord> = .None
+    /// Whether it leaves the keys to the terminal while there is nothing to do.
+    smart: bool = false
+    /// The last keys, if they can't be a shortcut.
+    refused: Option<bx.keys.Chord> = .None
+}
+
+@derive(Copy)
+pub enum RecorderEvent {
+    /// Use the pressed keys instead of the present ones, or besides them.
+    Save
+    Add
+    /// Leave the action without a shortcut.
+    Disable
+    Reset
+    Remove(bx.keys.Chord)
+    MakeSmart(bx.keys.Chord)
+    ToggleSmart
+}
+
+fn Prefs.spec(p: Prefs, a: bx.keys.Action) -> bx.keys.Spec {
+    for s in p.keymap.specs { if s.action == a { return s.clone() } }
+    bx.keys.ACTIONS[0].clone()
+}
+
+/// Takes one key press. Enter saves, Backspace takes back or disables, and Escape leaves.
+fn Prefs.press(mut p: Prefs, key: ui.KeyIn, mods: ui.Mods) {
+    let .Some(r) = p.recorder else { return }
+    let m = bx.kit.mods_of(mods)
+    if m == (bx.keys.Mods {}) {
+        match key {
+            .Escape => {
+                p.recorder = .None
+                return
+            }
+            .Backspace => {
+                if r.pending is .Some(_) { p.recorder = .Some(Recorder { action: r.action }) } else { p.record(.Disable) }
+                return
+            }
+            .Enter => if r.pending is .Some(_) {
+                p.record(.Save)
+                return
+            }
+            _ => {}
+        }
+    }
+    let .Some(k) = bx.kit.key_of(key) else { return }
+    // The file with the shortcuts has no names for other letters.
+    if k is .Char(ch) && ch >= 128 { return }
+    let chord = bx.keys.Chord { key: k, mods: m }
+    p.recorder = .Some(if chord.refusal() is .Some(_) { Recorder { refused: .Some(chord), ..r } } else { Recorder { refused: .None, pending: .Some(chord), ..r } })
+}
+
+fn Prefs.refuse_typing(mut p: Prefs) { p.press(.Char { ch: 'x' }, ui.Mods {}) }
+
+/// For prepared screens: opens the recorder as if `keys` had been pressed.
+pub fn Prefs.record_keys(mut p: Prefs, a: bx.keys.Action, keys: str) {
+    let pending = (try bx.keys.parse(keys)).ok()
+    p.recorder = .Some(Recorder { action: a, pending })
+}
+
+fn Prefs.record(mut p: Prefs, what: RecorderEvent) {
+    let .Some(r) = p.recorder else { return }
+    let chords = p.keymap.chords_for(r.action)
+    let stays = false
+    match what {
+        .Save | .Add => {
+            let .Some(c) = r.pending else { return }
+            let next = bx.keys.Chord { performable: r.smart && p.spec(r.action).conditional, ..c }
+            let all = if what is .Save { [] } else { [o for o in chords if !o.same_keys(next)] }
+            all.push(next)
+            p.use_keys(p.keymap.set(r.action, all, true))
+        }
+        .Disable => p.use_keys(p.keymap.set(r.action, [], false))
+        .Reset => p.use_keys(p.keymap.reset(r.action))
+        .Remove(c) => {
+            stays = true
+            p.use_keys(p.keymap.set(r.action, [o for o in chords if !o.same_keys(c)], false))
+        }
+        .MakeSmart(c) => {
+            stays = true
+            p.use_keys(p.keymap.set(r.action, [bx.keys.Chord { performable: o.performable || o.same_keys(c), ..o } for o in chords], false))
+        }
+        .ToggleSmart => {
+            stays = true
+            p.recorder = .Some(Recorder { smart: !r.smart, ..r })
+        }
+    }
+    if !stays { p.recorder = .None }
+}
+
+/// The titles of the other actions that have the same keys.
+fn Prefs.owners(p: Prefs, a: bx.keys.Action, c: bx.keys.Chord) -> Vec<str> {
+    [s.title.clone() for s in p.keymap.specs if s.action != a && p.keymap.chords_for(s.action).any({ o => o.same_keys(c) })]
+}
+
+/// The keys as text, without the mark of a smart shortcut.
+fn plain_name(c: bx.keys.Chord) -> str { bx.keys.Chord { performable: false, ..c }.text() }
+
+/// What saving the pressed keys would get in the way of.
+fn Prefs.warnings(p: Prefs, r: Recorder) -> Vec<str> {
+    let .Some(c) = r.pending else { return [] }
+    let out: Vec<str> = []
+    let owners = p.owners(r.action, c)
+    if !owners.is_empty() { out.push("Already used by “${std.text.join(owners, "” and “")}”. Saving removes it there.") }
+    let can_be_smart = p.spec(r.action).conditional
+    if bx.keys.terminal_use(r.action, c) is .Some(what) && !(r.smart && can_be_smart) {
+        out.push(if can_be_smart { "Overrides $what. Turn on Smart Shortcut to pass it on when there is nothing to do." } else { "Overrides $what while the terminal is focused." })
+    }
+    if c.is_usually_taken_by_desktop() { out.push("Your desktop usually keeps these keys, so they may never reach ${p.product.short_name}.") }
+    out
+}
+
+/// The default shortcuts of an action.
+fn default_names(s: bx.keys.Spec) -> str { if s.defaults.is_empty() { "Unbound" } else { std.text.join(s.defaults.split(" "), " / ") } }

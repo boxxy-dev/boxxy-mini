@@ -1,0 +1,61 @@
+/// The form before a script runs: the script, and a field for each of its variables.
+namespace bx.bookmarks_ui
+
+struct Form {
+    open: bool = false
+    name: str = ""
+    filename: str = ""
+    script: str = ""
+    language: bx.bookmarks.Language = .Bash
+    variables: Vec<str> = []
+    values: Vec<bx.kit.Input> = []
+    code: bx.kit.Code = bx.kit.Code.of("")
+}
+
+pub enum FormEvent {
+    Value { at: u64, change: bx.kit.FieldEvent }
+    /// Only scrolls it.
+    Script(bx.kit.CodeEvent)
+    Close
+    Run
+}
+
+fn Form.of(item: bx.bookmarks.Bookmark) -> Form {
+    let script = item.script.clone() ?? ""
+    let f = Form { open: true, name: item.name.clone(), filename: item.filename.clone(), language: item.language(), variables: bx.bookmarks.names(script), script }
+    for _ in f.variables { f.values.push(bx.kit.Input {}) }
+    f.code = bx.kit.Code.of(f.filled(true))
+    f
+}
+
+/// The script with its values. A variable without one is left out, or stays as it is for `showing`.
+fn Form.filled(f: Form, showing: bool) -> str {
+    let values: Vec<str> = []
+    for i in 0..f.variables.len() {
+        let value = f.values[i].text.value.clone()
+        values.push(if showing && value.is_empty() { "{{{${f.variables[i]}}}}" } else { value })
+    }
+    bx.bookmarks.fill(f.script, f.variables, values)
+}
+
+/// For prepared screens and tests.
+pub fn Bookmarks.set_value(mut b: Bookmarks, at: u64, text: str) {
+    b.form.values[at].text.set(text)
+    b.form.code = bx.kit.Code.of(b.form.filled(true))
+}
+
+fn Bookmarks.on_form<Msg>(mut b: Bookmarks, move event: FormEvent, mut cmds: ui.Cmds<Msg>) {
+    match move event {
+        .Value { at, change } => if at < b.form.values.len() {
+            let before = b.form.values[at].text.value.clone()
+            b.form.values[at].update(move change, mut cmds)
+            if b.form.values[at].text.value != before { b.form.code = bx.kit.Code.of(b.form.filled(true)) }
+        }
+        .Script(change) => b.form.code.look(move change)
+        .Close => b.form.open = false
+        .Run => if b.form.open {
+            b.form.open = false
+            b.asks.push(.Run { filename: b.form.filename.clone(), script: b.form.filled(false) })
+        }
+    }
+}

@@ -1,0 +1,90 @@
+/// An extension that uses every place there is.
+namespace bx.ext
+
+@derive(Copy)
+priv enum DemoEvent { Pressed(u64), Close }
+
+priv struct Demo { pressed: Vec<u64> = [], open: bool = false }
+
+impl Extension<DemoEvent> for Demo {
+    fn pages(_e: Self) -> Vec<Page> { [Page { id: "demo", title: "Demo", icon: .Settings }] }
+
+    fn draw_page(_e: Self, k: bx.kit.Kit, id: str, _width: f32, mut v: ui.View<DemoEvent>) {
+        if id == "demo" { k.button(mut v, "page", bx.kit.Button { label: "Page" }, .Pressed(0)) }
+    }
+
+    fn draw_layer(_e: Self, k: bx.kit.Kit, tab: u64, mut v: ui.View<DemoEvent>) { k.button(mut v, "layer", bx.kit.Button { label: "Layer" }, .Pressed(tab)) }
+
+    fn page_keys(_e: Self, _id: str, _scope: ui.Id) -> Option<ui.Id> { .None }
+
+    fn draw_over(e: Self, k: bx.kit.Kit, mut v: ui.View<DemoEvent>) {
+        if e.open { k.popup(mut v, "popup", bx.kit.Popup { at: ui.Float { dx: 200.0, dy: 200.0 } }, .Close) { mut v => k.button(mut v, "over", bx.kit.Button { label: "Over" }, .Pressed(9)) } }
+    }
+
+    fn over(e: Self, scope: ui.Id) -> Option<ui.Id> { if e.open { .Some(scope.child("popup").child("over")) } else { .None } }
+
+    fn wants(_e: Self) -> Vec<bx.icons.Want> { [bx.icons.Want { icon: .Settings, size: 16.0 }] }
+
+    fn run(mut e: Self, a: bx.keys.Action, _keymap: bx.keys.Keymap) -> bool {
+        if a != .Extra(1) { return false }
+        e.open = true
+        true
+    }
+
+    fn update(mut e: Self, move msg: DemoEvent, mut _cmds: ui.Cmds<DemoEvent>) -> bool {
+        match msg { .Pressed(n) => e.pressed.push(n), .Close => e.open = false }
+        true
+    }
+}
+
+priv struct Host<E> { ext: E, kit: bx.kit.Kit }
+
+/// Shows an extension as a window does, which knows nothing about it.
+priv fn draw<E: Extension<M>, M>(h: Host<E>, mut v: ui.View<M>) {
+    v.stack("root", ui.Box { h: .Fill }) { mut v =>
+        v.col("all", ui.Box { h: .Fill }) { mut v =>
+            for p in h.ext.pages() { h.ext.draw_page(h.kit, p.id, 400.0, mut v) }
+            h.ext.draw_layer(h.kit, 7, mut v)
+        }
+        h.ext.draw_over(h.kit, mut v)
+    }
+}
+
+priv fn click(mut w: ui.Scene<DemoEvent>, mut h: Host<Demo>, id: ui.Id) {
+    let at = ui.snapshot_rects(w, [id])[0].rect
+    for down in [true, false] {
+        let (x, y) = (at.x + 4.0, at.y + 4.0)
+        w.input_with(mut h, if down { .Down { x, y } } else { .Up { x, y } }, { h, mut v => draw(h, mut v) }, { mut h, move m, move cmds =>
+            let _ = h.ext.update(move m, mut cmds)
+            cmds
+        })
+        let _ = w.step_with(h, mut ui.FakeShell {}, ui.OutlineText {}, { h, mut v => draw(h, mut v) })
+    }
+}
+
+test "an extension draws its pages and its layer, and hears of what happens there" {
+    let h = Host { ext: Demo {}, kit: bx.kit.Kit { tokens: bx.theme.boxxy_dark().tokens() } }
+    let w = ui.Scene.open<DemoEvent>(256, 400.0, 400.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(h, mut shell, ui.OutlineText {}, { h, mut v => draw(h, mut v) })
+    click(mut w, mut h, ui.key("root").child("all").child("page"))
+    click(mut w, mut h, ui.key("root").child("all").child("layer"))
+    assert h.ext.pressed == [0, 7] && h.ext.over(ui.Id.root()) is .None
+}
+
+test "an extension opens a popup by its own action" {
+    let h = Host { ext: Demo {}, kit: bx.kit.Kit { tokens: bx.theme.boxxy_dark().tokens() } }
+    let own = bx.keys.Spec { action: .Extra(1), id: "demo", category: .General, scope: .Window, title: "Demo", defaults: "Ctrl+Alt+D" }
+    let keymap = bx.keys.keymap([own], [])
+    assert !h.ext.run(.NewTab, keymap) && h.ext.run(.Extra(1), keymap)
+    let w = ui.Scene.open<DemoEvent>(256, 400.0, 400.0)
+    let _ = w.step_with(h, mut ui.FakeShell {}, ui.OutlineText {}, { h, mut v => draw(h, mut v) })
+    let button = h.ext.over(ui.key("root"))
+    assert button is .Some(_)
+    if button is .Some(id) { click(mut w, mut h, id) }
+    assert h.ext.pressed == [9]
+}
+
+test "no extension has no pages" {
+    assert NoExtension {}.pages().is_empty()
+}

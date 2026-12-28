@@ -1,0 +1,14 @@
+namespace bx.make_palettes.tests
+
+test "a palette becomes one row, with Boxxy's colors for what is missing" {
+    let text = "[colors.primary]\nbackground = '#1A2b3c'\n[colors.normal]\nred = '#ff0000'\n[colors.bright]\nwhite = '#fefefe'\n"
+    let zeros = "0x000000, 0x000000, 0x000000, 0x000000, 0x000000, 0x000000"
+    let expected = "Palette { name: \"A \\\"B\\\"\", background: 0x1a2b3c, foreground: 0xffffff, cursor: 0xffffff, colors: [0x000000, 0xff0000, $zeros, $zeros, 0x000000, 0xfefefe] }"
+    assert bx.make_palettes.row("A \"B\"", text)? == expected
+}
+
+test "broken palettes are refused" {
+    for text in ["", "[colors]", "x =", "[colors.primary]\nbackground = 'red'", "[colors.primary]\nbackground = '#12345g'"] {
+        assert (try bx.make_palettes.row("a", text)).is_err()
+    }
+}

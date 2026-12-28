@@ -1,0 +1,177 @@
+/// Draws what lies over the window: the menu of a bookmark, the questions, the editor and the form.
+namespace bx.bookmarks_ui
+
+priv const EDITOR: ui.Size = ui.Size { w: 820.0, h: 640.0 }
+priv const TITLE: f32 = 42.0
+priv const NAME: f32 = 52.0
+priv const VARIABLES: f32 = 64.0
+priv const FOOTER: f32 = 60.0
+priv const LEAST_SCRIPT: f32 = 60.0
+priv const QUESTION: f32 = 420.0
+priv const FORM: f32 = 560.0
+priv const FORM_PAD: f32 = 18.0
+priv const FORM_LINES: u64 = 10
+priv const CHIP: bx.theme.Text = bx.theme.Text { size: bx.theme.BASE_SIZE * 0.82, weight: 600 }
+
+fn rename_id(scope: ui.Id) -> ui.Id { scope.child("bookmark-menu").child("name").child("field").child("text") }
+
+fn Editor.first(e: Editor, scope: ui.Id) -> ui.Id {
+    if e.asking { return ui.Id.none() }
+    let dialog = scope.child("bookmark-editor-middle").child("bookmark-editor")
+    if e.starts_at_name { dialog.child("name").child("field").child("text") } else { bx.kit.code_id(dialog, "script") }
+}
+
+fn Form.first(f: Form, scope: ui.Id) -> ui.Id {
+    if f.variables.is_empty() { return ui.Id.none() }
+    scope.child("bookmark-form-middle").child("bookmark-form").child("values").index(0).child("field").child("text")
+}
+
+/// Draw it last in the root of the window, a stack. `page` is the scope that the page is drawn in.
+pub fn Bookmarks.draw_over(b: Bookmarks, k: bx.kit.Kit, look: Look, page: ui.Id, mut v: ui.View<Event>) {
+    b.menu_view(k, page, mut v)
+    k.dialog(mut v, "bookmark-question", bx.kit.Dialog { open: b.question.open, width: QUESTION, pad: ui.Insets.xy(18.0, 16.0), gap: 12.0 }, .Delete(false)) { mut v =>
+        sentence(k, mut v, "Delete Bookmark?", "“${b.question.name}” and its script file will be deleted. This cannot be undone.")
+        v.row("answers", answers()) { mut v =>
+            k.button(mut v, "cancel", bx.kit.Button { label: "Cancel" }, .Delete(false))
+            k.button(mut v, "delete", bx.kit.Button { label: "Delete", tone: .Destructive }, .Delete(true))
+        }
+    }
+    b.form.view(k, look, mut v)
+    b.editor.view(k, look, mut v)
+}
+
+priv fn answers() -> ui.Box { ui.Box { gap: 8.0, align: .Center, justify: .End } }
+
+priv fn sentence<Msg>(k: bx.kit.Kit, mut v: ui.View<Msg>, title: str, text: str) {
+    k.text(mut v, "title", title, bx.theme.TITLE_2, k.tokens.popover_text)
+    k.text(mut v, "text", text, bx.theme.BODY, k.tokens.popover_text.alpha(0.85))
+}
+
+priv fn Bookmarks.menu_view(b: Bookmarks, k: bx.kit.Kit, page: ui.Id, mut v: ui.View<Event>) {
+    let .Some(m) = b.menu else { return }
+    let .Some(at) = b.at(m.id) else { return }
+    let place: u64 = 0
+    for i in 0..b.found.len() { if b.found[i] == at { place = i } }
+    let below = ui.Float { anchor: menu_anchor(page, place), gap: 3.0 }
+    k.menu(mut v, "bookmark-menu", below, bx.kit.MENU_WIDTH, .CloseMenu) { mut v => b.menu_items(k, mut v) }
+}
+
+priv fn Bookmarks.menu_items(b: Bookmarks, k: bx.kit.Kit, mut v: ui.View<Event>) {
+    let .Some(m) = b.menu else { return }
+    let none = b.at(m.id) is .Some(i) && b.rows[i].item.script is .None
+    k.menu_item(mut v, "tab", bx.kit.MenuItem { label: "Run in New Tab", icon: .Some(.TabNew), disabled: none }, .Fetch { id: m.id.clone(), use: .RunInNewTab })
+    k.menu_item(mut v, "edit", bx.kit.MenuItem { label: "Edit", icon: .Some(.DocumentEdit) }, .Fetch { id: m.id.clone(), use: .Edit })
+    k.menu_item(mut v, "rename", bx.kit.MenuItem { label: "Rename", icon: .Some(.DocumentEdit) }, .Rename)
+    if m.renaming {
+        v.key(.Enter, ui.Mods {}, .SaveName)
+        v.row("name", ui.Box { gap: 6.0, align: .Center, pad: ui.Insets { left: 4.0, top: 2.0, right: 4.0, bottom: 4.0 } }) { mut v =>
+            k.field(mut v, "field", bx.kit.Field { hint: "Bookmark name", below: k.tokens.popover, height: 32.0 }, m.name, |move e| .Name(move e))
+            k.button(mut v, "save", bx.kit.Button { icon: .Some(.ObjectSelect), size: .Header, tone: .Suggested, name: "Save Name" }, .SaveName)
+        }
+    }
+    k.menu_item(mut v, "copy", bx.kit.MenuItem { label: "Copy Script", icon: .Some(.EditCopy), disabled: none }, .Fetch { id: m.id.clone(), use: .Copy })
+    k.menu_item(mut v, "delete", bx.kit.MenuItem { label: "Delete", icon: .Some(.UserTrash), dangerous: true }, .AskDelete(m.id.clone()))
+}
+
+priv fn line<Msg>(k: bx.kit.Kit, mut v: ui.View<Msg>, key: str) { v.rect(key, ui.Box { h: .Fixed(k.tokens.border), style: v.style(ui.Style { bg: .Some(bx.kit.paint(k.tokens.ink)) }) }) }
+
+/// A variable as it is written in scripts.
+priv fn chip<Msg>(k: bx.kit.Kit, mut v: ui.View<Msg>, i: u64, name: str) {
+    let t = k.tokens
+    let look = ui.Style { radius: 6.0, bg: .Some(bx.kit.paint(t.secondary_faint)), border: .Some(bx.kit.paint(t.secondary_readable.alpha(0.28))), border_w: 1.0 }
+    v.row_at("chip", i, ui.Box { w: .Hug, pad: ui.Insets.xy(7.0, 1.0), style: v.style(look) }) { mut v =>
+        v.text("text", "{{{$name}}}", v.style(ui.Style { font: k.mono(CHIP), color: .Some(bx.kit.paint(t.secondary_readable)) }))
+    }
+}
+
+priv fn Editor.view(e: Editor, k: bx.kit.Kit, look: Look, mut v: ui.View<Event>) {
+    let t = k.tokens
+    let ink = t.popover_text
+    let window = v.vp()
+    let edge = 2.0 * k.outline_of(.Dialog)
+    let width = std.num.min<f32>(EDITOR.w, window.w - 48.0) - edge
+    let height = std.num.min<f32>(EDITOR.h, bx.kit.dialog_room(window)) - edge - TITLE - NAME - VARIABLES - FOOTER - 3.0 * t.border
+    k.dialog(mut v, "bookmark-editor", bx.kit.Dialog { open: e.open, width: EDITOR.w, height: .Some(EDITOR.h) }, .Editor(.Close)) { mut v =>
+        v.key(.Char { ch: '=' }, ui.Mods { cmd: true }, .Editor(.Zoom(.Some(1))))
+        v.key(.Char { ch: '+' }, ui.Mods { cmd: true }, .Editor(.Zoom(.Some(1))))
+        v.key(.Char { ch: '-' }, ui.Mods { cmd: true }, .Editor(.Zoom(.Some(-1))))
+        v.key(.Char { ch: '0' }, ui.Mods { cmd: true }, .Editor(.Zoom(.None)))
+        v.row("title", ui.Box { h: .Fixed(TITLE), align: .Center }) { mut v => k.line(mut v, "text", if e.id is .Some(_) { "Edit Bookmark" } else { "New Bookmark" }, bx.theme.HEADING, ink, .Center) }
+        v.row("name", ui.Box { h: .Fixed(NAME), gap: 8.0, align: .Center, pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 10.0 } }) { mut v =>
+            k.icon(mut v, "icon", bx.icons.Want { icon: icon_of(e.language), size: 20.0 }, ink)
+            k.field(mut v, "field", bx.kit.Field { hint: "Script name (e.g. deploy.sh or backup.py)...", below: t.popover }, e.name, |move c| .Editor(.Name(move c)))
+            v.row("language", ui.Box { w: .Hug, pad: ui.Insets.xy(10.0, 2.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(bx.kit.paint(ink.alpha(0.08))) }) }) { mut v =>
+                k.text(mut v, "text", "${e.language.title()} (${e.language.extension()})", CHIP, ink)
+            }
+        }
+        line(k, mut v, "line1")
+        let colors = colors_of(look.palette, t)
+        k.code(mut v, "script", colors.look("Script", ui.Size { w: width, h: std.num.max<f32>(height, LEAST_SCRIPT) }, look, e.zoom), e.code, colors.runs(e.language, e.code.lines), |move c| .Editor(.Script(move c)))
+        let script = bx.kit.code_id(v.scope_id(), "script")
+        line(k, mut v, "line2")
+        v.row("variables", ui.Box { h: .Fixed(VARIABLES), gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            k.icon(mut v, "icon", bx.icons.Want { icon: .BuildCircle, size: 16.0 }, t.accent)
+            v.col("words", ui.Box { gap: 4.0 }) { mut v =>
+                v.row("hint", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    k.text(mut v, "title", "Template Variables:", bx.theme.CAPTION_HEADING, ink)
+                    k.line(mut v, "text", "Use {{{name}}} anywhere in your script to prompt for values before running (e.g. ssh {{{user}}}@{{{host}}}).", bx.theme.CAPTION, ink.alpha(0.65))
+                }
+                if !e.variables.is_empty() {
+                    v.row("found", ui.Box { gap: 6.0, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                        k.text(mut v, "title", "Detected inputs:", bx.theme.CAPTION, ink.alpha(0.65))
+                        for i in 0..e.variables.len() { chip(k, mut v, i, e.variables[i]) }
+                    }
+                }
+            }
+            k.button(mut v, "insert", bx.kit.Button { label: "Insert {{{var}}}", icon: .Some(.Plus), size: .Compact }, .Editor(.Insert(script)))
+        }
+        line(k, mut v, "line3")
+        v.row("footer", ui.Box { h: .Fixed(FOOTER), gap: 10.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            v.col("error", ui.Box {}) { mut v => if e.error is .Some(why) { k.text(mut v, "text", "Could not save: $why", bx.theme.CAPTION, t.danger.text) } }
+            k.button(mut v, "cancel", bx.kit.Button { label: "Cancel" }, .Editor(.Close))
+            k.button(mut v, "save", bx.kit.Button { label: "Save Bookmark", tone: .Suggested, disabled: !e.can_save() }, .Editor(.Save))
+        }
+    }
+    k.dialog(mut v, "bookmark-discard", bx.kit.Dialog { open: e.asking, width: QUESTION, pad: ui.Insets.xy(18.0, 16.0), gap: 12.0 }, .Editor(.Keep)) { mut v =>
+        sentence(k, mut v, "Discard Unsaved Changes?", "You have unsaved edits to this bookmark. Closing now will discard them.")
+        v.row("answers", answers()) { mut v =>
+            k.button(mut v, "keep", bx.kit.Button { label: "Keep Editing" }, .Editor(.Keep))
+            k.button(mut v, "discard", bx.kit.Button { label: "Discard", tone: .Destructive }, .Editor(.Discard))
+        }
+    }
+}
+
+priv fn Form.value_row(f: Form, k: bx.kit.Kit, i: u64, mut v: ui.View<Event>) {
+    v.row_ix(i, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        chip(k, mut v, i, f.variables[i])
+        k.field(mut v, "field", bx.kit.Field { hint: "Value for ${f.variables[i]}…", below: k.tokens.popover }, f.values[i], |move change| .Form(.Value { at: i, change: move change }))
+    }
+}
+
+priv fn Form.view(f: Form, k: bx.kit.Kit, look: Look, mut v: ui.View<Event>) {
+    let t = k.tokens
+    let window = v.vp()
+    let width = std.num.min<f32>(FORM, window.w - 48.0) - 2.0 * (FORM_PAD + k.outline_of(.Dialog))
+    k.dialog(mut v, "bookmark-form", bx.kit.Dialog { open: f.open, width: FORM, pad: ui.Insets.xy(FORM_PAD, 16.0), gap: 12.0 }, .Form(.Close)) { mut v =>
+        v.key(.Enter, ui.Mods {}, .Form(.Run))
+        k.text(mut v, "title", "Run Bookmark: ${f.name}", bx.theme.TITLE_2, t.popover_text)
+        let colors = colors_of(look.palette, t)
+        let lines = std.num.clamp<u64>(f.code.lines.len(), 1, FORM_LINES).to_f32()
+        // What surrounds the lines, as in the editor.
+        let high = lines * std.f32.round(look.size.to_f32() * PX_PER_PT * k.zoom * 1.4) + 16.0
+        let frame = ui.Style { radius: t.radius.md, clip_children: true, border: .Some(bx.kit.paint(t.panel_border)), border_w: t.border }
+        v.col("script", ui.Box { pad: ui.Insets.all(t.border), style: v.style(frame) }) { mut v =>
+            let shown = bx.kit.CodeLook { still: true, ..colors.look("Script", ui.Size { w: width - 2.0 * t.border, h: high }, look, 0) }
+            k.code(mut v, "code", shown, f.code, colors.runs(f.language, f.code.lines), |move c| .Form(.Script(move c)))
+        }
+        if !f.variables.is_empty() {
+            k.scroll(mut v, "values", ui.Box { max_h: std.num.max<f32>(window.h - high - 220.0, 60.0), gap: 8.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 4.0, bottom: 4.0 } }) { mut v =>
+                for i in 0..f.variables.len() { f.value_row(k, i, mut v) }
+            }
+        }
+        v.row("answers", answers()) { mut v =>
+            k.button(mut v, "cancel", bx.kit.Button { label: "Cancel" }, .Form(.Close))
+            k.button(mut v, "run", bx.kit.Button { label: "Run Script", tone: .Suggested }, .Form(.Run))
+        }
+    }
+}

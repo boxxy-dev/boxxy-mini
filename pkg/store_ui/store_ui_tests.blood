@@ -1,0 +1,245 @@
+namespace bx.store_ui
+
+priv struct Rig { w: ui.Scene<Event>, s: Store, shell: ui.FakeShell = ui.FakeShell {}, now: u64 = 0 }
+
+priv fn root() -> ui.Id { ui.key("root") }
+
+priv fn draw(s: Store, mut v: ui.View<Event>) {
+    let k = bx.kit.Kit { tokens: bx.theme.boxxy_dark().tokens() }
+    v.stack("root", ui.Box { h: .Fill }) { mut v => s.draw_over(k, mut v) }
+}
+
+priv fn hear(mut s: Store, move e: Event, move cmds: ui.Cmds<Event>) -> ui.Cmds<Event> {
+    let before = s.over(root())
+    let _ = s.update(move e, mut cmds)
+    // As the window does it.
+    if s.over(root()) is .Some(id) && before != .Some(id) { cmds.focus(id) }
+    cmds
+}
+
+priv fn item(id: str, name: str, dark: bool, partner: Option<str>) -> bx.store.Item {
+    let base = if dark { bx.theme.boxxy_dark() } else { bx.theme.boxxy_light() }
+    bx.store.Item {
+        theme: bx.theme.Theme { id: id.clone(), name: name.clone(), dark, description: "", author: "me", version: .Some("1.1.0"), tags: ["sweet"], partner: partner.clone(), palette: .Some("Catppuccin Mocha"), ..base }
+        sum: "0123456789$id", size: 2048
+    }
+}
+
+priv fn outdated(local: str, version: str, edited: bool) -> bx.store.State { .Outdated { local: local.clone(), version: version.clone(), edited, colors: true, rest: false } }
+
+/// One theme that isn't installed, one that is, and two with updates, of which the user changed one.
+priv fn stock() -> Stock {
+    Stock {
+        items: [item("bauhaus", "Bauhaus", false, .None), item("candy", "Candy", false, .Some("night")), item("night", "Night", true, .Some("candy")), item("ocean", "Ocean", true, .None)]
+        states: [.Missing, .Installed { local: "my-candy", version: "1.1.0", edited: false }, outdated("night", "1.0.0", true), outdated("ocean", "1.1.0", false)]
+        used: ["my-candy"], palette: "Dracula"
+    }
+}
+
+priv fn Rig.new(tab: Tab = .Themes, what: Stock = stock()) -> Rig {
+    let r = Rig { w: ui.Scene.open<Event>(8192, 1200.0, 900.0), s: Store { app: "Test", web: "https://example.com/themes/" } }
+    r.s.set_stock(what)
+    r.s.show(tab)
+    assert r.asks() == [.Load { refresh: false }]
+    r.wait()
+    r
+}
+
+priv fn Rig.step(mut r: Rig) {
+    r.w.invalidate()
+    let _ = r.w.step_with(r.s, mut r.shell, ui.OutlineText {}, draw)
+}
+
+priv fn Rig.send(mut r: Rig, ev: ui.Input) {
+    r.w.input_with(mut r.s, ev, draw, hear)
+    r.step()
+}
+
+priv fn Rig.key(mut r: Rig, key: ui.KeyIn) { r.send(.Key { key, mods: ui.Mods {} }) }
+
+priv fn Rig.tell(mut r: Rig, move e: Event) {
+    let cmds = ui.Cmds.new<Event>()
+    let _ = r.s.update(move e, mut cmds)
+}
+
+priv fn Rig.wait(mut r: Rig) {
+    for _ in 0..30 {
+        r.now += 16_666_667
+        r.send(.Tick { now_ns: r.now })
+    }
+}
+
+priv fn Rig.asks(mut r: Rig) -> Vec<Ask> { std.mem.replace(mut r.s.asks, []) }
+
+priv fn install(slug: str, apply: bool = false, replace_edits: bool = false) -> Ask { .Install { slug: slug.clone(), apply, replace_edits } }
+
+priv fn Rig.names(r: Rig) -> str { std.text.join([r.s.stock.items[i].theme.id.clone() for i in r.s.found()], " ") }
+
+test "what gets the keyboard is really there, and nothing does while it is closed" {
+    let r = Rig.new()
+    assert r.s.over(root()) == .Some(search_field(root())) && r.w.rect_of(search_field(root())) is .Some(_)
+    r.tell(.Show(.Updates))
+    r.wait()
+    assert r.s.over(root()) == .Some(ui.Id.none())
+    r.tell(.Close)
+    assert r.s.over(root()) is .None
+}
+
+test "every state of the store can be drawn" {
+    for tab in [Tab.Themes, .Updates] {
+        for what in [Stock {}, Stock { load: .Loading }, Stock { load: .Failed("no") }, Stock { notice: "Offline", ..stock() }] { let _ = Rig.new(tab, what) }
+    }
+    let r = Rig.new()
+    for slug in ["bauhaus", "candy", "night", "ocean"] {
+        r.tell(.Select(slug.clone()))
+        r.wait()
+        assert r.s.selected == slug
+    }
+}
+
+test "the search looks at everything a theme says, and the filters go with it" {
+    let r = Rig.new()
+    for (text, all) in [("", "bauhaus candy night ocean"), ("oce", "ocean"), ("dark mocha", "night ocean"), ("sweet me light", "bauhaus candy"), ("zzz", "")] {
+        r.s.set_search(text)
+        assert r.names() == all
+    }
+    // The last theme stays on show.
+    assert r.s.selected == "bauhaus"
+    r.s.set_search("")
+    r.tell(.Status(.Installed))
+    assert r.names() == "candy night ocean" && r.s.selected == "candy"
+    r.tell(.Status(.Updates))
+    assert r.names() == "night ocean" && r.s.selected == "night"
+    r.s.mode = 2
+    assert r.names() == ""
+    // Showing a theme makes it visible again.
+    r.tell(.Reveal("bauhaus"))
+    assert r.names() == "bauhaus candy night ocean" && r.s.selected == "bauhaus"
+}
+
+test "arrow keys go through the list and stop at its ends" {
+    let r = Rig.new()
+    r.key(.Down)
+    assert r.s.selected == "candy"
+    for _ in 0..5 { r.key(.Down) }
+    assert r.s.selected == "ocean"
+    for _ in 0..5 { r.key(.Up) }
+    assert r.s.selected == "bauhaus"
+}
+
+test "the buttons say what can be done with a theme" {
+    let s = stock()
+    let r = Rig.new()
+    for (i, label, active) in [(0u64, "Install and Apply (2 KiB)", true), (1, "Active Theme", false), (2, "Update (v1.0.0 → v1.1.0)", true), (3, "Update", true)] {
+        let o = r.s.offer(s.items[i])
+        assert o.label == label && (o.press is .Some(_)) == active
+    }
+    s.used = []
+    r.s.set_stock(s)
+    assert r.s.offer(s.items[1]).press is .Some(.Want(.Apply(id))) && id == "my-candy"
+    s.jobs = [Progress { slug: "bauhaus" }]
+    r.s.set_stock(s)
+    assert r.s.offer(s.items[0]).label == "Installing…" && r.s.offer(s.items[0]).press is .None
+}
+
+test "installing asks only when changes of the user would be lost" {
+    let r = Rig.new()
+    r.tell(.Install { slug: "bauhaus", apply: true })
+    assert r.asks() == [install("bauhaus", true)] && !r.s.question.open
+    r.tell(.Install { slug: "night", apply: false })
+    assert r.asks().is_empty() && r.s.question.open
+    r.tell(.Answer(false))
+    assert r.asks().is_empty() && !r.s.question.open
+    r.tell(.Install { slug: "night", apply: false })
+    r.tell(.Answer(true))
+    assert r.asks() == [install("night", false, true)]
+}
+
+test "nothing starts twice" {
+    let r = Rig.new()
+    let s = stock()
+    s.jobs = [Progress { slug: "ocean", from: "1.1.0", stage: .Running }, Progress { slug: "bauhaus" }]
+    r.s.set_stock(s)
+    r.tell(.Install { slug: "ocean", apply: false })
+    r.tell(.Install { slug: "bauhaus", apply: false })
+    r.tell(.UpdateAll)
+    assert r.asks().is_empty()
+    // A question can be older than the job.
+    r.tell(.AskRemove("ocean"))
+    r.tell(.Answer(true))
+    assert r.asks().is_empty()
+}
+
+test "updates that the user changed start without a check mark" {
+    let r = Rig.new(.Updates)
+    let all = r.s.stock.updates()
+    assert all.len() == 2 && r.s.stock.pending() == 2
+    assert all[0].from == "1.0.0" && all[0].to == "1.1.0" && !r.s.is_marked(all[0])
+    // The same version with other files.
+    assert all[1].to == "1.1.0 (0123456)" && r.s.is_marked(all[1])
+    assert Counts.of(r.s).button() == .Some(("Update Selected (1)", true)) && Counts.of(r.s).hint() == "1 of 2 selected"
+    r.tell(.UpdateMarked)
+    assert r.asks() == [install("ocean")]
+    r.tell(.Mark("night"))
+    assert Counts.of(r.s).button() == .Some(("Update All (2)", true))
+    r.tell(.UpdateMarked)
+    assert r.asks().is_empty() && r.s.question.open
+    r.tell(.Answer(true))
+    // Only the one that the question was about loses changes.
+    assert r.asks() == [install("night", false, true), install("ocean")]
+}
+
+test "an update that ended stays in the list, but a first install never shows there" {
+    let r = Rig.new(.Updates)
+    let s = stock()
+    s.states[3] = .Installed { local: "ocean", version: "1.1.0", edited: false }
+    s.jobs = [Progress { slug: "ocean", from: "1.0.9", stage: .Done }, Progress { slug: "night", from: "1.0.0", stage: .Failed("no space") }, Progress { slug: "bauhaus", stage: .Running }]
+    r.s.set_stock(s)
+    r.wait()
+    let all = r.s.stock.updates()
+    assert all.len() == 2 && all[1].is_done() && all[1].detail() == "Updated to 1.1.0" && all[0].is_open() && all[0].detail() == "Update failed — no space"
+    assert r.s.stock.pending() == 1 && Counts.of(r.s).hint() == "1 updated · 1 remaining"
+}
+
+test "removing needs an answer" {
+    let r = Rig.new()
+    r.tell(.AskRemove("candy"))
+    assert r.asks().is_empty() && r.s.over(root()) == .Some(ui.Id.none())
+    r.tell(.Answer(true))
+    assert r.asks() == [.Remove { slug: "candy", dark: false }]
+}
+
+test "Escape leaves a question first, then the search, and then the dialog" {
+    let r = Rig.new()
+    r.tell(.AskRemove("candy"))
+    r.wait()
+    r.key(.Escape)
+    assert !r.s.question.open && r.s.open
+    r.wait()
+    r.tell(.Search(.Focus(true)))
+    r.s.set_search("night")
+    r.key(.Escape)
+    assert r.s.open && r.s.search.text.value.is_empty()
+    r.key(.Escape)
+    assert !r.s.open
+}
+
+test "updates count as seen once their tab was open" {
+    let r = Rig.new()
+    r.tell(.Close)
+    assert r.asks().is_empty()
+    r.s.show(.Themes)
+    r.tell(.Show(.Updates))
+    assert r.s.shows_updates()
+    r.tell(.Close)
+    assert r.asks() == [.Load { refresh: false }, .Seen]
+}
+
+test "partners are the same theme in the other mode" {
+    let s = stock()
+    assert s.partner(s.items[1]) is .Some(p) && p.theme.id == "night"
+    assert s.partner(s.items[0]) is .None
+    // Not when the store calls a theme of the same mode a partner.
+    s.items[2].theme.dark = false
+    assert s.partner(s.items[1]) is .None
+}

@@ -1,0 +1,215 @@
+/// Reads what an icon needs from its SVG or `.gpa` file: the shapes and their paint. Everything else
+/// that drawing programs leave in such files is dropped.
+namespace bx.make_icons
+
+pub enum Fault { Icon { name: str, why: str } }
+
+/// One icon as it is written into the package. `pkg/icons/drawing.blood` explains the parts.
+pub struct Drawn {
+    pub name: str
+    pub view: str
+    pub tinted: bool = true
+    pub states: Vec<str> = []
+    pub parts: Vec<Part> = []
+}
+
+pub struct Part {
+    pub states: str = ""
+    pub markup: str
+    /// The Blood source of its `Motion`.
+    pub motion: str = ""
+}
+
+priv struct Shape {
+    id: str
+    tag: str
+    markup: str
+    d: str
+    states: str
+    guide: bool
+    timing: Option<Timing>
+    follows: str
+}
+
+priv struct Timing { direction: str, seconds: f32, easing: str, share: f32 }
+
+priv const SHAPES: [str; 7] = ["path", "circle", "ellipse", "rect", "line", "polyline", "polygon"]
+priv const KEPT: [str; 29] = [
+    "d", "cx", "cy", "r", "rx", "ry", "x", "y", "x1", "y1", "x2", "y2", "width", "height", "points", "transform", "opacity", "fill", "fill-rule"
+    "fill-opacity", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "stroke-opacity", "visibility", "display", "clip-rule"
+]
+priv const INK: str = "currentColor"
+
+/// An attribute's name and value.
+priv struct Attr { name: str, value: str }
+
+priv fn has(list: [str], name: str) -> bool { list.any({ x => x == name }) }
+
+priv fn get(attrs: Vec<Attr>, name: str) -> Option<str> {
+    for a in attrs { if a.name == name { return .Some(a.value.trim().clone()) } }
+    .None
+}
+
+/// The attributes of a tag. Those inside `style` become normal ones.
+priv fn read_attrs(s: xml.Scanner, t: xml.Token) -> Vec<Attr> {
+    let out: Vec<Attr> = []
+    let it = t.attrs(s.buffer())
+    while it.next(s.buffer()) is .Some(a) {
+        let name = std.text.from_utf8_lossy(a.qualified(s.buffer()))
+        if name == "style" {
+            for rule in a.value(s.buffer()).split(";") {
+                let pair = rule.split(":")
+                if pair.len() == 2 { out.push(Attr { name: pair[0].trim().clone(), value: pair[1].trim().clone() }) }
+            }
+        } else { out.push(Attr { name, value: a.value(s.buffer()) }) }
+    }
+    out
+}
+
+/// `raw` as it is drawn. Icons in one color use the ink of the text beside them.
+priv fn paint(raw: str, one_color: bool) -> str {
+    let p = raw.trim()
+    if p == "none" { "none" } else if one_color || p == "foreground" || p.contains("#gpa:foreground") { INK.clone() } else { p.clone() }
+}
+
+priv fn view_of(attrs: Vec<Attr>) -> str {
+    if get(attrs, "viewBox") is .Some(v) { return v.replace(",", " ") }
+    let side = (get(attrs, "width") ?? "16").replace("px", "")
+    "0 0 $side $side"
+}
+
+pub fn read(name: str, text: str, animated: bool, one_color: bool) -> Drawn fails { Fault } {
+    let out = Drawn { name: name.clone(), view: "", tinted: one_color }
+    let shapes: Vec<Shape> = []
+    let markup = ""
+    let default = ""
+    // How deep the scanner is inside something that isn't drawn.
+    let hidden = 0u64
+    let s = xml.Scanner.new()
+    s.push(std.bytes.of_str(text).view_of())
+    s.finish()
+    loop {
+        let step = s.next() ?? fail Fault.Icon { name: name.clone(), why: "is not XML" }
+        let token = match step { .Token { token } => token, .NeedMore | .Eof => break }
+        let opens = token.kind is .StartTag
+        let closes = token.kind is .EndTag
+        if !opens && !closes && !(token.kind is .EmptyTag) { continue }
+        let tag = std.text.from_utf8_lossy(token.qualified(s.buffer()))
+        if closes {
+            if hidden > 0 { hidden -= 1 } else if tag == "g" { markup.push("</g>") }
+            continue
+        }
+        if hidden > 0 {
+            if opens { hidden += 1 }
+            continue
+        }
+        let attrs = read_attrs(s, token)
+        if tag == "svg" {
+            out.view = view_of(attrs)
+            for state in (get(attrs, "gpa:state-names") ?? "").split(" ") { if !state.is_empty() && state != "hidden" { out.states.push(state.clone()) } }
+            default = get(attrs, "gpa:state") ?? ""
+        } else if animated && has(SHAPES, tag) {
+            shapes.push(read_shape(tag, attrs))
+            if opens { hidden += 1 }
+        } else if has(SHAPES, tag) || tag == "g" {
+            markup.push(open_tag(tag, attrs, one_color))
+            if tag == "g" && opens { markup.push(">") } else {
+                markup.push("/>")
+                if opens { hidden += 1 }
+            }
+        } else if opens { hidden += 1 }
+    }
+    if out.view.is_empty() { fail Fault.Icon { name: name.clone(), why: "has no <svg>" } }
+    if !animated {
+        out.parts.push(Part { markup })
+        return out
+    }
+    if out.states.is_empty() && !default.is_empty() { out.states.push(default) }
+    build(mut out, shapes)
+    out
+}
+
+priv fn open_tag(tag: str, attrs: Vec<Attr>, one_color: bool) -> str {
+    let out = "<$tag"
+    for a in attrs {
+        if !has(KEPT, a.name) || (a.name == "opacity" && a.value == "1") { continue }
+        let value = if a.name == "fill" || a.name == "stroke" { paint(a.value, one_color) } else { a.value.clone() }
+        out.push(" ${a.name}='$value'")
+    }
+    out
+}
+
+priv fn read_shape(tag: str, attrs: Vec<Attr>) -> Shape {
+    let classes = get(attrs, "class") ?? ""
+    let fill = if classes.contains("transparent-fill") { "none" } else if classes.contains("foreground-fill") { INK.clone() }
+        else { paint(get(attrs, "gpa:fill") ?? get(attrs, "fill") ?? "none", false) }
+    let stroke = if classes.contains("foreground-stroke") { INK.clone() } else { paint(get(attrs, "gpa:stroke") ?? get(attrs, "stroke") ?? "none", false) }
+    let markup = "<$tag fill='$fill' stroke='$stroke'"
+    for a in attrs {
+        if !has(KEPT, a.name) || a.name == "fill" || a.name == "stroke" || a.name == "visibility" || a.name == "d" { continue }
+        if a.name == "stroke-opacity" && a.value == "1" { continue }
+        markup.push(" ${a.name}='${a.value}'")
+    }
+    let states = get(attrs, "gpa:states") ?? "all"
+    let automatic = (get(attrs, "gpa:animation-type") ?? "") == "automatic"
+    Shape {
+        id: get(attrs, "id") ?? "", tag: tag.clone(), markup, d: get(attrs, "d") ?? ""
+        states: if states == "all" { "" } else { states }
+        guide: fill == "none" && stroke == "none"
+        timing: if automatic { .Some(timing(attrs)) } else { .None }
+        follows: get(attrs, "gpa:attach-to") ?? ""
+    }
+}
+
+priv fn timing(attrs: Vec<Attr>) -> Timing {
+    let ms = (get(attrs, "gpa:animation-duration") ?? "1000ms").replace("ms", "")
+    Timing {
+        direction: get(attrs, "gpa:animation-direction") ?? "normal"
+        seconds: (std.num.parse_f64(ms) ?? 1000.0).to_f32() / 1000.0
+        easing: get(attrs, "gpa:animation-easing") ?? "linear"
+        share: (std.num.parse_f64(get(attrs, "gpa:animation-segment") ?? "0.25") ?? 0.25).to_f32()
+    }
+}
+
+priv fn build(mut out: Drawn, shapes: Vec<Shape>) {
+    for s in shapes {
+        if s.guide { continue }
+        if s.markup.contains("='#") { out.tinted = false }
+        let guide = for g in shapes { if !s.follows.is_empty() && g.id == s.follows && g.timing is .Some(_) { break Option.Some(g.clone()) } } else { Option<Shape>.None }
+        let motion = if guide is .Some(g) && g.timing is .Some(t) { "Motion.Follow { ${track(g.d, t)} }" }
+            else if s.timing is .Some(t) && t.direction == "segment" { "Motion.Sweep { share: ${num(t.share)}, ${track(s.d, t)} }" }
+            else if s.timing is .Some(t) && t.direction == "segment-alternate" { "Motion.Grow { ${track(s.d, t)} }" }
+            else { "" }
+        let markup = s.markup.clone()
+        // The visible part of the path is added while it moves.
+        if s.tag == "path" && !(motion.starts_with("Motion.Sweep") || motion.starts_with("Motion.Grow")) { markup.push(" d='${s.d}'") }
+        out.parts.push(Part { states: s.states.clone(), markup, motion })
+    }
+    // States that draw nothing, such as `empty`, only matter to GTK.
+    let shown: Vec<str> = []
+    for state in out.states {
+        for p in out.parts { if p.states.is_empty() || has(p.states.split(" ").view_of(), state) { shown.push(state.clone()); break } }
+    }
+    for p in out.parts { for state in p.states.split(" ") { if !state.is_empty() && !has(shown.view_of(), state) { shown.push(state.clone()) } } }
+    out.states = shown
+    if out.states.len() < 2 {
+        out.states.clear()
+        for i in 0..out.parts.len() { out.parts[i].states = "" }
+    }
+}
+
+priv fn track(d: str, t: Timing) -> str {
+    let lines: Vec<str> = []
+    for line in flatten(d) { lines.push("[${std.text.join(["${num(p.x)}, ${num(p.y)}" for p in line], ", ")}]") }
+    let easing = match t.easing { "ease-in" => "In", "ease-out" => "Out", "ease-in-out" | "ease" => "InOut", _ => "Linear" }
+    "track: Track { seconds: ${num(t.seconds)}, back: ${t.direction.contains("alternate")}, easing: .$easing, lines: [${std.text.join(lines, ", ")}] }"
+}
+
+/// A number with at most three decimals, always written as a float.
+priv fn num(v: f32) -> str {
+    let out = "${std.f64.round(v.to_f64() * 1000.0) / 1000.0}"
+    if v.abs() < 0.0005 { return "0.0" }
+    let dot = out.len()
+    for i in 0..out.len() { if out.byte(i) == '.' { dot = i } }
+    if dot == out.len() { "$out.0" } else { out[0..std.num.min(dot + 4, out.len())].clone() }
+}

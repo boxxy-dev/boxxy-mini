@@ -1,0 +1,170 @@
+/// What the user can set, with the keys and defaults of `settings.json`.
+namespace bx.settings
+
+pub const FILE: str = "settings.json"
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CursorShape { Block, IBeam, Underline }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PreviewTrigger { Never, Click, Hover }
+
+/// How controls are drawn. `Theme` leaves it to the theme.
+@derive(Copy, std.Eq, std.Show)
+pub enum InterfaceStyle { Theme, Tactile, Soft, Glass }
+
+/// When a pane shows the handle to move it.
+@derive(Copy, std.Eq, std.Show)
+pub enum MoveHandle { Always, SplitPanesOnly, Never }
+
+priv const SHAPES: [CursorShape; 3] = [.Block, .IBeam, .Underline]
+priv const SHAPE_NAMES: [str; 3] = ["block", "ibeam", "underline"]
+priv const TRIGGERS: [PreviewTrigger; 3] = [.Never, .Click, .Hover]
+priv const TRIGGER_NAMES: [str; 3] = ["none", "click", "hover"]
+priv const STYLES: [InterfaceStyle; 4] = [.Theme, .Tactile, .Soft, .Glass]
+priv const STYLE_NAMES: [str; 4] = ["theme", "tactile", "soft", "glass"]
+priv const HANDLES: [MoveHandle; 3] = [.Always, .SplitPanesOnly, .Never]
+priv const HANDLE_NAMES: [str; 3] = ["always", "split_panes_only", "never"]
+
+/// Paths and links in the terminal's text.
+pub const PATH_REGEX: str = "(?:https?://[^\\s\"'<>]+|/[\\w.@:/-]+|~[\\w.@:/-]+|\\.{1,2}/[\\w.@:/-]+)"
+
+/// Every field has the name of its key, unless `visit` says otherwise.
+@derive(std.Eq, std.Show)
+pub struct Settings {
+    pub font_name: str = "Monospace"
+    pub font_size: u16 = 12
+    /// The terminal's palette.
+    pub palette: str = "Adwaita Dark"
+    /// The name of an official theme, or of a folder or file with the user's own.
+    pub app_theme_id: str = "boxxy-dark"
+    /// Follows the desktop's dark and light mode with the two official themes.
+    pub follow_system_scheme: bool = false
+    pub custom_accent_color: Option<str> = .None
+    pub interface_style: InterfaceStyle = .Theme
+    /// From 0 to 1.
+    pub opacity: f64 = 1.0
+    pub frosted_glass: bool = false
+    pub background_image_path: Option<str> = .None
+    pub padding: i32 = 10
+    pub sidebar_width: i32 = 400
+    /// New tabs and panes start in the folder of the current one.
+    pub preserve_working_dir: bool = true
+    pub use_custom_command: bool = false
+    pub custom_command: str = ""
+    pub cell_height_scale: f64 = 1.0
+    pub cell_width_scale: f64 = 1.0
+    pub cursor_shape: CursorShape = .Block
+    pub cursor_color_override: bool = false
+    pub cursor_color: str = "rgb(255,255,255)"
+    pub cursor_blinking: bool = true
+    pub mouse_autohide: bool = false
+    pub hide_scrollbars: bool = true
+    pub dim_inactive_panes: bool = true
+    pub pane_move_handle: MoveHandle = .SplitPanesOnly
+    pub smart_tab_naming: bool = true
+    pub hide_headerbar: bool = false
+    pub login_shell: bool = true
+    pub nautilus_integration: bool = true
+    pub show_vte_grid: bool = false
+    pub custom_regex: str = default_regex()
+    pub image_preview_trigger: PreviewTrigger = .Click
+    pub preview_max_width: i32 = 300
+    pub preview_max_height: i32 = 200
+    pub invert_scroll: bool = true
+    pub enable_progress_bar: bool = true
+    /// Looks for updates of the themes from the store now and then.
+    pub enable_asset_update_checks: bool = true
+    pub colored_tabs: bool = false
+    /// Sends one anonymous message per start.
+    pub enable_telemetry: bool = true
+}
+
+impl Kept for Settings {
+    fn defaults() -> Self { Settings {} }
+
+    fn visit(mut s: Self, mut io: Io) {
+        io.field(mut s.font_name, "font_name")
+        io.field(mut s.font_size, "font_size")
+        io.field(mut s.palette, "theme")
+        io.field(mut s.app_theme_id, "app_theme_id")
+        io.field(mut s.follow_system_scheme, "follow_system_scheme")
+        io.field(mut s.custom_accent_color, "custom_accent_color")
+        s.interface_style = STYLES[io.choice(position(STYLES, s.interface_style), STYLE_NAMES, "interface_style")]
+        io.field(mut s.opacity, "opacity")
+        io.field(mut s.frosted_glass, "frosted_glass")
+        io.field(mut s.background_image_path, "background_image_path")
+        io.field(mut s.padding, "padding")
+        io.field(mut s.sidebar_width, "ai_chat_width")
+        io.field(mut s.preserve_working_dir, "preserve_working_dir")
+        io.field(mut s.use_custom_command, "use_custom_command")
+        io.field(mut s.custom_command, "custom_command")
+        io.field(mut s.cell_height_scale, "cell_height_scale")
+        io.field(mut s.cell_width_scale, "cell_width_scale")
+        s.cursor_shape = SHAPES[io.choice(position(SHAPES, s.cursor_shape), SHAPE_NAMES, "cursor_shape")]
+        io.field(mut s.cursor_color_override, "cursor_color_override")
+        io.field(mut s.cursor_color, "cursor_color")
+        io.field(mut s.cursor_blinking, "cursor_blinking")
+        io.field(mut s.mouse_autohide, "mouse_autohide")
+        io.field(mut s.hide_scrollbars, "hide_scrollbars")
+        io.field(mut s.dim_inactive_panes, "dim_inactive_panes")
+        s.pane_move_handle = HANDLES[io.choice(position(HANDLES, s.pane_move_handle), HANDLE_NAMES, "pane_move_handle")]
+        io.field(mut s.smart_tab_naming, "smart_tab_naming")
+        io.field(mut s.hide_headerbar, "hide_headerbar")
+        io.field(mut s.login_shell, "login_shell")
+        io.field(mut s.nautilus_integration, "nautilus_integration")
+        io.field(mut s.show_vte_grid, "show_vte_grid")
+        io.field(mut s.custom_regex, "custom_regex")
+        s.image_preview_trigger = TRIGGERS[io.choice(position(TRIGGERS, s.image_preview_trigger), TRIGGER_NAMES, "image_preview_trigger")]
+        io.field(mut s.preview_max_width, "preview_max_width")
+        io.field(mut s.preview_max_height, "preview_max_height")
+        io.field(mut s.invert_scroll, "invert_scroll")
+        io.field(mut s.enable_progress_bar, "enable_progress_bar")
+        io.field(mut s.enable_asset_update_checks, "enable_asset_update_checks")
+        io.field(mut s.colored_tabs, "colored_tabs")
+        io.field(mut s.enable_telemetry, "enable_telemetry")
+    }
+
+    fn migrate(mut m: Members) {
+        if m.str_of("pane_move_handle") == "splits_only" { m.put("pane_move_handle", .Str { value: "split_panes_only" }) }
+        // The first versions used the desktop's own theme instead.
+        let id = std.text.ascii_lower_str(m.str_of("app_theme_id").trim())
+        let mode = std.text.ascii_lower_str(m.str_of("app_theme_mode"))
+        let was_system = mode == "default_gtk" || mode == "defaultgtk"
+        let scheme = match id {
+            "system-follow" => "default"
+            "system-light" => "light"
+            "system-dark" => "dark"
+            _ => if was_system { m.str_of("color_scheme") } else { "" }
+        }
+        // Or the change would be made again after each start.
+        if was_system { m.remove("app_theme_mode") }
+        if was_system || scheme != "" {
+            m.put("app_theme_id", .Str { value: if scheme == "light" { "boxxy-light" } else { "boxxy-dark" } })
+            m.put("follow_system_scheme", .Bool { value: scheme != "light" && scheme != "dark" })
+        } else if id == "" {
+            m.remove("app_theme_id")
+        }
+    }
+}
+
+priv fn default_regex() -> str { PATH_REGEX.clone() }
+
+priv fn position<T: std.Eq>(all: [T], x: T) -> u64 {
+    for i in 0..all.len() { if all[i] == x { return i } }
+    0
+}
+
+/// The user's own pattern for paths, or none while it is the default one.
+pub fn Settings.own_path_regex(s: Settings) -> Option<str> {
+    let own = s.custom_regex.trim()
+    // An older default had no group around it.
+    if own == "" || own == PATH_REGEX || own == PATH_REGEX[3..PATH_REGEX.len() - 1] { .None } else { .Some(own.clone()) }
+}
+
+/// Lowers a full opacity, so that Frosted Glass or a background image shows through.
+pub fn Settings.let_through(mut s: Settings) { if s.opacity >= 0.999 { s.opacity = 0.8 } }
+
+pub fn MoveHandle.is_shown(h: MoveHandle, split: bool) -> bool {
+    match h { .Always => true, .SplitPanesOnly => split, .Never => false }
+}

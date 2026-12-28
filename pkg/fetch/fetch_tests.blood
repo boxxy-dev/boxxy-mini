@@ -1,0 +1,91 @@
+namespace bx.fetch
+
+priv fn wish(address: str, limit: u64 = 1000) -> Wish { Wish { address: address.clone(), limit, seconds: 20 } }
+
+priv fn says(status: u32, body: str) -> Answer { Answer { status, body: std.bytes.of_str(body) } }
+
+priv fn why_of<T>(r: Result<T, Failed>) -> Option<Problem> { if r is .Err(e) { .Some(e.why.clone()) } else { .None } }
+
+test "only HTTPS and this computer are asked" {
+    for a in ["http://example.org/x", "ftp://example.org", "file:///etc/passwd", "https://a b", "https://a\"\nurl = \"x", "http://127.0.0.1.example.org/", ""] { assert (try script_of(wish(a))) is .Err(_) }
+    let s = script_of(Wish { address: "https://example.org/x", limit: 5, headers: ["Accept: text/plain", "Bad: \"\nurl"], agent: "test" })?
+    assert s.contains("url = \"https://example.org/x\"\n") && s.contains("proto = \"=https\"\nproto-redir = \"=https\"\n") && s.contains("max-filesize = 5\n")
+    assert s.contains("header = \"Accept: text/plain\"\n") && !s.contains("Bad") && s.contains("user-agent = \"test\"")
+}
+
+test "the first checksum of a file counts" {
+    let sum = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    for t in [sum.clone(), "$sum\n", "${std.text.upper(sum)}  a.tar.gz\n$sum  b\n"] { assert sha256_in(t) == .Some(sum.clone()) }
+    for t in ["", "abc", "${sum}0", "x$sum", sum.replace("a", "g")] { assert sha256_in(t) is .None }
+}
+
+test "pages are fetched, tried again and refused" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("fetch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let listener = local_listener()?
+        defer std.os.close_quiet(move listener)
+        let at = local_address(listener)
+        let pages = [
+            Page { path: "/small", answers: [says(200, "hello")] }
+            Page { path: "/sent-on", answers: [Answer { status: 302, to: "$at/small" }] }
+            Page { path: "/away", answers: [Answer { status: 302, to: "file:///etc/passwd" }] }
+            Page { path: "/shaky", answers: [says(502, "bad gateway"), Answer { body: std.bytes.of_str("hello"), is_cut: true }, says(200, "hello")] }
+            Page { path: "/cut", answers: [Answer { body: std.bytes.of_str("hello"), is_cut: true }] }
+        ].to_vec()
+        let got: Vec<Option<Problem>> = []
+        let (small, sent_on, sum, shaky) = ("", "", "", "")
+        let asked: Vec<str> = []
+        let path = "${dir.path()}/file"
+        scope {
+            let server = fork { serve(listener, pages) }
+            small = text(Wish { headers: ["Accept: text/plain"], agent: "test", ..wish("$at/small") }) ?? ""
+            sent_on = text(wish("$at/sent-on")) ?? ""
+            sum = file(wish("$at/small"), path) ?? ""
+            shaky = text(wish("$at/shaky")) ?? ""
+            got.push(why_of(try text(wish("$at/missing"))))
+            got.push(why_of(try text(wish("$at/small", 4))))
+            got.push(why_of(try text(wish("$at/away"))))
+            got.push(why_of(try text(Wish { tries: 1, ..wish("$at/cut") })))
+            got.push(why_of(try file(wish("$at/small"), "/dev/full")))
+            got.push(why_of(try file(wish("$at/small"), "${dir.path()}/not/there")))
+            stop_server(at)
+            asked = std.tasks.Task.join_ok(move server)
+        }
+        assert small == "hello" && sent_on == "hello" && shaky == "hello"
+        assert asked[0].contains("Accept: text/plain\r\n") && asked[0].contains("User-Agent: test\r\n")
+        assert sum == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824" && std.sys.Fs.read_text(path)? == "hello"
+        assert got[0] == .Some(.Status(404)) && got[1] == .Some(.TooLarge) && got[2] is .Some(.Network(_)) && got[3] is .Some(.Network(_))
+        assert got[4] is .Some(.Disk(_)) && got[5] is .Some(.Disk(_))
+    }
+}
+
+test "data is sent as it is, and never on to another address" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks } {
+        let listener = local_listener()?
+        defer std.os.close_quiet(move listener)
+        let at = local_address(listener)
+        let body = "@{\"a\\n\": \"ä\",\n\t'b' = \\}\nurl = \"x\""
+        let long = "x\\\"".repeat(40_000)
+        let answer = ""
+        let (sent_on, is_long) = (true, false)
+        let asked: Vec<str> = []
+        scope {
+            let server = fork { serve(listener, [Page { path: "/in", answers: [says(202, "thanks")] }, Page { path: "/on", answers: [Answer { status: 307, to: "$at/in" }] }].to_vec()) }
+            answer = text(Wish { body: .Some(body.clone()), headers: ["Content-Type: application/json"], ..wish("$at/in") }) ?? ""
+            is_long = (try text(Wish { body: .Some(long.clone()), ..wish("$at/in") })).is_ok()
+            sent_on = (try text(Wish { body: .Some(body.clone()), tries: 1, ..wish("$at/on") })).is_ok()
+            stop_server(at)
+            asked = std.tasks.Task.join_ok(move server)
+        }
+        assert answer == "thanks" && !sent_on && is_long && asked.len() == 3
+        assert asked[0].starts_with("POST /in ") && asked[0].contains("Content-Type: application/json\r\n") && asked[0].ends_with("\r\n\r\n$body")
+        assert asked[1].ends_with(long)
+    }
+}
+
+test "without curl it says so" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        assert why_of(try text(Wish { program: "no-such-curl", ..wish("https://example.org") })) == .Some(.NoCurl)
+    }
+}

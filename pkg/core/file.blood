@@ -1,0 +1,38 @@
+/// Small files with the user's settings.
+namespace bx.core
+
+/// Tells whether a file changed without reading it.
+@derive(Copy, std.Eq, std.Show)
+pub struct Stamp {
+    pub modified: std.time.Timestamp
+    pub len: u64
+    /// Two changes within a few milliseconds can have the same time, but each `save` makes a new file.
+    pub inode: u64
+}
+
+/// None if there is no such file.
+pub fn stamp(path: str) -> Option<Stamp> needs { std.sys.Fs } {
+    let st = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()?
+    .Some(Stamp { modified: st.modified, len: st.len, inode: st.inode })
+}
+
+/// The text of a file, or none if it doesn't exist.
+pub fn read(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { path: at, kind } => if kind == .NotFound { .None } else { fail std.sys.IoError { path: at, kind } }
+        _ => ?
+    }
+}
+
+/// Replaces a file, or creates it, readable only by the user. A crash leaves either the old or the
+/// new one, never half of it.
+pub fn save(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 0o600)?
+    try { file.write_all(bytes)? } catch {
+        std.sys.IoError { path: at, kind } => {
+            file.abort()
+            fail std.sys.IoError { path: at, kind }
+        }
+    }
+    file.commit_durable(.Ordered)?
+}

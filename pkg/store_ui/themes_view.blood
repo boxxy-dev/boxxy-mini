@@ -1,0 +1,69 @@
+/// Draws the tab with the themes: the filters and the list.
+namespace bx.store_ui
+
+priv const LIST: f32 = 300.0
+priv const GAP: f32 = 12.0
+
+/// `room` is the width of the tab.
+fn Store.themes_tab(s: Store, k: bx.kit.Kit, room: f32, mut v: ui.View<Event>) {
+    if s.stock.items.is_empty() {
+        if s.stock.load == .Loading { waiting(k, mut v, "Loading the themes of the store…") } else { at_rest(k, mut v, "No Themes Yet", "The store has no themes that work here.") }
+        return
+    }
+    // Not while a list of choices is open, which has the same keys.
+    if s.modes.open is .None && !s.question.open {
+        v.key(.Up, ui.Mods {}, .Step(-1))
+        v.key(.Down, ui.Mods {}, .Step(1))
+    }
+    v.row("toolbar", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        k.segments(mut v, "status", [bx.kit.Segment { label: name.clone(), selected: s.status == status } for (status, name) in STATUSES], |i| .Status(STATUSES[i].0))
+        k.search_field(mut v, "search", bx.kit.SearchField { hint: "Search themes, modes, authors, palettes, or tags…", below: k.tokens.popover }, s.search, .ClearSearch, |move e| .Search(move e))
+        k.dropdown(mut v, "mode", bx.kit.DropdownButton { label: s.mode_choices()[s.mode].label.clone(), name: "Filter by dark or light appearance" }, s.modes.open is .Some(_), |move e| .Mode(move e))
+    }
+    v.row("parts", ui.Box { h: .Fill, gap: GAP }) { mut v =>
+        v.col("list", ui.Box { w: .Fixed(LIST), h: .Fill, style: v.style(card(k)) }) { mut v => s.theme_list(k, mut v) }
+        v.col("detail", ui.Box { h: .Fill, style: v.style(card(k)) }) { mut v => s.detail(k, room - LIST - GAP - 2.0 * k.tokens.thin_border, mut v) }
+    }
+}
+
+priv fn Store.theme_list(s: Store, k: bx.kit.Kit, mut v: ui.View<Event>) {
+    let found = s.found()
+    if found.is_empty() {
+        let text = if !s.search.text.value.trim().is_empty() || s.mode != 0 { "No themes match your current filter." } else if s.status == .Installed { "No Boxxy Store themes installed yet." } else { "All installed themes are up to date." }
+        v.col("none", ui.Box { h: .Fill, justify: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v => k.text(mut v, "text", text, bx.theme.BODY, k.tokens.popover_text.alpha(QUIET), .Center) }
+        return
+    }
+    k.scroll(mut v, "themes-${s.visit}", ui.Box { h: .Fill, gap: 2.0, pad: ui.Insets.all(8.0) }) { mut v => for i in found { s.theme_row(k, i, mut v) } }
+}
+
+priv fn Store.theme_row(s: Store, k: bx.kit.Kit, i: u64, mut v: ui.View<Event>) {
+    let t = k.tokens
+    let theme = s.stock.items[i].theme.clone()
+    let chosen = s.selected == theme.id
+    let base = ui.Style { radius: 9.0, border_w: t.thin_border, reveal: chosen && s.follows, focus_ring_only: true, focus_for: v.scope_id().child(theme.id) }
+    let look = if chosen { ui.Style { bg: .Some(bx.kit.paint(t.accent.alpha(0.14))), border: .Some(bx.kit.paint(t.accent)), ..base } } else {
+        ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(bx.kit.paint(t.card)), border: .Some(ui.Color.clear()), ..base }
+    }
+    v.row(theme.id, ui.Box { gap: 10.0, align: .Center, pad: ui.Insets.xy(12.0, 9.0), style: v.style(look) }) { mut v =>
+        quad(k, mut v, theme)
+        v.col("words", ui.Box { gap: 1.0 }) { mut v =>
+            k.line(mut v, "name", theme.name, bx.theme.HEADING, t.popover_text)
+            let mode = if theme.dark { "Dark" } else { "Light" }
+            k.line(mut v, "detail", if theme.author.is_empty() { "$mode · v${number(theme.version.clone() ?? "")}" } else { "$mode · by ${theme.author}" }, if chosen { bx.theme.CAPTION_HEADING } else { bx.theme.CAPTION }, t.popover_text.alpha(QUIET))
+        }
+        s.badge(k, theme.id, mut v)
+    }
+    v.on_click(.Select(theme.id.clone()))
+    v.describe_click_label(theme.name)
+    v.describe_radio(chosen)
+}
+
+/// What a row says about its theme, if it is not simply one that could be installed.
+priv fn Store.badge(s: Store, k: bx.kit.Kit, slug: str, mut v: ui.View<Event>) {
+    let t = k.tokens
+    let state = s.stock.state(slug)
+    if s.stock.is_busy(slug) { pill(k, mut v, "badge", "…", t.accent, t.accent_text, t.control_border) }
+    else if state.is_outdated() { pill(k, mut v, "badge", "Update", t.highlight, t.highlight_text, t.control_border) }
+    else if s.stock.is_used(slug) { pill(k, mut v, "badge", "Active", t.accent, t.accent_text, t.control_border) }
+    else if state.is_installed() { pill(k, mut v, "badge", "Installed", t.popover_text.alpha(0.1), t.popover_text.alpha(0.9), t.outline(t.ink.alpha(0.6))) }
+}

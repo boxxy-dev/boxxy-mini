@@ -1,0 +1,89 @@
+namespace bx.bookmarks
+
+priv const DEPLOY: str = "#!/bin/bash\n./deploy.sh --env {{{env}}} --tag {{{tag}}}"
+
+test "the language comes from the name, then from the script" {
+    assert detect("deploy.py", "print('hi')") == .Python && detect("test,py", "") == .Python
+    assert detect("runner", "#!/usr/bin/env python3\nimport sys") == .Python
+    assert detect("backup.sh", "#!/bin/bash\necho ok") == .Bash && detect("", "") == .Bash
+}
+
+test "variables are asked for once and in their order" {
+    let script = "#!/bin/bash\nssh {{{ user }}}@{{{host}}} -p {{{port}}} # {{{user}}}"
+    assert names(script) == ["user", "host", "port"]
+    assert fill(script, names(script), ["root", "example.com", "2222"]) == "#!/bin/bash\nssh root@example.com -p 2222 # root"
+    assert fill(DEPLOY, names(DEPLOY), ["{{{tag}}}", "v1"]).ends_with("--env {{{tag}}} --tag v1")
+    assert names("{{{}}} {{{ }}} {{a}} {{{b}} {{{c") == [] && names("ä {{{ü}}}") == ["ü"]
+    assert names("{{{{a}}}}") == ["{a"] && fill("{{{a}}}", [], []) == "{{{a}}}"
+}
+
+test "filenames are clean and never taken" {
+    assert unique_filename("deploy", "#!/bin/bash\necho hi", ["deploy.sh"]) == "deploy_2.sh"
+    assert unique_filename("test,py", "print(1)", ["deploy.sh"]) == "test.py"
+    assert unique_filename("Grün & gut/..", "", []) == "Grün___gut___.sh" && unique_filename(" ", "", []) == "bookmark.sh"
+    assert keep_extension("Neu", "alt.py") == "Neu.py" && keep_extension("Neu.sh", "alt.py") == "Neu.sh"
+}
+
+test "a script's path is safe for the shell" { assert run_command("/a b/it's.sh") == " '/a b/it'\\''s.sh'\r" }
+
+test "changes reach the disk and other windows" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.with_prefix("bookmarks")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.path.join(td.path(), "bookmarks")
+        let a = open(dir)
+        let one = a.add("Deploy Staging", DEPLOY)?
+        let two = a.add("Audit", "#!/usr/bin/env python3\n")?
+        let three = a.add("Audit", "#!/usr/bin/env python3\n")?
+        assert [b.filename.clone() for b in a.items] == ["Deploy_Staging.sh", "Audit.py", "Audit_2.py"]
+
+        let b = open(dir)
+        b.rename(two, "Check")?
+        assert a.reload() && !a.reload() && a.items[1].name == "Check" && a.items[1].filename == "Check.py"
+        a.update(one, "Deploy", "echo {{{x}}}")?
+        assert std.sys.Fs.read_text(std.path.join(dir, "Deploy.sh"))? == "echo {{{x}}}"
+        assert !std.sys.Fs.exists(std.path.join(dir, "Deploy_Staging.sh"))?
+
+        a.move_to(one, 2)?
+        assert [b.id.clone() for b in open(dir).items] == [two.clone(), three.clone(), one.clone()]
+        b.delete(three)?
+        assert [b.id.clone() for b in b.items] == [two, one.clone()] && !std.sys.Fs.exists(std.path.join(dir, "Audit_2.py"))?
+        assert (try a.rename(three, "x")).is_err()
+
+        std.sys.Fs.write_atomic(std.path.join(dir, "Deploy.sh"), "changed")?
+        assert a.fresh(one) is .Some(b) && b.script == .Some("changed")
+        std.sys.Fs.remove(std.path.join(dir, "Deploy.sh"))?
+        assert a.fresh(one) is .Some(b) && b.script is .None
+        a.rename(one, "Back")?
+        assert a.items[1].name == "Back" && a.items[1].filename == "Deploy.sh"
+    }
+}
+
+test "a list that can't be read is never written over" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.with_prefix("bookmarks_broken")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), INDEX)
+        std.sys.Fs.write_atomic(path, "{ \"bookmarks\": [")?
+        let l = open(td.path())
+        assert l.problem is .Some(_) && (try l.add("x", "y")).is_err()
+        assert std.sys.Fs.read_text(path)? == "{ \"bookmarks\": ["
+
+        std.sys.Fs.write_atomic(path, "{ \"bookmarks\": [{ \"id\": \"1\", \"name\": \"Old\", \"filename\": \"\", \"script\": \"echo\" }, { \"id\": \"2\", \"name\": \"Bad\", \"filename\": \"../x\" }], \"order\": [\"2\"] }")?
+        assert l.reload() && l.problem is .None && l.items[1].filename == "Old.sh" && l.items[1].script == .Some("echo")
+        assert l.items[0].script is .None
+    }
+}
+
+test "a run is an executable file of its own" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.with_prefix("bookmark_runs")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.path.join(td.path(), "runs")
+        let path = write_run(dir, "Deploy.sh", "echo")?
+        assert path.ends_with(".sh") && path.contains("/runs/Deploy-") && std.sys.Fs.stat(path)?.mode & 0o777 == 0o700
+        assert write_run(dir, "Deploy.sh", "echo")? != path
+        clean_runs(dir)
+        assert !std.sys.Fs.exists(path)?
+    }
+}

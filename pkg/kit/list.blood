@@ -1,0 +1,103 @@
+/// Lists of rows in one frame, switches, and dots of a color.
+namespace bx.kit
+
+priv const ROW: f32 = 52.0
+priv const GROOVE: f32 = 0.55
+priv const SWITCH: ui.Size = ui.Size { w: 46.0, h: 26.0 }
+priv const KNOB: f32 = 18.0
+priv const SLIDE: motion.Spring = motion.Spring { duration: 0.15, bounce: 0.0 }
+
+/// A frame around `count` rows with lines between them. `below` is the color it lies on.
+@inline
+pub fn Kit.list<Msg>(k: Kit, mut v: ui.View<Msg>, key: str, count: u64, below: bx.theme.Color, row: |mut ui.View<Msg>, u64| -> ()) {
+    let t = k.tokens
+    let frame = shaded(ui.Style {
+        radius: t.radius.md, bg: .Some(paint(t.panel(t.card, below))), border: .Some(paint(t.panel_border)), border_w: t.border, clip_children: true
+    }, t.shadow_control)
+    v.col(key, ui.Box { pad: ui.Insets.all(t.border), style: v.style(frame) }) { mut v =>
+        for i in 0..count {
+            if i > 0 { bar(mut v, "line${i}", .Fill, .Fixed(t.thin_border), faded(t.ink, GROOVE)) }
+            v.col_at("row", i, ui.Box {}) { mut v => row(mut v, i) }
+        }
+    }
+}
+
+/// The title of a row, and a smaller second line if `detail` isn't empty.
+pub fn Kit.labels<Msg>(k: Kit, mut v: ui.View<Msg>, title: str, detail: str) {
+    let text = k.tokens.card_text
+    v.col("labels", ui.Box { gap: 2.0 }) { mut v =>
+        k.text(mut v, "title", title, bx.theme.BODY, text)
+        if !detail.is_empty() { k.text(mut v, "detail", detail, bx.theme.SUBTITLE, faded(text, 0.60)) }
+    }
+}
+
+priv fn row_box(style: ui.StyleId) -> ui.Box { ui.Box { min_h: ROW, gap: 12.0, align: .Center, pad: ui.Insets.xy(14.0, 10.0), style } }
+
+/// A row with a title and what `control` draws at its end.
+@inline
+pub fn Kit.row<Msg>(k: Kit, mut v: ui.View<Msg>, title: str, detail: str, control: |mut ui.View<Msg>| -> ()) {
+    v.row("content", row_box(ui.StyleId.none())) { mut v =>
+        k.labels(mut v, title, detail)
+        v.row("control", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v => control(mut v) }
+    }
+}
+
+/// A row that is a button as a whole.
+@inline
+pub fn Kit.row_button<Msg>(k: Kit, mut v: ui.View<Msg>, title: str, detail: str, move msg: Msg, control: |mut ui.View<Msg>| -> ()) {
+    let look = ui.Style { hover_bg: .Some(paint(k.tokens.window)), focus_ring_only: true, focus_for: v.scope_id().child("content") }
+    v.row("content", row_box(v.style(look))) { mut v =>
+        k.labels(mut v, title, detail)
+        v.row("control", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v => control(mut v) }
+    }
+    finish(mut v, title, false, move msg)
+}
+
+/// `msg` is what turning it over means.
+pub fn Kit.toggle<Msg>(k: Kit, mut v: ui.View<Msg>, key: str, name: str, on: bool, disabled: bool, move msg: Msg) {
+    let t = k.tokens
+    let p = Paint {
+        fill: if on { t.accent } else { t.trough }, text: t.card_text, press: if on { t.accent } else { t.trough.mix(t.accent, 0.16) }
+        hover: if on { t.accent } else { t.trough.mix(t.accent, 0.16) }
+    }
+    let track = ui.Style {
+        corners: .Capsule, border: .Some(paint(t.control_border)), border_w: t.border, animate: true, transition: .Curve(SLIDE)
+        ..control(p, disabled, v.scope_id().child(key))
+    }
+    let knob = ui.Style {
+        corners: .Circle, bg: .Some(paint(if on { t.window } else { t.card_text })), border: .Some(paint(t.control_border)), border_w: t.thin_border
+        animate: true, transition: .Curve(SLIDE)
+    }
+    let frame = ui.Box { align: .Center, justify: if on { .End } else { .Start }, pad: ui.Insets.xy(2.0 + t.border, 0.0), style: v.style(track), ..ui.Box.fixed(SWITCH.w, SWITCH.h) }
+    v.row(key, frame) { mut v => v.rect("knob", ui.Box { style: v.style(knob), ..ui.Box.fixed(KNOB, KNOB) }) }
+    finish(mut v, name, disabled, move msg)
+    v.describe_switch(on)
+}
+
+/// A color to choose. The chosen one has a ring.
+pub fn Kit.dot<Msg>(k: Kit, mut v: ui.View<Msg>, key: str, name: str, color: bx.theme.Color, selected: bool, move msg: Msg) {
+    let ring = ui.Style { corners: .Circle, border: .Some(if selected { paint(k.tokens.accent) } else { ui.Color.clear() }), border_w: 2.0, focus_for: v.scope_id().child(key) }
+    let side: f32 = if selected { DOT + 6.0 } else { DOT }
+    v.row(key, ui.Box { align: .Center, justify: .Center, style: v.style(ring), ..ui.Box.fixed(side, side) }) { mut v => k.plain_dot(mut v, color, DOT) }
+    finish(mut v, name, false, move msg)
+}
+
+priv const DOT: f32 = 20.0
+
+pub fn Kit.plain_dot<Msg>(k: Kit, mut v: ui.View<Msg>, color: bx.theme.Color, size: f32) {
+    let style = ui.Style { corners: .Circle, bg: .Some(paint(color)), border: .Some(paint(k.tokens.ink)), border_w: k.tokens.border }
+    v.rect("dot", ui.Box { style: v.style(style), ..ui.Box.fixed(size, size) })
+}
+
+/// A choice that is on or off, in a frame of its own, for small popups.
+pub fn Kit.check_row<Msg>(k: Kit, mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let t = k.tokens
+    let p = if on { toned(t, t.accent, t.accent_text) } else { toned(t, t.control, t.card_text) }
+    let look = edged(ui.Style { radius: SMALL_RADIUS, ..control(p, false, v.scope_id().child(key)) }, t.thin_border, bx.theme.Edge { top: t.control_border, bottom: t.control_border })
+    v.row(key, ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 5.0), style: v.style(look) }) { mut v =>
+        if on { k.icon(mut v, "check", bx.icons.Want { icon: .ObjectSelect, size: CHECK }, p.text) } else { v.spacer("check", .Fixed(CHECK), .Fixed(CHECK)) }
+        k.line(mut v, "label", label, bx.theme.BODY, p.text)
+    }
+    finish(mut v, label, false, move msg)
+    v.describe(if on { ui.CHECKED } else { 0 }, "")
+}

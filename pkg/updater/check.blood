@@ -1,0 +1,196 @@
+/// Looks for new versions of a program.
+namespace bx.updater
+
+/// Which program this is, and where its releases are.
+pub struct Source {
+    /// The repository in GitHub's API, such as `https://api.github.com/repos/example/app`.
+    pub api: str
+    /// The tag that is always on the newest build.
+    pub tag: str
+    /// The archive among the files of a release. The folder in it has the same name without `.tar.gz`.
+    pub archive: str
+    /// The name of the program in `bin/`.
+    pub program: str
+    /// The commit of the build that runs.
+    pub commit: str
+    /// Makes a program say something and end, to see whether it starts here.
+    pub trial_args: Vec<str>
+    /// Only tests have another one.
+    pub curl: str = "curl"
+}
+
+/// A release that is not installed.
+@derive(std.Json, std.Default, std.Eq, std.Show)
+pub struct Release {
+    /// The commit that it was built from, or the tag if nobody knows.
+    pub commit: str = ""
+    /// When it came out, as in RFC 3339.
+    pub date: str = ""
+    address: str = ""
+    /// The checksum, or else the address of the file with it.
+    sha256: str = ""
+    sums: str = ""
+    /// It is downloaded and only has to be put in place.
+    pub ready: bool = false
+}
+
+/// Why there is no update.
+@derive(std.Eq, std.Show)
+pub enum Problem {
+    Fetch(bx.fetch.Problem)
+    /// The server didn't answer as GitHub does.
+    BadAnswer
+    NoChecksum
+    WrongChecksum
+    /// The archive has no program, or it doesn't start here.
+    DoesNotRun(str)
+    /// Another copy of the program does the same right now.
+    Busy
+    Disk(str)
+}
+
+pub struct Failed { pub why: Problem }
+
+pub enum Found {
+    Nothing
+    Update(Release)
+    /// The computer has no `curl`. Said only once, until there is one.
+    NoCurl
+}
+
+/// What the last check found, so that starting the program again and again doesn't ask each time.
+@derive(std.Json, std.Default)
+priv struct LastCheck {
+    at: i64 = 0
+    found: Option<Release> = .None
+    told_no_curl: bool = false
+}
+
+@derive(std.Json, std.Default)
+priv struct Answer { target_commitish: Option<str> = .None, published_at: Option<str> = .None, created_at: str = "", assets: Vec<Asset> = [] }
+
+@derive(std.Json, std.Default)
+priv struct Asset { name: str = "", browser_download_url: str = "", digest: Option<str> = .None }
+
+@derive(std.Json, std.Default)
+priv struct Commit { sha: str = "" }
+
+priv const COMMIT_LENGTH: u64 = 7
+priv const LAST_CHECK: str = "last-check.json"
+priv const PAUSE_SECONDS: i64 = 60
+priv const MOST_ANSWER: u64 = 4_194_304
+priv const SECOND: i64 = 1_000_000_000
+
+/// What to tell the user.
+pub fn Problem.text(p: Problem) -> str {
+    match p {
+        .Fetch(why) => match why {
+            .NoCurl => "The program curl is not installed"
+            .Status(code) => if code == 403 || code == 429 { "GitHub's hourly limit is used up" } else { "The server answered with error $code" }
+            .TooLarge => "The download is too large"
+            .Network(text) => text.clone()
+            .Disk(text) => text.clone()
+            .BadAddress => "The release has a bad address"
+            .BadArchive(text) => "The archive can't be used: $text"
+        }
+        .BadAnswer => "The server's answer makes no sense"
+        .NoChecksum => "The release has no checksum"
+        .WrongChecksum => "The download is damaged: its checksum is wrong"
+        .DoesNotRun(text) => "The new version doesn't run here: $text"
+        .Busy => "Another window is already doing that"
+        .Disk(text) => text.clone()
+    }
+}
+
+/// Asks for the newest release, at most once per minute. `dir` is where the program is installed.
+pub fn check(s: Source, dir: str) -> Found needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let now = std.sys.Clock.wall().ns / SECOND
+    let path = std.path.join(dir, LAST_CHECK)
+    let last = (try std.json.decode<LastCheck>(std.sys.Fs.read_text(path) ?? "")).ok() ?? LastCheck {}
+    // A clock that was wrong for a while must not stop the checks.
+    let since = now - last.at
+    if since >= 0 && since < PAUSE_SECONDS { return as_found(s, dir, last.found) }
+    // Before the question, so that failures count too.
+    remember(path, LastCheck { at: now, told_no_curl: last.told_no_curl })
+    let found = try { newest(s)? } catch {
+        Failed { why } => {
+            if why != .Fetch(.NoCurl) { fail Failed { why } }
+            remember(path, LastCheck { at: now, told_no_curl: true })
+            return if last.told_no_curl { .Nothing } else { .NoCurl }
+        }
+    }
+    remember(path, LastCheck { at: now, found: found.clone() })
+    // The script that installed this build doesn't know its date.
+    if found is .Some(r) && r.commit == s.commit { remember_date(dir, r.date) }
+    as_found(s, dir, found)
+}
+
+priv fn remember(path: str, c: LastCheck) needs { std.sys.Fs } {
+    // Nothing is lost without it but the pause.
+    let _ = try std.sys.write_text(path, std.json.encode(c))
+}
+
+priv fn as_found(s: Source, dir: str, r: Option<Release>) -> Found needs { std.sys.Fs } {
+    let .Some(release) = r else { return .Nothing }
+    // The last check may be that of the build before.
+    if is_here(s, dir, release) { return .Nothing }
+    let new = release.clone()
+    new.ready = is_ready(s, dir, release)
+    .Update(new)
+}
+
+/// Whether this release is the one that is installed.
+priv fn is_here(s: Source, dir: str, r: Release) -> bool needs { std.sys.Fs } { r.commit == s.commit || r.date == installed_date(dir) }
+
+/// Whether this is the name of a commit, in full or shortened.
+pub fn is_commit(s: str) -> bool {
+    if s.len() < COMMIT_LENGTH || s.len() > 40 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn ask(s: Source, address: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { bx.fetch.Failed } {
+    // One try: the next check is soon enough. The user's token for GitHub stays out of this, because it says who asks.
+    bx.fetch.text(bx.fetch.Wish { address: address.clone(), limit: MOST_ANSWER, headers: ["Accept: application/vnd.github+json"], agent: s.program.clone(), tries: 1, program: s.curl.clone() })?
+}
+
+/// The release of the tag. None without one, or if it has nothing for this computer.
+priv fn newest(s: Source) -> Option<Release> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let text = ask(s, "${s.api}/releases/tags/${s.tag}") catch {
+        bx.fetch.Failed { why } => {
+            if why == .Status(404) { return .None }
+            fail Failed { why: .Fetch(why) }
+        }
+    }
+    let .Some(r) = release_in(text, s)? else { return .None }
+    let out = r.clone()
+    if out.commit.is_empty() {
+        out.commit = s.tag.clone()
+        let more = (try ask(s, "${s.api}/commits/${s.tag}")).ok() ?? ""
+        if (try std.json.decode<Commit>(more)) is .Ok(c) && is_commit(c.sha) { out.commit = c.sha[..COMMIT_LENGTH].clone() }
+    }
+    .Some(out)
+}
+
+/// Reads GitHub's answer. The commit is empty if it isn't in there.
+priv fn release_in(text: str, s: Source) -> Option<Release> fails { Failed } {
+    let a = std.json.decode<Answer>(text) catch { _ => fail Failed { why: .BadAnswer } }
+    let out = Release { date: a.published_at ?? a.created_at.clone() }
+    if (try std.time.parse_rfc3339(out.date)) is .Err(_) { fail Failed { why: .BadAnswer } }
+    let commit = a.target_commitish.clone() ?? ""
+    if is_commit(commit) { out.commit = commit[..COMMIT_LENGTH].clone() }
+    for f in a.assets {
+        if f.name == s.archive {
+            out.address = f.browser_download_url.clone()
+            let digest = f.digest.clone() ?? ""
+            if digest.starts_with("sha256:") { out.sha256 = bx.fetch.sha256_in(digest["sha256:".len()..]) ?? "" }
+        }
+        if f.name == "${s.archive}.sha256" { out.sums = f.browser_download_url.clone() }
+    }
+    if out.address.is_empty() { return .None }
+    if out.sha256.is_empty() && out.sums.is_empty() { fail Failed { why: .NoChecksum } }
+    .Some(out)
+}

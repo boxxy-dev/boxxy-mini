@@ -1,0 +1,73 @@
+namespace bx.icons.tests
+
+priv fn frame(icon: bx.icons.Icon, state: u64, seconds: f32) -> str { bx.icons.drawing(icon).svg(state, seconds, "#ffffff") }
+
+priv fn is_blank(px: Vec<u8>) -> bool {
+    let i = 3u64
+    while i < px.len() {
+        if px[i] > 0 { return false }
+        i += 4
+    }
+    true
+}
+
+test "every icon draws something in each of its states" {
+    for icon in bx.icons.ALL {
+        let d = bx.icons.drawing(icon)
+        for state in 0..std.num.max(d.states.len(), 1) {
+            let px = bx.icons.pixels(d, state, 0.25, 32, "#ffffff")
+            assert px.len() == 32 * 32 * 4
+            assert !is_blank(px)
+        }
+    }
+}
+
+test "symbolic icons take the color of the text, and the others keep theirs" {
+    assert bx.icons.drawing(.Settings).tinted && bx.icons.drawing(.Bell).tinted && bx.icons.drawing(.CelestialLoader).tinted
+    assert !bx.icons.drawing(.Python).tinted && frame(.Python, 0, 0.0).contains("#0288d1") && frame(.Python, 0, 0.0).contains("#fdd835")
+    assert !bx.icons.drawing(.Spinner).tinted && !frame(.Spinner, 0, 0.0).contains("currentColor")
+}
+
+test "the bell rests until it rings" {
+    let bell = bx.icons.drawing(.Bell)
+    assert !bell.moves(0) && bell.moves(1)
+    assert frame(.Bell, 0, 0.0) == frame(.Bell, 0, 1.5)
+    assert frame(.Bell, 1, 0.0) != frame(.Bell, 1, 0.15)
+}
+
+test "loaders move only while they run, are visible and the window has focus" {
+    for icon in [bx.icons.Icon.Spinner, bx.icons.Icon.CelestialLoader, bx.icons.Icon.TerminalWorking] {
+        assert bx.icons.drawing(icon).moves(0)
+        assert frame(icon, 0, 0.0) != frame(icon, 0, 0.45)
+        let p = bx.icons.Playback { icon }
+        assert !p.runs(false, true) && !p.runs(true, false)
+        p.paused = true
+        assert !p.runs(true, true) && !p.advance(0.016, true, true)
+        p.paused = false
+        assert p.runs(true, true) && p.advance(0.016, true, true) && p.seconds > 0.0
+        assert !p.advance(0.0, true, true) && !p.advance(std.f32.NAN, true, true)
+    }
+}
+
+test "icons without motion never ask for a new picture" {
+    for icon in [bx.icons.Icon.Terminal, bx.icons.Icon.Git, bx.icons.Icon.Pencil, bx.icons.Icon.Monitor, bx.icons.Icon.EditFind] {
+        assert !bx.icons.drawing(icon).moves(0)
+        let p = bx.icons.Playback { icon }
+        assert !p.runs(true, true) && !p.advance(1.0, true, true)
+    }
+}
+
+test "a track eases, starts over or goes back" {
+    let once = bx.icons.Track { seconds: 2.0, back: false, easing: .Linear, lines: [[0.0, 0.0, 10.0, 0.0]] }
+    assert once.length() == 10.0 && once.progress(1.0) == 0.5 && once.progress(3.0) == 0.5
+    let back = bx.icons.Track { back: true, ..once.clone() }
+    assert back.progress(3.0) == 0.5 && back.progress(2.5) == 0.75
+    assert bx.icons.Track { easing: .In, ..once.clone() }.progress(1.0) == 0.25 && bx.icons.Track { easing: .Out, ..once.clone() }.progress(1.0) == 0.75
+}
+
+test "a sweep that passes the end goes on at the start" {
+    let track = bx.icons.Track { seconds: 1.0, back: false, easing: .Linear, lines: [[0.0, 0.0, 10.0, 0.0]] }
+    let sweep = bx.icons.Motion.Sweep { share: 0.4, track }
+    assert sweep.attribute(0.5) == " d='M5.0 0.0L9.0 0.0'"
+    assert sweep.attribute(0.75) == " d='M7.5 0.0L10.0 0.0M0.0 0.0L1.5 0.0'"
+}

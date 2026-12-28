@@ -1,0 +1,37 @@
+namespace bx.pane
+
+priv fn link_at(text: str, col: u64) -> Option<(str, u64, u64)> {
+    let p = a_pane(40, 3)
+    p.show(text, 0)
+    let l = p.links.find(p.state, 0, col, true)?
+    .Some((l.text, l.from, l.to))
+}
+
+test "a path is found as a whole" {
+    for col in [3u64, 15] { assert link_at("cd workspace/subdir/", col) == .Some(("workspace/subdir/", 3, 20)) }
+    assert link_at("cd workspace/subdir/", 1) is .None
+    assert link_at("\u{E0B6}📁~/workspace/subdir\u{E0B4}", 5) == .Some(("~/workspace/subdir", 3, 21))
+    assert link_at("src/main.rs:12:5: error", 2) == .Some(("src/main.rs:12:5", 0, 16))
+}
+
+test "an address ends before brackets and quotes" {
+    assert link_at("(https://example.com/a?b=1)", 4) == .Some(("https://example.com/a?b=1", 1, 26))
+    assert link_at("\x1b]8;;https://example.com\x07click\x1b]8;;\x07 me", 2) == .Some(("https://example.com", 0, 5))
+}
+
+test "an own pattern takes the place of the one for paths" {
+    let p = a_pane(40, 3)
+    p.show("see TICKET-12 in a/b", 0)
+    p.links.set_own(.Some("[A-Z]+-[0-9]+"))
+    assert p.links.find(p.state, 0, 6, true) is .Some(_) && p.links.find(p.state, 0, 18, true) is .None
+    p.links.set_own(.Some("("))
+    assert p.links.find(p.state, 0, 18, true) is .Some(_)
+}
+
+test "a path is looked for in the folder, above it and at home" {
+    assert places("a/b", .Some("/x/y"), .Some("/home/me")) == ["/x/y/a/b", "/x/a/b", "/a/b", "/home/me/a/b"]
+    assert places("~/a", .Some("/x"), .Some("/home/me")) == ["/home/me/a"]
+    assert places("/a", .Some("/x"), .None) == ["/a"]
+    assert without_line("/a/b.rs:12:5") == "/a/b.rs" && without_line("/a:b") == "/a:b"
+    assert local("file://host/tmp/a") == "file:///tmp/a"
+}

@@ -1,0 +1,18 @@
+/// The clock of one moving icon.
+namespace bx.icons
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Playback { pub icon: Icon, pub state: u64 = 0, pub paused: bool = false, pub seconds: f32 = 0.0 }
+
+/// Whether it needs new pictures now: only while it moves and somebody can see it.
+pub fn Playback.runs(p: Playback, visible: bool, focused: bool) -> bool {
+    !p.paused && visible && focused && drawing(p.icon).moves(p.state)
+}
+
+/// Moves on by `by` seconds. Returns whether anything changed.
+pub fn Playback.advance(mut p: Playback, by: f32, visible: bool, focused: bool) -> bool {
+    if !(by > 0.0) || !std.f32.is_finite(by) || !p.runs(visible, focused) { return false }
+    p.seconds += by
+    if p.seconds > 3600.0 { p.seconds -= 3600.0 }
+    true
+}

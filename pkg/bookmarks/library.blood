@@ -1,0 +1,220 @@
+/// The bookmarks and their scripts on the disk, in the same files as Boxxy's.
+namespace bx.bookmarks
+
+priv const INDEX: str = "bookmarks.json"
+
+@derive(std.Json)
+priv struct Kept { id: str, name: str, filename: str = "", script: str = "" }
+
+@derive(std.Json)
+priv struct Index { bookmarks: Vec<Kept> = [], order: Vec<str> = [] }
+
+/// The bookmarks in their order. Every change is written at once, and a failed one changes nothing.
+pub struct Library {
+    pub items: Vec<Bookmark>
+    /// Why the list can't be read. Nothing can be changed then, or the file would be lost.
+    pub problem: Option<str>
+    priv dir: str
+    priv stamp: Option<bx.core.Stamp>
+}
+
+/// Why a change didn't happen, as a sentence for the user.
+@derive(std.Show)
+pub struct Failed { pub why: str }
+
+pub fn open(dir: str) -> Library needs { std.sys.Fs } {
+    let l = Library { items: [], problem: .None, dir: dir.clone(), stamp: .None }
+    l.refresh()
+    l
+}
+
+/// Reads everything again if another window changed the list. Tells whether it did.
+pub fn Library.reload(mut l: Library) -> bool needs { std.sys.Fs } {
+    if bx.core.stamp(std.path.join(l.dir, INDEX)) == l.stamp { return false }
+    l.refresh()
+    true
+}
+
+pub fn Library.find(l: Library, id: str) -> Option<u64> {
+    for i in 0..l.items.len() { if l.items[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// A bookmark with its script as it is on the disk now, because other programs may edit it.
+pub fn Library.fresh(mut l: Library, id: str) -> Option<Bookmark> needs { std.sys.Fs } {
+    let i = l.find(id)?
+    l.items[i].script = read_script(l.dir, l.items[i].filename)
+    .Some(l.items[i].clone())
+}
+
+/// Returns the id of the new bookmark, which goes to the end.
+pub fn Library.add(mut l: Library, name: str, script: str) -> str needs { std.sys.Fs, std.sys.Random } fails { Failed } {
+    l.prepare()?
+    let id = (try std.Uuid.v4()).ok() ?? fail Failed { why: "The system gives no random numbers" }
+    let filename = l.free_filename(name, script, "")
+    let path = std.path.join(l.dir, filename)
+    write(path, script)?
+    let items = l.items.clone()
+    items.push(Bookmark { id: id.text(), name: name.clone(), filename, script: .Some(script.clone()) })
+    try { l.write_index(items)? } catch { e => {
+        remove_quietly(path)
+        fail e
+    } }
+    id.text()
+}
+
+/// Replaces the name and the script. A new name also renames the file.
+pub fn Library.update(mut l: Library, id: str, name: str, script: str) needs { std.sys.Fs } fails { Failed } {
+    l.prepare()?
+    let .Some(i) = l.find(id) else { fail gone() }
+    let old = l.items[i].clone()
+    let filename = if old.name == name && old.filename != "" { old.filename.clone() } else { l.free_filename(keep_extension(name, old.filename), script, id) }
+    let path = std.path.join(l.dir, filename)
+    write(path, script)?
+    let items = l.items.clone()
+    items[i] = Bookmark { id: id.clone(), name: name.clone(), filename: filename.clone(), script: .Some(script.clone()) }
+    try { l.write_index(items)? } catch { e => {
+        if filename != old.filename { remove_quietly(path) } else if old.script is .Some(s) { let _ = try write(path, s) }
+        fail e
+    } }
+    if filename != old.filename && old.filename != "" { remove_quietly(std.path.join(l.dir, old.filename)) }
+}
+
+/// Changes the name and with it the filename, which keeps its extension. A missing script stays
+/// missing under its old filename, so that putting the file back still works.
+pub fn Library.rename(mut l: Library, id: str, name: str) needs { std.sys.Fs } fails { Failed } {
+    l.prepare()?
+    let .Some(i) = l.find(id) else { fail gone() }
+    let items = l.items.clone()
+    items[i].name = name.clone()
+    let old = items[i].filename.clone()
+    if items[i].script is .Some(script) { items[i].filename = l.free_filename(keep_extension(name, old), script, id) }
+    let from = std.path.join(l.dir, old)
+    let to = std.path.join(l.dir, items[i].filename)
+    if from != to { try { std.sys.Fs.rename(from, to)? } catch { e => fail because(e) } }
+    try { l.write_index(items)? } catch { e => {
+        if from != to { let _ = try std.sys.Fs.rename(to, from) }
+        fail e
+    } }
+}
+
+/// Removes the bookmark, then its file.
+pub fn Library.delete(mut l: Library, id: str) needs { std.sys.Fs } fails { Failed } {
+    l.prepare()?
+    let .Some(i) = l.find(id) else { fail gone() }
+    let filename = l.items[i].filename.clone()
+    l.write_index([b.clone() for b in l.items if b.id != id])?
+    if filename != "" { remove_quietly(std.path.join(l.dir, filename)) }
+}
+
+/// Moves a bookmark to a place between the others.
+pub fn Library.move_to(mut l: Library, id: str, to: u64) needs { std.sys.Fs } fails { Failed } {
+    l.prepare()?
+    let .Some(from) = l.find(id) else { fail gone() }
+    let others = [b.clone() for b in l.items if b.id != id]
+    let to = std.num.min(to, others.len())
+    if to == from { return }
+    let items = others.slice(0, to)
+    items.push(l.items[from].clone())
+    for i in to..others.len() { items.push(others[i].clone()) }
+    l.write_index(items)?
+}
+
+/// Saves a filled-in script as a new executable file in `dir`, and returns its path.
+pub fn write_run(dir: str, filename: str, script: str) -> str needs { std.sys.Fs, std.sys.Random } fails { Failed } {
+    let name = (try std.path.file_name_in(.Posix, filename)).ok() ?? "script"
+    let (stem, ext) = if extension_at(name) is .Some(i) { (name[..i].clone(), name[i..].clone()) } else { (name.clone(), "") }
+    let id = (try std.Uuid.v4()).ok() ?? fail Failed { why: "The system gives no random numbers" }
+    let path = std.path.join(dir, "$stem-${id.text()[..6]}$ext")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let file = std.sys.AtomicFile.create(path, 0o700)?
+        try { file.write_all(std.bytes.of_str(script))? } catch { e => {
+            file.abort()
+            fail e
+        } }
+        file.commit()?
+    } catch { e => fail because(e) }
+    path
+}
+
+/// Removes the scripts of earlier runs.
+pub fn clean_runs(dir: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(dir) }
+
+/// What starts the script at `path` in a shell. The space keeps it out of the shell's history.
+pub fn run_command(path: str) -> str { " '${path.replace("'", "'\\''")}'\r" }
+
+priv fn gone() -> Failed { Failed { why: "This bookmark is gone" } }
+
+priv fn because(e: std.sys.IoError) -> Failed {
+    Failed { why: match e.kind {
+        .Other(code) if code == 28 => "The disk is full"
+        .Denied | .NotPermitted => "No permission to write into its folder"
+        .NotFound => "Its file is missing"
+        _ => "It can't be written: ${e.kind}"
+    } }
+}
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { Failed } {
+    try { bx.core.save(path, std.bytes.of_str(text))? } catch { e => fail because(e) }
+}
+
+/// A file that is left over does no harm.
+priv fn remove_quietly(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
+
+/// Gets ready for a change: takes in what other windows did, so that it isn't undone.
+priv fn Library.prepare(mut l: Library) needs { std.sys.Fs } fails { Failed } {
+    let _ = l.reload()
+    if l.problem is .Some(why) { fail Failed { why: "The list of bookmarks can't be used: $why" } }
+    try { std.sys.Fs.make_dir_all(l.dir)? } catch { e => fail because(e) }
+}
+
+priv fn Library.free_filename(l: Library, name: str, script: str, id: str) -> str {
+    unique_filename(name, script, [b.filename.clone() for b in l.items if b.id != id])
+}
+
+priv fn Library.write_index(mut l: Library, move items: Vec<Bookmark>) needs { std.sys.Fs } fails { Failed } {
+    let index = Index { order: [b.id.clone() for b in items] }
+    for b in items { index.bookmarks.push(Kept { id: b.id.clone(), name: b.name.clone(), filename: b.filename.clone() }) }
+    let path = std.path.join(l.dir, INDEX)
+    write(path, std.json.encode_pretty(index))?
+    l.items = items
+    l.stamp = bx.core.stamp(path)
+}
+
+/// None for a filename that leads out of the folder, which only a broken list has.
+priv fn read_script(dir: str, filename: str) -> Option<str> needs { std.sys.Fs } {
+    if filename == "" || filename.contains("/") { return .None }
+    (try bx.core.read(std.path.join(dir, filename))).ok() ?? .None
+}
+
+priv fn Library.refresh(mut l: Library) needs { std.sys.Fs } {
+    let path = std.path.join(l.dir, INDEX)
+    l.stamp = bx.core.stamp(path)
+    l.problem = .None
+    let index = Index {}
+    try { if bx.core.read(path)? is .Some(text) && text.trim() != "" { index = std.json.decode<Index>(text)? } } catch {
+        std.sys.IoError { kind, .. } => { l.problem = .Some("it can't be read: $kind") }
+        std.Malformed { .. } => { l.problem = .Some("it is not UTF-8") }
+        e => { l.problem = .Some("it has a mistake: $e") }
+    }
+    if l.problem is .Some(_) { return }
+    let items: Vec<Bookmark> = []
+    for id in index.order { for k in index.bookmarks { if k.id == id && !has(items, id) { items.push(read_one(l.dir, k)) } } }
+    for k in index.bookmarks { if !has(items, k.id) { items.push(read_one(l.dir, k)) } }
+    // Old lists hold the scripts themselves. They get their files with the first change.
+    for i in 0..items.len() {
+        if items[i].filename == "" && items[i].script is .Some(s) {
+            let name = unique_filename(items[i].name, s, [b.filename.clone() for b in items])
+            if (try write(std.path.join(l.dir, name), s)).is_ok() { items[i].filename = name }
+        }
+    }
+    l.items = items
+}
+
+priv fn has(items: [Bookmark], id: str) -> bool { items.any({ b => b.id == id }) }
+
+priv fn read_one(dir: str, k: Kept) -> Bookmark needs { std.sys.Fs } {
+    let script: Option<str> = if k.script != "" { .Some(k.script.clone()) } else { read_script(dir, k.filename) }
+    Bookmark { id: k.id.clone(), name: k.name.clone(), filename: k.filename.clone(), script }
+}

@@ -1,0 +1,183 @@
+namespace bx.keys.tests
+
+priv fn chord(text: str) -> bx.keys.Chord {
+    (try bx.keys.parse(text)).ok() ?? bx.keys.Chord { key: .Modifier, mods: bx.keys.Mods {} }
+}
+
+priv fn with(action: bx.keys.Action, chords: [str]) -> bx.keys.Keymap {
+    let k = bx.keys.keymap(bx.keys.actions(), [])
+    k.set(action, [chord(c) for c in chords], false)
+}
+
+/// What a key does, if every action could do something.
+priv fn press(k: bx.keys.Keymap, text: str, focus: bx.keys.Focus) -> Option<bx.keys.Action> {
+    let c = chord(text)
+    k.resolve(c.key, .None, c.mods, focus, { _a => true })
+}
+
+test "every action has its own name, and its shortcuts can be read" {
+    let specs = bx.keys.actions()
+    for i in 0..specs.len() {
+        let s = specs[i].clone()
+        assert bx.keys.find_action(s.id, specs) == .Some(s.action)
+        for text in "${s.defaults} ${s.hidden}".split_whitespace() { assert (try bx.keys.parse(text)).is_ok() }
+        for j in 0..i { assert specs[j].action != s.action && specs[j].id != s.id }
+    }
+    assert bx.keys.find_action(" Copy-Mode ", specs) == .Some(.ToggleViMode) && bx.keys.find_action("nonsense", specs) is .None
+}
+
+test "both ways to write a chord mean the same" {
+    for (a, b) in [
+        ("Ctrl+Shift+V", "<Control><Shift>v"), ("Ctrl+Shift+V", "<Ctrl><Shift>V"), ("Ctrl++", "<Control>plus")
+        ("Ctrl+Shift++", "<Control><Shift>plus"), ("Ctrl+-", "<Control>minus"), ("Ctrl+/", "<Ctrl>slash"), ("Ctrl+/", "<Ctrl>/")
+        ("<Ctrl><Shift>?", "<Control><Shift>question"), ("<Alt>Return", "Alt+Enter"), ("ISO_Left_Tab", "Shift+Tab")
+        (" ctrl + shift + a ", "Shift+Ctrl+A"), ("Win+Up", "Super+ArrowUp"), ("Alt+KP_7", "<Mod1>kp_7")
+    ] { assert bx.keys.parse(a)? == bx.keys.parse(b)? }
+}
+
+test "a chord survives being written and read again" {
+    for text in ["Ctrl+Shift+V", "Ctrl++", "Ctrl+-", "Ctrl+/", "performable:Ctrl+C", "Ctrl+Alt+Shift+Super+F35", "Alt+KP_0", "Ctrl+KP_Page_Up", "Shift+Scroll_Lock", "Ctrl+\\", "Ctrl+\"", "Ctrl+$$", "Esc", "PageUp"] {
+        assert bx.keys.parse(text)?.text() == text
+    }
+}
+
+test "broken chords are refused with a reason" {
+    for (text, reason) in [
+        ("", "cannot be empty"), ("performable:", "missing key"), ("Ctrl+Foo", "unrecognized key 'Foo'"), ("Hyp+A", "unknown modifier 'Hyp'")
+        ("<Ctrl", "unclosed"), ("<Foo>a", "'<Foo>'"), ("<Ctrl>", "missing key"), ("Ctrl+Shift_L", "non-modifier"), ("F36", "unrecognized"), ("F0", "unrecognized"), ("é", "unrecognized")
+    ] {
+        assert try { let _ = bx.keys.parse(text)?; false } catch { bx.keys.Error { reason: r } => r.contains(reason) }
+    }
+}
+
+test "keycaps have one label each" {
+    for (text, labels) in [("Ctrl+Shift+N", "Ctrl Shift N"), ("Ctrl++", "Ctrl +"), ("performable:Ctrl+C", "Ctrl C"), ("Alt+Left", "Alt ←"), ("Ctrl+Page_Up", "Ctrl Page Up"), ("Super+F11", "Super F11"), ("Ctrl+KP_5", "Ctrl KP 5")] {
+        assert std.text.join(chord(text).keycaps(), " ") == labels
+    }
+}
+
+test "swapping panes takes the arrows from jumping between commands" {
+    let k = bx.keys.keymap(bx.keys.actions(), [])
+    assert k.statuses(.PrevPrompt) == [
+        bx.keys.Status { chord: chord("Ctrl+Shift+PageUp"), loser_to: .None }, bx.keys.Status { chord: chord("Ctrl+Shift+Up"), loser_to: .Some(.SwapUp) }
+    ]
+    assert k.costs(.SwapUp) == [.Action { chord: chord("Ctrl+Shift+Up"), action: .PrevPrompt, has_other: true }]
+    assert k.costs(.PrevPrompt) == []
+}
+
+test "a shortcut that takes a key from the shell says so" {
+    let k = with(.Copy, ["Ctrl+C", "performable:Ctrl+D", "F5"])
+    assert k.costs(.Copy) == [
+        .Terminal { chord: chord("Ctrl+C"), what: "Terminal Interrupt Signal (SIGINT / ^C)", could_share: true }
+        .Terminal { chord: chord("F5"), what: "Terminal TUI Function Key (htop, mc)", could_share: true }
+    ]
+    assert bx.keys.terminal_use(.NewTab, chord("Ctrl+Shift+PageUp")) is .Some(_) && bx.keys.terminal_use(.PrevPrompt, chord("Ctrl+Shift+PageUp")) is .None
+    assert bx.keys.terminal_use(.NewTab, chord("Shift+Left")) == .Some("Terminal Selection Adjustment")
+}
+
+test "a performable chord goes to the terminal while there is nothing to do" {
+    let k = with(.Copy, ["performable:Ctrl+C"])
+    let c = chord("Ctrl+C")
+    assert k.resolve(c.key, .None, c.mods, .Terminal(.Normal), { _a => false }) is .None
+    assert k.resolve(c.key, .None, c.mods, .Terminal(.Normal), { a => a == .Copy }) == .Some(.Copy)
+    assert press(k, "Ctrl+C", .PaneLayer { typing: true }) is .None
+}
+
+test "a chosen chord beats a hidden one of another action" {
+    assert press(bx.keys.keymap(bx.keys.actions(), []), "Ctrl+=", .Terminal(.Normal)) == .Some(.ZoomIn)
+    assert press(with(.Copy, ["Ctrl+="]), "Ctrl+=", .Terminal(.Normal)) == .Some(.Copy)
+    assert press(with(.ZoomIn, ["Ctrl+Shift+Z"]), "Ctrl+=", .Terminal(.Normal)) is .None
+}
+
+test "the key at the same place counts for other alphabets, but only if nothing fits better" {
+    let k = bx.keys.keymap(bx.keys.actions(), [])
+    let mods = bx.keys.Mods { ctrl: true, shift: true }
+    assert k.resolve(.Char(0x442), .Some(.Char('n')), mods, .Terminal(.Normal), { _a => true }) == .Some(.NewWindow)
+    assert k.resolve(.Char('t'), .Some(.Char('n')), mods, .Terminal(.Normal), { _a => true }) == .Some(.NewTab)
+    assert k.resolve(.Modifier, .Some(.Char('n')), mods, .Terminal(.Normal), { _a => true }) is .None
+}
+
+test "shortcuts work only where they belong" {
+    let k = bx.keys.keymap(bx.keys.actions(), [])
+    assert press(k, "Ctrl+Shift+P", .Popover) == .Some(.CommandPalette) && press(k, "Ctrl+Shift+T", .Popover) is .None
+    assert press(k, "Ctrl+Shift+C", .SearchBar) is .None && press(k, "Ctrl+Shift+F", .SearchBar) == .Some(.Search)
+    assert press(k, "Ctrl+Shift+E", .SearchBar) == .Some(.SplitDown)
+    assert press(k, "Ctrl+Shift+E", .Chrome { typing: false }) is .None && press(k, "Ctrl+0", .Chrome { typing: true }) == .Some(.ResetZoom)
+    assert press(k, "Ctrl+Shift+T", .TabOverview { typing: true }) == .Some(.NewTab) && press(k, "Ctrl+0", .TabOverview { typing: false }) is .None
+    assert press(k, "Ctrl+Shift+Space", .Terminal(.Vi)) == .Some(.ToggleViMode)
+    assert press(with(.NewTab, ["Ctrl+D"]), "Ctrl+D", .Terminal(.Vi)) is .None
+    assert press(with(.NewTab, ["Ctrl+A"]), "Ctrl+A", .Chrome { typing: true }) is .None
+    assert press(with(.NewTab, ["Ctrl+A"]), "Ctrl+A", .Chrome { typing: false }) == .Some(.NewTab)
+}
+
+test "keys for typing are refused, and every default is free" {
+    for text in ["a", "Shift+A", "Enter", "Tab", "Shift+PageUp", "Space", "Esc"] { assert chord(text).refusal() is .Some(_) }
+    for text in ["F5", "Shift+F5", "Ctrl+A", "Alt+Enter", "Super+Up", "Copy"] { assert chord(text).refusal() is .None }
+    for text in ["Super+Up", "Alt+Tab", "Alt+F4", "Ctrl+Alt+Delete", "Ctrl+Alt+F3"] { assert chord(text).is_usually_taken_by_desktop() }
+    let k = bx.keys.keymap(bx.keys.actions(), [])
+    for s in k.specs {
+        for c in k.chords_for(s.action) {
+            assert c.refusal() is .None && !c.is_usually_taken_by_desktop() && bx.keys.terminal_use(s.action, c) is .None
+        }
+    }
+}
+
+test "a displaced action keeps its other chords, and a reset brings the defaults back" {
+    let k = bx.keys.keymap(bx.keys.actions(), []).set(.NewTab, [chord("Ctrl+Tab"), chord("Ctrl+Shift+N")], true)
+    assert k.chords_for(.NextTab) == [chord("Ctrl+PageDown")] && k.chords_for(.NewWindow) == [] && k.label(.NewWindow) is .None
+    assert k.is_customized(.NextTab) && k.owner_of(chord("Ctrl+Tab"), .Some(.NewTab)) is .None
+    let back = k.reset(.NextTab)
+    assert !back.is_customized(.NextTab) && back.owner_of(chord("Ctrl+Tab"), .Some(.NewTab)) == .Some(.NextTab)
+    assert k.reset_all().overrides == [] && k.set(.NewTab, [chord("Ctrl+Shift+T")], false).is_customized(.NewTab) == false
+}
+
+test "the file keeps to what was changed, and one bad line doesn't spoil the others" {
+    let text = "[bindings]
+new-tab = \"Ctrl+T\"
+copy = [\"Ctrl+Shift+C\", \"performable:Ctrl+C\", \"<Ctrl><Shift>c\"]
+swap-up = \"none\"
+paste = \"Ctrl+Shift+V\"
+search = \"Ctrl+Nope\"
+zoom-in = 5
+split-vertical = [\"\", \"Alt+R\", \"Hyp+X\"]
+other-program = [\"Ctrl+/\", \"F9\"]
+[bindings.vi]
+a = \"b\"
+"
+    let k = bx.keys.read(text, bx.keys.actions())
+    assert k.label(.NewTab) == .Some("Ctrl+T") && k.chords_for(.Copy).len() == 2 && k.chords_for(.SwapUp) == []
+    assert !k.is_customized(.Paste) && !k.is_customized(.Search) && k.chords_for(.SplitRight) == [chord("Alt+R")]
+    assert [w.key.clone() for w in k.warnings] == ["search", "zoom-in", "split-vertical", "other-program"]
+    let saved = k.toml()
+    for line in ["new-tab = \"Ctrl+T\"", "copy = [\"Ctrl+Shift+C\", \"performable:Ctrl+C\"]", "swap-up = \"none\"", "split-right = \"Alt+R\"", "other-program = [\"Ctrl+/\", \"F9\"]"] {
+        assert saved.contains("\n$line\n")
+    }
+    assert !saved.contains("paste =")
+    assert bx.keys.read(saved, bx.keys.actions()).overrides == k.overrides
+    assert bx.keys.read("new-tab = \"Ctrl+T\"", bx.keys.actions()).label(.NewTab) == .Some("Ctrl+T")
+    let broken = bx.keys.read("[bindings\n", bx.keys.actions())
+    assert broken.overrides == [] && broken.warnings[0].message.contains("TOML syntax error")
+}
+
+test "a file is read, saved, and noticed when someone else changes it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("keys")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), bx.keys.FILE)
+        let k = bx.keys.load(path, bx.keys.actions())
+        assert k.overrides == [] && k.warnings == [] && !k.is_outdated(path)
+        k = k.set(.NewTab, [chord("Ctrl+T")], false)
+        k.save(path)?
+        assert !k.is_outdated(path)
+        assert bx.keys.load(path, bx.keys.actions()).label(.NewTab) == .Some("Ctrl+T")
+        std.sys.Fs.write_atomic(path, "[bindings]\nnew-tab = \"F9\"\n")?
+        assert k.is_outdated(path)
+    }
+}
+
+test "an extension brings its own actions" {
+    let specs = bx.keys.actions()
+    specs.push(bx.keys.Spec { action: .Extra(1), id: "extra", category: .General, scope: .Pane, title: "Extra", defaults: "Ctrl+/" })
+    let k = bx.keys.keymap(specs, [])
+    assert press(k, "Ctrl+/", .Terminal(.Normal)) == .Some(.Extra(1))
+}

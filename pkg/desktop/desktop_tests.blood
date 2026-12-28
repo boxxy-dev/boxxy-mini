@@ -1,0 +1,54 @@
+namespace bx.desktop
+
+test "button layouts put the known buttons on their side, each once" {
+    assert parse_buttons("'appmenu:close'") == Buttons { trailing: [.Close] }
+    assert parse_buttons("close, Minimize,maximize,close:appmenu") == Buttons { leading: [.Close, .Minimize, .Maximize] }
+    assert parse_buttons("minimize,close") == Buttons { trailing: [.Minimize, .Close] }
+    assert parse_buttons("appmenu:") == Buttons { trailing: [.Close] }
+    assert gtk_buttons("[Settings]\ngtk-theme-name=x\ngtk-decoration-layout = close:\n") == .Some(Buttons { leading: [.Close] })
+    assert gtk_buttons("gtk-decoration-layout=") is .None
+}
+
+test "changes of the desktop are taken over once" {
+    let s = Settings {}
+    assert s.apply(APPEARANCE, "color-scheme", "2") && !s.dark
+    assert !s.apply(APPEARANCE, "color-scheme", "2")
+    assert s.apply(APPEARANCE, "color-scheme", "1") && s.dark
+    assert s.apply(INTERFACE, "text-scaling-factor", "1250") && s.text_scale == 1.25
+    assert !s.apply(INTERFACE, "text-scaling-factor", "large")
+    assert !s.apply(INTERFACE, "color-scheme", "2")
+    assert s.apply(WINDOWS, "button-layout", "close:") && s.buttons.leading == [.Close]
+}
+
+test "only links that programs expect from strangers are opened" {
+    assert is_allowed("https://example.com/a?b") && is_allowed("HTTP://example.com") && is_allowed("mailto:me@example.com")
+    for bad in ["file:///etc/passwd", "javascript:alert(1)", "vscode://run", "example.com", "", "https://a b", "https://a\nb", "-x:y"] { assert !is_allowed(bad) }
+}
+
+test "without a desktop everything has a default" {
+    let env = std.sys.EnvMap.from([("HOME", "/nowhere"), ("XDG_CURRENT_DESKTOP", "GNOME")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.SystemFs } {
+        assert fallback_buttons() == .Some(Buttons { trailing: [.Close] })
+    }
+}
+
+test "the file dialog answers with an address" {
+    assert answer_of("ok", "file:///home/me/a%20b%C3%A4.png") == .Some(.File("/home/me/a bä.png"))
+    assert answer_of("ok", "") is .None
+    assert answer_of("ok", "https://example.com/a.png") == .Some(.Failed) && answer_of("failed", "") == .Some(.Failed)
+    assert path_of("file:///100%") == .Some("/100%")
+}
+
+test "a family comes once, sorted without regard to case" {
+    let found = read_families("-Zed\0mhack\0-Hack Bold\0-hack\0-.hidden\0m\0")
+    assert found == [Family { name: "hack", monospaced: true }, Family { name: "Hack Bold", monospaced: false }, Family { name: "Zed", monospaced: false }]
+}
+
+test "the installed fonts can be listed" {
+    provide { Fonts } { for f in families() { assert !f.name.is_empty() } }
+}
+
+test "the text of a message can't pass as markup" {
+    assert escape("a <b>bold</b> & \"b\"") == "a &lt;b&gt;bold&lt;/b&gt; &amp; \"b\""
+    assert ended("a\0b") == std.bytes.of_str("ab\0")
+}

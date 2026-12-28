@@ -1,0 +1,116 @@
+/// Which commands a search finds, and in which order. The numbers are Boxxy's, so that the same search
+/// gives the same order.
+namespace bx.palette_ui
+
+/// A command with its texts prepared for the search.
+struct Entry {
+    command: Command
+    title: str
+    title_words: Vec<str>
+    id: str
+    /// The words of the id and the keywords.
+    other_words: Vec<str>
+    action: str
+    action_words: Vec<str>
+}
+
+fn Entry.of(move c: Command) -> Entry {
+    let title = normal(c.title)
+    let other = words_of("${normal(c.id)} ${normal(c.keywords.replace(",", " "))}")
+    // Boxxy also searches for the name of the action, which only the pages and bookmarks don't show.
+    let action = match c.target {
+        .Action(_) | .AssetUpdates => normal(c.id)
+        .Preferences(_) => "win open preferences page"
+        .Bookmark(_) => "win execute bookmark"
+    }
+    Entry { title_words: words_of(title), title, id: c.id.lower(), other_words: other, action_words: words_of(action), action, command: move c }
+}
+
+priv fn words_of(text: str) -> Vec<str> { [w.clone() for w in text.split_whitespace()] }
+
+/// Lower case, without apostrophes, with "and" for "&", and with spaces for what separates words.
+fn normal(text: str) -> str {
+    let out = ""
+    for ch in text.chars() {
+        match ch {
+            '\'' | '’' => {}
+            '&' => out.push(" and ")
+            '-' | '_' | '.' | '/' | ':' | '+' => out.push(" ")
+            _ => out.push(std.text.from_scalar(ch))
+        }
+    }
+    std.text.join(words_of(out.lower()), " ")
+}
+
+/// The places in `entries` of what a search finds, best first. Without a search, all of them.
+fn ranked(entries: [Entry], search: str) -> Vec<u64> {
+    let query = normal(search)
+    if query.is_empty() { return [i for i in 0..entries.len()] }
+    let found: Vec<(u64, u64)> = []
+    let typed = search.trim().lower()
+    let words = words_of(query)
+    for i in 0..entries.len() { if entries[i].score(typed, query, words) is .Some(s) { found.push((i, s)) } }
+    // Only then the first letters of words, or a wrong letter.
+    if found.is_empty() && query.len() >= 2 {
+        found = rescued(entries, query, false)
+        if found.is_empty() && query.len() >= 4 { found = rescued(entries, query, true) }
+        found.retain { f => f.1 >= query.len() * 8 }
+    }
+    found.sort_by { a, b => b.1.cmp(a.1).then(a.0.cmp(b.0)) }
+    [f.0 for f in found]
+}
+
+priv fn Entry.score(e: Entry, typed: str, query: str, words: [str]) -> Option<u64> {
+    let length = std.num.min(e.title.len(), 200u64)
+    // An id, such as "pref." or "win.new-tab".
+    if typed.contains(".") && !typed.contains(" ") {
+        if e.id == typed { return .Some(10_500) }
+        if e.id.starts_with(typed) { return .Some(8_900 - if typed.ends_with(".") { 0 } else { std.num.min(e.id.len(), 200u64) }) }
+    }
+    if e.title == query { return .Some(10_000) }
+    if e.title.starts_with(query) { return .Some(8_500 - length) }
+    if start_words(e.title_words, words) {
+        let first: u64 = if e.title_words[0].starts_with(words[0]) { 350 } else { 0 }
+        let ordered: u64 = if start_in_order(e.title_words, words) { 200 } else { 0 }
+        return .Some(6_800 + first + ordered - length)
+    }
+    if query.len() >= 2 && (try e.title.find(query)) is .Ok(at) { return .Some(5_500 - std.num.min(at, 100u64) * 4 - length) }
+    // Every word has to be somewhere.
+    let score: u64 = 3_500 - length
+    for w in words {
+        let long = w.len() >= 3
+        if starts_one(e.title_words, w) || (long && e.title.contains(w)) { score += 500 } else if starts_one(e.other_words, w) { score += 150 } else if !(starts_one(e.action_words, w) || (long && e.action.contains(w))) { return .None }
+    }
+    .Some(score)
+}
+
+priv fn starts_one(words: [str], start: str) -> bool { words.any({ w => w.starts_with(start) }) }
+
+/// Whether each word of the search starts another word of the title.
+priv fn start_words(title: [str], search: [str]) -> bool {
+    let used = Vec.filled<bool>(title.len(), false)
+    for s in search {
+        let at: Option<u64> = .None
+        for i in 0..title.len() { if !used[i] && title[i].starts_with(s) { at = .Some(i); break } }
+        let .Some(i) = at else { return false }
+        used[i] = true
+    }
+    true
+}
+
+priv fn start_in_order(title: [str], search: [str]) -> bool {
+    let next: u64 = 0
+    for s in search {
+        while next < title.len() && !title[next].starts_with(s) { next += 1 }
+        if next == title.len() { return false }
+        next += 1
+    }
+    true
+}
+
+/// The entries whose title has the letters of the search in this order, on request but one.
+priv fn rescued(entries: [Entry], query: str, typo: bool) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for i in 0..entries.len() { if fuzzy_score(query, entries[i].title, typo) is .Some(s) { out.push((i, s)) } }
+    out
+}

@@ -1,0 +1,155 @@
+/// The colors and the font of a terminal.
+namespace bx.pane
+
+/// What a pane takes from the settings and the theme.
+pub struct Options {
+    pub settings: bx.settings.Settings
+    /// Whether the app's theme is dark, for terminals without a palette of their own.
+    pub dark: bool = true
+}
+
+/// The font slots of the window for the terminal, see `load_faces`.
+@derive(Copy, std.Eq, std.Show)
+pub struct Faces { pub regular: u8 = ui.FACE_MONO, pub bold: u8 = ui.FACE_MONO, pub italic: u8 = ui.FACE_MONO, pub bold_italic: u8 = ui.FACE_MONO }
+
+/// The size of a font in points on Linux, where 72 points are 96 pixels.
+priv const PX_PER_PT: f32 = 1.3333334
+priv const MIN_PT: f32 = 6.0
+priv const MAX_PT: f32 = 96.0
+priv const MAX_SETTING_PT: f32 = 72.0
+priv const MAX_PADDING: f32 = 64.0
+priv const MIN_ZOOM: f32 = 0.5
+priv const MAX_ZOOM: f32 = 4.0
+/// Long enough to even out how letters are placed on pixels.
+priv const SAMPLE: str = "MMMMMMMMMMMMMMMM"
+
+priv const DIM: f32 = 0.66
+priv const BAR_CURSOR: f32 = 0.18
+priv const UNDERLINE_CURSOR: f32 = 0.12
+priv const THINNEST_CURSOR: f32 = 1.5
+priv const THICKEST_CURSOR: f32 = 3.0
+priv const DARK_SELECTION: f32 = 0.3764706
+priv const LIGHT_SELECTION: f32 = 0.30588236
+priv const FOUND: u32 = 0xf5c211
+priv const FOUND_NOW: u32 = 0xff7800
+
+priv const DARK: bx.palettes.Palette = bx.palettes.Palette {
+    name: "", background: 0x1d1d20, foreground: 0xebedf0, cursor: 0x7ec868
+    colors: [
+        0x1d1d20, 0xe06c75, 0x7ec868, 0xf5b971, 0x7dc4e4, 0xc678dd, 0x56b6c2, 0xd8dce4
+        0x5c6370, 0xf28b94, 0x9ddf89, 0xf9d094, 0x9bd8f2, 0xd99aeb, 0x7ad0dc, 0xf8f9fc
+    ]
+}
+priv const LIGHT: bx.palettes.Palette = bx.palettes.Palette {
+    name: "", background: 0xffffff, foreground: 0x111418, cursor: 0x00acc1
+    colors: [
+        0x111418, 0xc62828, 0x2e7d32, 0xb26a00, 0x1565c0, 0x7b1fa2, 0x00838f, 0xd8dee4
+        0x546e7a, 0xe53935, 0x43a047, 0xef6c00, 0x1e88e5, 0x8e24aa, 0x00acc1, 0xffffff
+    ]
+}
+
+priv fn srgb(c: u32) -> vt.Rgb {
+    let c = bx.theme.Rgb.from_u32(c)
+    vt.Rgb { r: c.r, g: c.g, b: c.b }
+}
+
+fn colors_of(o: Options) -> ui.terminal.Theme {
+    let base = if o.dark { DARK } else { LIGHT }
+    let p = bx.palettes.find(o.settings.palette) ?? base
+    let cursor = srgb(p.cursor)
+    if o.settings.cursor_color_override && bx.theme.Rgb.parse_css(o.settings.cursor_color) is .Some(own) {
+        cursor = vt.Rgb { r: own.r, g: own.g, b: own.b }
+    }
+    let ansi = [srgb(0); 16]
+    for i in 0..16 { ansi[i] = srgb(p.colors[i]) }
+    ui.terminal.Theme {
+        fg: srgb(p.foreground), bg: srgb(p.background)
+        cursor, cursor_text: srgb(p.background)
+        selection_bg: srgb(base.cursor), selection_alpha: if o.dark { DARK_SELECTION } else { LIGHT_SELECTION }
+        match_bg: srgb(FOUND), active_match_bg: srgb(FOUND_NOW)
+        link_color: srgb(p.foreground)
+        ansi
+    }
+}
+
+/// The names of fonts, best first, without the size that older settings carry behind them, such as
+/// `Monospace 12`. The 3 in `Source Sans 3` is a part of its name.
+fn family_of(name: str) -> str {
+    let out: Vec<str> = []
+    for one in name.split(",") {
+        let t = one.replace("\"", "").replace("'", "").trim().clone()
+        if t == "" { continue }
+        if (try std.text.rfind(t, " ")).ok() is .Some(at) && is_size(t[at + 1..t.len()]) { t = t[0..at].trim().clone() }
+        out.push(t)
+    }
+    if out.is_empty() { "Monospace" } else { std.text.join(out, ",") }
+}
+
+priv fn is_size(text: str) -> bool {
+    let t = std.text.lower(text)
+    let marked = t.ends_with("pt") || t.ends_with("px")
+    if marked { t = t[0..t.len() - 2].clone() }
+    let whole = t.split(".")[0].clone()
+    if !std.bytes.of_str(t).all({ b => std.text.is_ascii_digit(b) || b == '.' }) { return false }
+    if (try std.text.parse_u64(whole)).ok() is .Some(n) { n >= if marked { 1 } else { 5 } } else { false }
+}
+
+/// Another font of the system takes the place of a missing one, and its letters have to be as wide as each other.
+fn pattern(family: str, style: str) -> str { bx.kit.font_pattern(family, style, "monospace") }
+
+/// Puts the terminal's font into four slots of the window from `first` on. A font without bold or
+/// slanted letters shows its closest ones.
+pub fn load_faces(mut w: ui.Window, name: str, first: u8) -> Faces needs { ui.WindowHost } {
+    let family = family_of(name)
+    let regular = if w.font(first, pattern(family, "weight=80"), 0) { first } else { ui.FACE_MONO }
+    let bold = if w.font(first + 1, pattern(family, "weight=200"), 0) { first + 1 } else { regular }
+    let italic = if w.font(first + 2, pattern(family, "slant=100:weight=80"), 0) { first + 2 } else { regular }
+    let bold_italic = if w.font(first + 3, pattern(family, "slant=100:weight=200"), 0) { first + 3 } else { bold }
+    Faces { regular, bold, italic, bold_italic }
+}
+
+/// The height of letters in pixels at 100%.
+fn font_px(settings: bx.settings.Settings, zoom: f32) -> f32 {
+    let pt = std.f32.clamp(settings.font_size.to_f32(), MIN_PT, MAX_SETTING_PT)
+    std.f32.clamp(pt * std.f32.clamp(zoom, MIN_ZOOM, MAX_ZOOM), MIN_PT, MAX_PT) * PX_PER_PT
+}
+
+/// What the window says about a font.
+@derive(Copy)
+struct Measured { width: f32, ascent: f32, descent: f32, line: f32 }
+
+/// The size of a cell. Its height is whole pixels, so that lines stay sharp.
+priv fn cell_of(m: Measured, s: bx.settings.Settings, scale: f32) -> ui.terminal.CellMetrics {
+    let wide = std.f32.clamp(s.cell_width_scale.to_f32(), 0.5, 3.0)
+    let high = std.f32.clamp(s.cell_height_scale.to_f32(), 0.8, 3.0)
+    let pad = std.f32.clamp(s.padding.to_f32(), 0.0, MAX_PADDING)
+    ui.terminal.CellMetrics {
+        cell_w: std.f32.max(m.width * wide, 1.0)
+        cell_h: std.f32.max(std.f32.ceil(m.line * high * scale - 0.01), 1.0) / scale
+        ascent: m.ascent, descent: m.descent, pad_x: pad, pad_y: pad, scale_factor: scale
+    }
+}
+
+priv fn measure(w: ui.Window, face: u8, size: f32) -> Measured needs { ui.WindowHost } {
+    let width = w.measure_text(SAMPLE, size, face, "") / SAMPLE.len().to_f32()
+    if !(width > 0.0) { width = size * 0.6 }
+    let f = w.font_metrics(size, face) ?? ui.FontMetrics { ascent: size, descent: size * 0.25, leading: 0.0, cap_height: size * 0.7 }
+    Measured { width, ascent: f.ascent, descent: f.descent, line: f.ascent + f.descent + f.leading }
+}
+
+priv fn cursor_look(m: ui.terminal.CellMetrics, wide: f64) -> ui.terminal.PaneLook {
+    ui.terminal.PaneLook {
+        bold_is_bright: true
+        dim: .Some(DIM)
+        bar_cursor_width: std.f32.clamp(m.cell_w * BAR_CURSOR, THINNEST_CURSOR, THICKEST_CURSOR)
+        underline_cursor_height: std.f32.clamp(m.cell_h * UNDERLINE_CURSOR, THINNEST_CURSOR, THICKEST_CURSOR)
+        hollow_cursor_alpha: 1.0
+        match_alpha: .Some(0.72)
+        place_letters: (wide - 1.0).abs() > 0.001
+        extras: false
+    }
+}
+
+priv fn cursor_shape(c: bx.settings.CursorShape) -> vt.CursorShape {
+    match c { .Block => .Block, .IBeam => .Bar, .Underline => .Underline }
+}

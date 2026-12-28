@@ -1,0 +1,128 @@
+/// Addresses and paths in the terminal: finding them under the pointer, and the files they name.
+namespace bx.pane
+
+@derive(std.Eq, std.Show)
+pub struct Link {
+    pub text: str
+    /// Where it is on the screen, up to but not including `to`.
+    pub row: u64
+    pub from: u64
+    pub to: u64
+    /// The program wrote it as a link (OSC 8), so its text may show something else.
+    pub written: bool = false
+}
+
+/// What a link opens.
+@derive(std.Eq, std.Show)
+pub enum Target {
+    Address(str)
+    Path(str)
+}
+
+/// Box drawing and the private signs of prompts are never a part of a link.
+priv const WEB: str = r#"https?://[^\s)>\]'"\x{2500}-\x{259F}\x{E000}-\x{F8FF}\x{F0000}-\x{10FFFF}]+"#
+priv const FILE: str = r#"file://[^\s)>\]'"\x{2500}-\x{259F}\x{E000}-\x{F8FF}\x{F0000}-\x{10FFFF}]+"#
+priv const PATH: str = r#"(?:(?:~|\.{1,2}|[A-Za-z0-9._-]+)/[^\s:,;)>\]|*?\\'"\x{2500}-\x{259F}\x{E000}-\x{F8FF}\x{F0000}-\x{10FFFF}]*|/[^\s:,;)>\]|*?\\'"\x{2500}-\x{259F}\x{E000}-\x{F8FF}\x{F0000}-\x{10FFFF}]+)(?::[0-9]+(?::[0-9]+)?)?"#
+
+/// The patterns of links, made when the first one is looked for.
+struct Links { rules: Vec<regex.Matcher> = [], own: Option<str> = .None }
+
+priv fn rule(pattern: str) -> Option<regex.Matcher> { (try regex.Matcher.compile(pattern, regex.CompileOptions {})).ok() }
+
+/// Uses `own` for paths. The built-in pattern takes its place if it is none or not valid.
+fn Links.set_own(mut l: Links, own: Option<str>) {
+    if l.own == own { return }
+    l.own = own.clone()
+    l.rules.clear()
+}
+
+fn Links.prepare(mut l: Links) {
+    if !l.rules.is_empty() { return }
+    if rule(WEB) is .Some(r) { l.rules.push(move r) }
+    if rule(FILE) is .Some(r) { l.rules.push(move r) }
+    let own: Option<regex.Matcher> = if l.own is .Some(p) { rule(p) } else { .None }
+    if own is .None { own = rule(PATH) }
+    if move own is .Some(r) { l.rules.push(move r) }
+}
+
+/// The link at a cell. Text that only looks like one counts when `any` is set.
+fn Links.find(mut l: Links, s: ui.terminal.PaneState, row: u64, col: u64, any: bool) -> Option<Link> {
+    if row >= s.snap.rows.len() { return .None }
+    for k in s.snap.rows[row].links {
+        if col < k.start_col || col >= k.end_col { continue }
+        return .Some(Link { text: k.uri.clone(), row, from: k.start_col, to: k.end_col, written: true })
+    }
+    if !any { return .None }
+    l.prepare()
+    let text = ""
+    let rows: Vec<u64> = []
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    ui.terminal.snap_row_text_and_cols(s.snap.rows[row], row, s.snap.size.cols, s.snap_width_method, s.snap_unmerged_ri.view_of(), s.snap_wide_pua.view_of(), mut text, mut rows, mut starts, mut ends)
+    for r in l.rules { let all = regex.find_all(r, text); for i in 0..all.len() {
+        let m = all.get(i)
+        let found = std.text.trim_end(text[m.lo..m.hi])
+        if found.is_empty() { continue }
+        let (from, to) = (starts[m.lo], ends[m.lo + found.len() - 1])
+        if col >= from && col < to { return .Some(Link { text: found.clone(), row, from, to }) }
+    } }
+    .None
+}
+
+/// A `file://` address without the computer's name, which programs such as `ls` put in.
+priv fn local(address: str) -> str {
+    if !address.starts_with("file://") { return address.clone() }
+    let rest = address[7..address.len()]
+    if (try std.text.find(rest, "/")).ok() is .Some(slash) { "file://${rest[slash..rest.len()]}" } else { address.clone() }
+}
+
+/// A path without the line and column that compilers put behind it.
+priv fn without_line(path: str) -> str {
+    let out = path.clone()
+    for _ in 0..2 {
+        let .Some(at) = (try std.text.rfind(out, ":")).ok() else { break }
+        let last = out[at + 1..out.len()].clone()
+        if last.is_empty() { break }
+        let digits = true
+        for b in std.bytes.of_str(last) { if !std.text.is_ascii_digit(b) { digits = false } }
+        if !digits { break }
+        out = out[0..at].clone()
+    }
+    out
+}
+
+/// Where a path from the screen may be, the best place first.
+priv fn places(path: str, folder: Option<str>, home: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if path.is_empty() { return out }
+    if path == "~" || path.starts_with("~/") {
+        if home is .Some(h) { out.push(std.path.join(h, path[std.num.min(2, path.len())..].clone())) }
+        return out
+    }
+    if path.starts_with("/") { return [path.clone()].to_vec() }
+    if folder is .Some(f) {
+        let at = f.clone()
+        loop {
+            out.push(std.path.join(at, path))
+            if at == "/" || at == "" { break }
+            let .Some(slash) = (try std.text.rfind(at, "/")).ok() else { break }
+            at = if slash == 0 { "/" } else { at[0..slash].clone() }
+        }
+    }
+    if home is .Some(h) { out.push(std.path.join(h, path)) }
+    out
+}
+
+/// What a link opens. None if it is a path that doesn't exist.
+priv fn target_of(link: Link, folder: Option<str>) -> Option<Target> needs { std.sys.Env, std.sys.Fs } {
+    let address = local(link.text)
+    if path_of(address) is .Some(path) { return .Some(.Path(path)) }
+    if link.written || address.starts_with("http://") || address.starts_with("https://") { return .Some(.Address(address)) }
+    let home = std.sys.Env.var_non_empty("HOME")
+    for path in [address, without_line(address)] { for place in places(path, folder, home) {
+        if exists(place) { return .Some(.Path(std.path.normalize(place))) }
+    } }
+    .None
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok() }

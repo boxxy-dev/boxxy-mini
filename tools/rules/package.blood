@@ -1,0 +1,5 @@
+Package {
+    name: "bx.rules"
+    entry: "bx.rules.main"
+    caps: [.Env, .Fs, .Stdio]
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "bx.single"
+    caps: []
+    test_caps: [.Clock, .Env, .Fs]
+    // No native code of its own. The C library passes messages between processes without `.Net`, so
+    // that permission still means the network.
+    ffi: Ffi {}
+}

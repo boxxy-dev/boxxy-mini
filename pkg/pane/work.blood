@@ -1,0 +1,167 @@
+/// The part of a pane that touches the world: its shell, the clipboard, files and the graphics card.
+namespace bx.pane
+
+/// Output that is read at once. The rest waits until the window has answered the user.
+priv const MOST_READ: u64 = 1_048_576
+
+/// Does what came up since the last call. After each turn of the window's loop, never while drawing,
+/// call `read`, `work` and `write`, or only `work` without a shell. True if the pane has to be drawn
+/// again.
+pub fn Pane.work(mut p: Pane, mut w: ui.Window, now: u64) -> bool needs { ui.WindowHost, std.sys.Env, std.sys.Fs } {
+    if p.stale { p.measure(w, now) }
+    p.run_timers(now)
+    let tasks = move p.tasks
+    p.tasks = []
+    for t in move tasks { p.run(move t, mut w) }
+    p.load_preview(mut w)
+    for id in p.dropped { w.release_image(id) }
+    p.dropped.clear()
+    if p.fd() is .None { p.unsent.clear() }
+    p.state.sync_gpu_media(mut w)
+    if p.refresh_matches() { p.state.dirty = true }
+    p.follow_vi()
+    let dirty = p.state.dirty
+    p.state.dirty = false
+    dirty
+}
+
+/// Frees what the pane has on the graphics card. Call it before dropping the pane.
+pub fn Pane.release(mut p: Pane, mut w: ui.Window) needs { ui.WindowHost } {
+    p.hide_preview(true)
+    for id in p.dropped { w.release_image(id) }
+    p.dropped.clear()
+    p.state.release_gpu_media(mut w)
+}
+
+fn Pane.measure(mut p: Pane, w: ui.Window, now: u64) needs { ui.WindowHost } {
+    p.stale = false
+    let s = p.options.settings.clone()
+    let size = font_px(s, p.zoom)
+    p.state.mono_face = p.faces.regular
+    p.state.bold_face = p.faces.bold
+    p.state.italic_face = p.faces.italic
+    p.state.bold_italic_face = p.faces.bold_italic
+    let m = cell_of(measure(w, p.faces.regular, size), s, p.scale)
+    p.state.look = cursor_look(m, s.cell_width_scale)
+    p.state.set_metrics(m, size)
+    p.fit(now)
+}
+
+/// Shows the output that is there. Returns whether there was any.
+pub fn Pane.read(mut p: Pane, mut s: bx.launch.Shell, now: u64) -> bool needs { std.os.Libc, pty.PtySys, ui.terminal.KittyTransferSys } {
+    if p.ended { return false }
+    let new = std.bytes.Bytes.new()
+    while new.len() < MOST_READ {
+        match (try s.read(mut new)).ok() ?? .End {
+            .Some => {}
+            .Nothing => break
+            .End => {
+                p.ended = true
+                break
+            }
+        }
+    }
+    if new.len() > 0 {
+        let actions: Vec<ui.terminal.PaneAction> = []
+        p.state.feed_local(new.view_of(), now, ui.terminal.KittyTransferLimits.local_with_tmpdir(.None), mut actions)
+        p.take(move actions, now)
+        p.after_output(now)
+    }
+    if p.ended { p.notices.push(.Ended) }
+    new.len() > 0
+}
+
+/// Sends the input that the shell takes now. The rest waits.
+pub fn Pane.write(mut p: Pane, mut s: bx.launch.Shell, now: u64) needs { std.os.Libc, pty.PtySys } {
+    p.retry_at = .None
+    if p.resized { let _ = try s.resize(p.size()) }
+    p.resized = false
+    let sent: u64 = 0
+    while sent < p.unsent.len() {
+        // A shell that is gone takes nothing anymore.
+        let n = (try s.write(p.unsent.view_of()[sent..p.unsent.len()])).ok() ?? p.unsent.len() - sent
+        if n == 0 { break }
+        sent += n
+    }
+    if sent == p.unsent.len() {
+        p.unsent.clear()
+        return
+    }
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(p.unsent.view_of()[sent..p.unsent.len()])
+    p.unsent = move rest
+    p.retry_at = .Some(now + RETRY)
+}
+
+priv fn is_due(at: Option<u64>, now: u64) -> bool { if at is .Some(t) { t <= now } else { false } }
+
+fn Pane.run_timers(mut p: Pane, now: u64) {
+    if is_due(p.pill_until, now) {
+        p.pill_until = .None
+        p.state.dirty = true
+    }
+    if is_due(p.bar.until, now) {
+        p.bar.until = .None
+        p.state.dirty = true
+    }
+    if is_due(p.pointer.edge_at, now) { p.drag(now) }
+    if is_due(p.state.next_tick_deadline_ns(now), now) {
+        let actions: Vec<ui.terminal.PaneAction> = []
+        p.state.tick(now, mut actions)
+        p.take(move actions, now)
+    }
+}
+
+/// The clipboard, or what a program put there last when the desktop has lost it.
+fn Pane.clipboard(mut p: Pane, w: ui.Window) -> str needs { ui.WindowHost } {
+    if w.clipboard_read() is .Some(text) && !text.is_empty() {
+        p.pasted = .Some(text.clone())
+        return text.clone()
+    }
+    p.yanked.clone() ?? ""
+}
+
+fn Pane.run(mut p: Pane, move t: Task, mut w: ui.Window) needs { ui.WindowHost, std.sys.Env, std.sys.Fs } {
+    match move t {
+        .Copy(text) => {
+            p.pasted = .None
+            let _ = w.clipboard_write(text)
+        }
+        .Paste => {
+            let text = p.clipboard(w)
+            p.paste(text)
+        }
+        .Tell { selection, term } => {
+            let text = p.clipboard(w)
+            if text.is_empty() { return }
+            let end = if term is .Bel { "\x07" } else { "\x1b\\" }
+            p.send(std.bytes.of_str("\x1b]52;$selection;${std.enc.base64_str(std.bytes.of_str(text), .Standard)}$end"))
+        }
+        .Open(link) => if target_of(link, p.folder) is .Some(target) { p.notices.push(.Open(target)) }
+        .Menu { x, y } => {
+            let s = p.spot(x, y)
+            let link: Option<str> = .None
+            if p.links.find(p.state, s.row, s.col, true) is .Some(l) {
+                link = match target_of(l, p.folder) { .Some(.Address(a)) => .Some(a), .Some(.Path(f)) => .Some(f), .None => .Some(l.text.clone()) }
+            }
+            p.notices.push(.Menu { x, y, link })
+        }
+    }
+}
+
+fn Pane.load_preview(mut p: Pane, mut w: ui.Window) needs { ui.WindowHost, std.sys.Fs } {
+    let old = move p.preview
+    p.preview = match move old {
+        .Some(v) => {
+            if !v.tried {
+                v.tried = true
+                p.state.dirty = true
+                if path_of(v.address) is .Some(path) && load(path, MAX_SIDE) is .Some(l) {
+                    v.picture = .Some(Picture { image: w.upload_image(l.pixels.view_of(), l.w, l.h), width: l.width, height: l.height })
+                }
+            }
+            .Some(move v)
+        }
+        .None => .None
+    }
+}

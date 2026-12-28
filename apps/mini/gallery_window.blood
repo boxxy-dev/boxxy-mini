@@ -1,0 +1,30 @@
+/// The window of the gallery.
+namespace bx.mini
+
+priv struct GalleryState { gallery: Gallery }
+
+/// Opens the gallery at a page, or writes a picture of it to `snap`. Returns the exit code.
+priv fn run_gallery(place: bx.core.Place, page: Page, theme: bx.theme.Theme, snap: Option<str>) -> u8 needs { std.sys.Stdio, ui.WindowHost, ui.ChromeHost } {
+    ui.set_app_id(place.app_id)
+    ui.blend_in_srgb(true)
+    if snap is .Some(path) { ui.snapshot(path, SNAP_FRAMES) }
+    let first = ui.Cmds.new<GalleryMsg>()
+    let state = GalleryState { gallery: Gallery.new(page, theme, mut first) }
+    let r = ui.app.Runner.open<ui.app.Main, GalleryMsg>()
+    load_fonts(mut r)
+    while r.next(mut state,
+        |s, mut sh| sh.window_with(ui.app.MAIN, "Boxxy Mini", window_spec(s.gallery.theme.dark, WIDTH, HEIGHT)),
+        |_w, s, mut v| v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(bx.kit.paint(s.gallery.kit.tokens.window)) }) }) { mut v =>
+            v.scope("all", |move m: GalleryMsg| -> GalleryMsg { move m }) { mut v => s.gallery.draw(mut v) }
+        },
+        |mut s, move msg, mut cmds| s.gallery.update(move msg, mut cmds)) {
+        let .Some(info) = r.window(ui.app.MAIN) else { continue }
+        if state.gallery.stale || state.gallery.scale != info.scale {
+            let _ = r.with_window(ui.app.MAIN, |mut w| state.gallery.load(mut w, info.scale))
+            r.invalidate_all()
+        }
+    }
+    let opened = r.open_error_count() == 0
+    r.close()
+    report(opened)
+}

@@ -1,0 +1,249 @@
+/// Tabs in the user's hand, and tabs that go from one window to another. The app knows the other
+/// windows and carries the tab over. Its shell keeps running in `Runs`.
+namespace bx.shell
+
+/// The left button on a tab. It drags the tab once it moves.
+@derive(Copy)
+struct Press {
+    id: u64
+    /// Where in the tab the pointer is, and where in the window it was pressed and is now.
+    grab: f32
+    from: (f32, f32)
+    now: (f32, f32)
+    hold: Hold = .Window
+    /// Held away from the header bar, so its place there is closed. The only tab of a window keeps it.
+    torn: bool = false
+    /// Over another window or none, so there is nothing to draw here.
+    away: bool = false
+}
+
+/// Who follows the pointer while a tab is dragged.
+@derive(Copy, std.Eq)
+enum Hold {
+    Window
+    /// The app was asked to let the desktop do it.
+    Asked
+    Desktop
+    /// The desktop can't. Other windows then don't take the tab.
+    WindowOnly
+}
+
+/// A tab of another window that is held over this one.
+@derive(std.Eq)
+pub struct Guest {
+    tab: Tab
+    name: bx.procs.Name
+    grab: f32
+    x: f32 = 0.0
+    y: f32 = 0.0
+    /// The place that it would get. None away from the tabs, where it goes to the end.
+    slot: Option<u64> = .None
+}
+
+/// A tab on its way to another window, with its terminals.
+pub struct Moving { tab: Tab, live: Vec<Live> }
+
+/// How far the pointer moves before it drags a tab or a pane.
+const SLACK: f32 = 5.0
+/// How far below the header bar a tab leaves it.
+const TEAR_OFF: f32 = 32.0
+
+/// How many places the header bar has for tabs.
+fn Frame.places<E>(f: Frame<E>) -> u64 {
+    let n = f.tabs.items.len()
+    if f.torn_at() is .Some(_) { n -= 1 }
+    if f.guest is .Some(g) && g.slot is .Some(_) { n += 1 }
+    n
+}
+
+/// The place in the header bar of the tab `at`.
+fn Frame.place_of<E>(f: Frame<E>, at: u64) -> u64 {
+    let place = at
+    if f.torn_at() is .Some(t) && t < at { place -= 1 }
+    if f.guest is .Some(g) && g.slot is .Some(slot) && slot <= at { place += 1 }
+    place
+}
+
+/// The tab whose place is closed.
+fn Frame.torn_at<E>(f: Frame<E>) -> Option<u64> { if f.press is .Some(p) && p.torn { f.tabs.position(p.id) } else { .None } }
+
+/// Returns whether the keyboard goes back to the terminal: not while a button is down, so that Escape
+/// reaches the tab.
+fn Frame.on_tab<E>(mut f: Frame<E>, id: u64, move i: ui.InputEvent) -> bool {
+    let (x, y) = (i.rect.x + i.x, i.rect.y + i.y)
+    // The desktop took the pointer, which looks like a release here.
+    if f.press is .Some(p) && p.hold == .Desktop { return false }
+    match i.kind {
+        .Down { button, clicks } => {
+            if button is .Middle {
+                f.request_close(.Tab(id))
+                return true
+            }
+            if button is .Right {
+                f.open_menu(id)
+                return true
+            }
+            if f.tabs.position(id) is .Some(at) { let _ = f.tabs.select(at) }
+            f.reveal()
+            if clicks == 2 {
+                f.asks.push(.Maximize)
+                return true
+            }
+            f.press = .Some(Press { id, grab: i.x, from: (x, y), now: (x, y) })
+        }
+        .Move => f.drag(x, y)
+        .Key { key: .Escape, .. } | .Cancel => {
+            f.put_back()
+            return true
+        }
+        .Up { .. } => {
+            f.let_go()
+            return true
+        }
+        _ => {}
+    }
+    false
+}
+
+/// Takes the tab in the user's hand to the pointer.
+fn Frame.drag<E>(mut f: Frame<E>, x: f32, y: f32) {
+    let .Some(p) = f.press else { return }
+    p.now = (x, y)
+    p.away = false
+    if f.tabs.drag is .None {
+        if std.num.max<f32>((x - p.from.0).abs(), (y - p.from.1).abs()) < SLACK {
+            f.press = .Some(p)
+            return
+        }
+        f.tabs.start_drag(p.id)
+    }
+    let l = layout(f)
+    let is_out = y > l.header + TEAR_OFF || y < 0.0 || x < 0.0 || x > f.width
+    if is_out && p.hold == .Window {
+        p.hold = .Asked
+        f.asks.push(.Drag)
+    }
+    let was_torn = p.torn
+    p.torn = is_out && f.tabs.items.len() > 1
+    f.press = .Some(p)
+    if was_torn != p.torn {
+        f.scroll = f.fit_scroll(f.scroll)
+        l = layout(f)
+    }
+    if !is_out && f.tabs.drag_to(slot_at(x - p.grab - l.strip + f.scroll, l.tab, f.tabs.items.len(), l.gap)) { f.reveal() }
+}
+
+/// Lets go of the tab where it is.
+priv fn Frame.let_go<E>(mut f: Frame<E>) {
+    let held = f.press
+    f.press = .None
+    f.tabs.end_drag(false)
+    if held is .Some(p) && p.torn { f.asks.push(.MoveOut(p.id)) }
+    f.reveal()
+}
+
+/// Brings the tab back to where it was.
+priv fn Frame.put_back<E>(mut f: Frame<E>) {
+    f.press = .None
+    f.tabs.end_drag(true)
+    f.reveal()
+}
+
+/// The answer to `Ask.Drag`. From now on the app tells with `follow` where the tab is.
+pub fn Frame.lift<E>(mut f: Frame<E>, by_desktop: bool) {
+    if f.press is .Some(p) { f.press = .Some(Press { hold: if by_desktop { .Desktop } else { .WindowOnly }, ..p }) }
+}
+
+/// Where the tab is that the desktop carries for this window, or how that ended. A tab that another
+/// window took has left before. Returns whether to draw again.
+pub fn Frame.follow<E>(mut f: Frame<E>, d: ui.WindowDrag) -> bool {
+    let .Some(p) = f.press else { return false }
+    match d.phase {
+        .Active => {
+            if d.at is .Some(at) {
+                if at == p.now && !p.away { return false }
+                f.drag(at.0, at.1)
+                return true
+            }
+            if p.away { return false }
+            f.press = .Some(Press { away: true, torn: f.tabs.items.len() > 1, ..p })
+            f.scroll = f.fit_scroll(f.scroll)
+        }
+        .Dropped => f.let_go()
+        .Outside => {
+            f.press = .Some(Press { torn: f.tabs.items.len() > 1, ..p })
+            f.let_go()
+        }
+        .Cancelled | .None => f.put_back()
+    }
+    true
+}
+
+/// The tab in the user's hand, for the window that it is held over.
+pub fn Frame.carried<E>(f: Frame<E>) -> Option<Guest> {
+    let p = f.press?
+    let at = f.tabs.position(p.id)?
+    .Some(Guest { tab: f.tabs.items[at].clone(), name: f.names()[at].clone(), grab: p.grab })
+}
+
+/// Shows a tab of another window at `x` and `y`, and makes room for it among the tabs. None takes it
+/// away. Returns whether to draw again.
+pub fn Frame.host<E>(mut f: Frame<E>, guest: Option<Guest>, x: f32 = 0.0, y: f32 = 0.0) -> bool {
+    let next: Option<Guest> = .None
+    if guest is .Some(g) {
+        let l = layout(f)
+        let n = f.tabs.items.len()
+        let slot: Option<u64> = .None
+        if l.header > 0.0 && !f.overview.open && y >= 0.0 && y <= l.header && x >= l.strip && x <= l.strip + l.room {
+            let tab = tab_width(l.room, n + 1, l.gap)
+            slot = .Some(slot_at(x - std.num.min<f32>(g.grab, tab) - l.strip + f.scroll, tab, n + 1, l.gap))
+        }
+        next = .Some(Guest { x, y, slot, ..g.clone() })
+    }
+    if next == f.guest { return false }
+    f.guest = next
+    f.scroll = f.fit_scroll(f.scroll)
+    true
+}
+
+/// The id of the tab in the user's hand.
+pub fn Frame.held_tab<E>(f: Frame<E>) -> Option<u64> { if f.press is .Some(p) { .Some(p.id) } else { .None } }
+
+/// Takes a tab out with all that runs in it. The window may have no tab left then. Before the tab goes
+/// into another window, call `Moving.unload`.
+pub fn Frame.take_tab<E>(mut f: Frame<E>, id: u64) -> Option<Moving> {
+    let at = f.tabs.position(id)?
+    let tab = f.tabs.items[at].clone()
+    f.drop_tab(id)
+    let live: Vec<Live> = []
+    for pane in tab.panes.panes() {
+        f.forget_pane(pane)
+        if f.at(pane) is .Some(i) && move (try f.live.remove(i)) is .Ok(l) {
+            l.pane.focus(false, f.now)
+            live.push(move l)
+        }
+    }
+    f.forget_question()
+    f.arrange()
+    f.reveal()
+    .Some(Moving { tab, live: move live })
+}
+
+/// Puts in a tab from another window where its guest was held, or else at the end, and shows it.
+pub fn Frame.put_tab<E>(mut f: Frame<E>, move m: Moving) -> u64 {
+    let slot = f.tabs.items.len()
+    if f.guest is .Some(g) && g.slot is .Some(s) { slot = s }
+    f.guest = .None
+    f.close_overview()
+    let Moving { tab, live } = move m
+    let id = f.tabs.insert(slot, tab)
+    for l in move live {
+        l.pane.set_faces(f.faces)
+        l.pane.set_zoom(f.kit.zoom)
+        l.pane.configure(f.options())
+        f.live.push(move l)
+    }
+    f.arrange()
+    f.reveal()
+    id
+}

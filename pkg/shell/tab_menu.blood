@@ -1,0 +1,72 @@
+/// Draws the menu of a tab: closing it, its title and its color.
+namespace bx.shell
+
+priv const SWATCH: f32 = 36.0
+priv const CIRCLE: f32 = 28.0
+priv const SWATCHES: u64 = 6
+priv const SPACE: f32 = 8.0
+priv const SIDE: f32 = 4.0
+priv const INNER: f32 = 256.0
+
+fn Frame.menu_view<E, M: std.Clone + std.Storable>(f: Frame<E>, l: Layout, mut v: ui.View<Event<M>>) {
+    let .Some(at) = f.menu_at() else { return }
+    let width = INNER + 2.0 * (SIDE + 6.0 + f.kit.outline_of(.Popup))
+    let place = ui.Float { dx: f.tab_left(l, at) + (l.tab - width) * 0.5, dy: (HEADER + TAB_HEIGHT) * 0.5 + 4.0 }
+    if f.overview.open {
+        let .Some((g, x, y)) = f.card_of(f.tabs.items[at].id) else { return }
+        place = ui.Float { dx: x + (g.card.w - width) * 0.5, dy: y + g.border + CARD_HEADER + 4.0 }
+    }
+    f.kit.menu(mut v, "menu", place, width, .Menu(.Close)) { mut v => f.menu_items(mut v) }
+}
+
+/// The tab whose menu is open.
+priv fn Frame.menu_at<E>(f: Frame<E>) -> Option<u64> { if f.menu is .Some(m) { f.tabs.position(m.id) } else { .None } }
+
+priv fn Frame.menu_items<E, M: std.Clone + std.Storable>(f: Frame<E>, mut v: ui.View<Event<M>>) {
+    let .Some(at) = f.menu_at() else { return }
+    let .Some(m) = f.menu else { return }
+    v.key(.Enter, ui.Mods {}, .Menu(.Rename))
+    f.kit.menu_item(mut v, "close", bx.kit.MenuItem { label: "Close Tab" }, .Menu(.CloseTab))
+    f.kit.menu_item(mut v, "others", bx.kit.MenuItem { label: "Close Other Tabs", disabled: f.tabs.items.len() < 2 }, .Menu(.CloseOthers))
+    f.kit.menu_item(mut v, "move", bx.kit.MenuItem { label: "Move to New Window", disabled: f.tabs.items.len() < 2 }, .Menu(.MoveOut))
+    v.row("title", ui.Box { gap: 4.0, align: .Center, pad: ui.Insets { left: SIDE, top: 4.0, right: SIDE, bottom: 0.0 } }) { mut v =>
+        f.kit.field(mut v, "field", bx.kit.Field { hint: "Set Title", below: f.kit.tokens.popover }, m.title, |move e| -> Event<M> { .Menu(.Title(move e)) })
+        if !m.title.text.value.is_empty() || f.tabs.items[at].custom is .Some(_) { f.kit.row_action(mut v, "clear", .EditClear, "Clear Title", false, .Menu(.ClearTitle)) }
+    }
+    f.kit.menu_line(mut v, "line")
+    v.col("colors", ui.Box { gap: 4.0, pad: ui.Insets.xy(SIDE, 2.0) }) { mut v =>
+        for line in 0..2 {
+            v.row_ix(line, ui.Box { gap: SPACE }) { mut v => for i in line * SWATCHES..std.num.min((line + 1) * SWATCHES, TAGS.len + 2) { f.swatch(i, f.tabs.items[at].color, m.picking, mut v) } }
+        }
+    }
+    if m.picking {
+        v.col("picker", ui.Box { gap: 10.0, pad: ui.Insets.xy(SIDE + (INNER - bx.kit.PICKER.w) * 0.5, 6.0) }) { mut v =>
+            f.kit.text(mut v, "caption", "Custom Tab Color", bx.theme.CAPTION, f.kit.tokens.popover_text)
+            f.kit.color_fields(mut v, m.color, [], |move e| -> Event<M> { .Menu(.Pick(move e)) })
+        }
+    }
+}
+
+/// No color, the tags, and the button for any other color.
+priv fn Frame.swatch<E, M>(f: Frame<E>, i: u64, now: Option<TabColor>, picking: bool, mut v: ui.View<Event<M>>) {
+    let k = f.kit
+    let t = k.tokens
+    let own: Option<TabColor> = if now is .Some(.Custom(_)) { now } else { .None }
+    let is_custom = i == TAGS.len + 1
+    let color: Option<TabColor> = if i == 0 { .None } else if is_custom { own } else { .Some(TAGS[i - 1]) }
+    let is_chosen = if is_custom { own is .Some(_) || picking } else { color == now }
+    let name = if i == 0 { "No Color" } else if is_custom { "Custom Color" } else if color is .Some(c) { c.name() } else { "" }
+    let ring = ui.Style {
+        corners: .Circle, border_w: 2.0, border: .Some(if is_chosen { bx.kit.paint(t.popover_text) } else { ui.Color.clear() })
+        hover_border: .Some(bx.kit.paint(t.popover_text.alpha(if is_chosen { 1.0 } else { 0.5 }))), focus_for: v.scope_id().index(i)
+    }
+    v.row_ix(i, ui.Box { align: .Center, justify: .Center, style: v.style(ring), ..ui.Box.fixed(SWATCH, SWATCH) }) { mut v =>
+        let back = if color is .Some(c) { c.rgb().color() } else { t.popover_text.alpha(0.12) }
+        let look = ui.Style { corners: .Circle, ..bx.kit.edged(fill(back), t.border, bx.theme.Edge { top: t.ink, bottom: t.ink }) }
+        v.row("circle", ui.Box { align: .Center, justify: .Center, style: v.style(look), ..ui.Box.fixed(CIRCLE, CIRCLE) }) { mut v =>
+            if color is .None { k.icon(mut v, "icon", bx.icons.Want { icon: if is_custom { .Plus } else { .CrossSmall }, size: 16.0 }, t.popover_text) }
+        }
+    }
+    v.on_click(.Menu(if is_custom { .Custom } else { .Paint(color) }))
+    v.describe_click_label(name)
+}

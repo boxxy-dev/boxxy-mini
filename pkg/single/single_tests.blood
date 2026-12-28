@@ -1,0 +1,56 @@
+namespace bx.single
+
+test "the first copy keeps the folder until it ends" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("single")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // Left behind by a crash.
+        std.sys.write_text("${dir.path()}/launch.sock", "")?
+        let door = enter(dir.path(), "launch", "")
+        let hears = door.fds().len() == 1 && door.take().is_empty()
+        // Another name is another program.
+        let second = enter(dir.path(), "other", "")
+        let is_other = second.fds().len() == 1
+        second.close()
+        door.close()
+        assert hears && is_other && !std.sys.Fs.exists("${dir.path()}/launch.sock")?
+        let third = enter(dir.path(), "launch", "")
+        let is_free = third.fds().len() == 1
+        third.close()
+        assert is_free
+    }
+}
+
+test "a folder that isn't there leaves the copy alone" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.os.Libc } {
+        let door = enter("/nowhere/at/all", "launch", "x")
+        let is_deaf = door.fds().is_empty() && !door.is_told()
+        door.close()
+        assert is_deaf
+    }
+}
+
+test "messages arrive whole and in order, also from two copies at once" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("single")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let door = enter(dir.path(), "launch", "")
+        let path = "${dir.path()}/launch.sock"
+        let a = std.os.unix_connect(path) catch { _ => { door.close(); assert false; return } }
+        let b = std.os.unix_connect(path) catch { _ => { door.close(); std.os.close_quiet(move a); assert false; return } }
+        let _ = try std.os.send_all(b, "two")
+        let _ = try std.os.shutdown_write(b)
+        let _ = try std.os.send_all(a, "on")
+        // The first one isn't done.
+        let early = door.take()
+        let _ = try std.os.send_all(a, "é")
+        let _ = try std.os.shutdown_write(a)
+        let all = door.take()
+        let said = [0u8; 4]
+        let n = std.os.recv(a, mut said) ?? 0
+        std.os.close_quiet(move a)
+        std.os.close_quiet(move b)
+        door.close()
+        assert early.is_empty() && std.text.join(all, "|") == "oné|two" && n == 1 && said[0] == '+'
+    }
+}

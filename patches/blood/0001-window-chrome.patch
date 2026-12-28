@@ -1,0 +1,1270 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Boxxy Mini <boxxy@localhost>
+Date: Sat, 26 Dec 2026 19:48:14 +0200
+Subject: [PATCH] ui.linux: own title bar, see-through windows and desktop blur
+ on Wayland
+
+---
+ pkg/ui/examples/titlebar.blood                |  83 +++++
+ pkg/ui/linux/protocols_linux.c                |   2 +
+ pkg/ui/linux/shell_linux.c                    |   3 +-
+ pkg/ui/linux/shell_linux.h                    |  19 ++
+ ...ext-background-effect-v1-client-protocol.h | 321 ++++++++++++++++++
+ .../ext-background-effect-v1-protocol.c       |  80 +++++
+ pkg/ui/linux/wayland_linux.c                  | 233 ++++++++++++-
+ pkg/ui/linux/wayland_stubs.c                  |   9 +
+ pkg/ui/linux_shell_tests.blood                | 139 ++++++++
+ pkg/ui/window/chrome.blood                    |  81 +++++
+ pkg/ui/window/chrome_tests.blood              |  19 ++
+ 11 files changed, 976 insertions(+), 13 deletions(-)
+ create mode 100644 pkg/ui/examples/titlebar.blood
+ create mode 100644 pkg/ui/linux/third_party/ext-background-effect-v1-client-protocol.h
+ create mode 100644 pkg/ui/linux/third_party/ext-background-effect-v1-protocol.c
+ create mode 100644 pkg/ui/window/chrome.blood
+ create mode 100644 pkg/ui/window/chrome_tests.blood
+
+diff --git a/pkg/ui/examples/titlebar.blood b/pkg/ui/examples/titlebar.blood
+new file mode 100644
+index 0000000..31fd268
+--- /dev/null
++++ b/pkg/ui/examples/titlebar.blood
+@@ -0,0 +1,83 @@
++/// A window that draws its own title bar on Wayland (`ui.titlebar.main`): drag to move, double-click
++/// to maximize, drag the borders to resize, and the desktop blurred behind it where possible.
++namespace ui.titlebar
++
++@derive(Copy, Eq) enum Msg { Move, Minimize, Maximize, Close, Count }
++@derive(Copy) struct State {
++    chrome: ui.ChromeState = ui.ChromeState {}
++    ask: Msg = .Count
++    count: u64 = 0
++}
++
++fn draw(s: State, mut v: ui.View<Msg>) {
++    let t = ui.Theme.dark()
++    let bg = if s.chrome.blurred { ui.Color.srgb(24, 24, 30, 0.55) } else { t.bg }
++    let square = s.chrome.maximized || s.chrome.fullscreen || s.chrome.tiled || !s.chrome.transparent
++    let root = v.style(ui.Style { bg: .Some(bg), radius: if square { 0.0 } else { 14.0 }, clip_children: true })
++    let bar = v.style(ui.Style { bg: .Some(ui.Color.srgb(255, 255, 255, 0.06)), pad: ui.Insets.all(8.0) })
++    let title = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) })
++    let small = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }
++    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
++        if s.chrome.own_titlebar && !s.chrome.fullscreen {
++            v.row("bar", ui.Box { h: .Fixed(46.0), gap: 8.0, align: .Center, style: bar }) { mut v =>
++                v.text("title", "Drag me", title)
++                v.space()
++                ui.kit.button(mut v, "min", "Minimize", small, .Dark, .Minimize)
++                ui.kit.button(mut v, "max", if s.chrome.maximized { "Restore" } else { "Maximize" }, small, .Dark, .Maximize)
++                ui.kit.button(mut v, "close", "Close", small, .Dark, .Close)
++            }
++            v.on_input(|move e| match e.kind {
++                .Down { button: .Left, clicks } => if clicks == 2 { .Send(.Maximize) } else { .Send(.Move) }
++                _ => .Pass
++            })
++        }
++        v.col("body", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.all(24.0) }) { mut v =>
++            v.text("state", "maximized ${s.chrome.maximized}  tiled ${s.chrome.tiled}  blurred ${s.chrome.blurred}", ui.StyleId.none())
++            ui.kit.button(mut v, "count", "Clicked ${s.count}", small, .Dark, .Count)
++        }
++    }
++}
++
++fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
++    match msg {
++        .Close => cmds.quit()
++        .Count => s.count += 1
++        _ => s.ask = msg
++    }
++    move cmds
++}
++
++pub fn main() -> u8 {
++    provide { ui.WindowHost, ui.ChromeHost } {
++        ui.window_chrome(ui.WindowChrome { own_titlebar: true, blur: true, corner_radius: 14 })
++        let sh = ui.Window.open(640.0, 400.0, "Title bar", .Dark, ui.SurfaceMode.Standard {})
++        if !sh.is_open() { return 2 }
++        defer sh.close()
++        let win = sh.host_handle()
++        let w = ui.Scene.new<Msg>(640.0, 400.0)
++        let text = ui.OutlineText {}
++        let ev = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
++        let s = State {}
++        let open = true
++        while open {
++            match s.ask {
++                .Move => { let _ = ui.begin_window_move(win) }
++                .Minimize => { let _ = ui.minimize_window(win) }
++                .Maximize => { let _ = ui.toggle_maximized(win) }
++                _ => {}
++            }
++            s.ask = .Count
++            // Resizing alone does not draw again, so the view would show the old state.
++            let chrome = ui.chrome_state(win)
++            if chrome != s.chrome {
++                s.chrome = chrome
++                w.invalidate()
++            }
++            let kind = w.step_host_with(s, mut sh, draw)
++            if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present(mut w, kind, w.wants_frame()) }
++            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, 16)
++            open = sh.poll_inputs_with(16, mut into, mut w, mut s, text, draw, on)
++        }
++    }
++    0
++}
+diff --git a/pkg/ui/linux/protocols_linux.c b/pkg/ui/linux/protocols_linux.c
+index dc442da..c603fa7 100644
+--- a/pkg/ui/linux/protocols_linux.c
++++ b/pkg/ui/linux/protocols_linux.c
+@@ -9,6 +9,8 @@ UI_LINUX_DEP_LIB("wayland-client");
+ #include "third_party/xdg-decoration-unstable-v1-protocol.c"
+ #undef WL_PRIVATE
+ #include "third_party/cursor-shape-v1-protocol.c"
++#undef WL_PRIVATE
++#include "third_party/ext-background-effect-v1-protocol.c"
+ // Only get_pointer is used. Let real tablet-v2 bindings override this unused request type.
+ WL_PRIVATE __attribute__((weak)) const struct wl_interface zwp_tablet_tool_v2_interface = {
+     .name = "zwp_tablet_tool_v2", .version = 1,
+diff --git a/pkg/ui/linux/shell_linux.c b/pkg/ui/linux/shell_linux.c
+index cc4cc5b..23c677a 100644
+--- a/pkg/ui/linux/shell_linux.c
++++ b/pkg/ui/linux/shell_linux.c
+@@ -1009,6 +1009,7 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
+     s->ignores_mouse = (kind & UI_WINDOW_IGNORES_MOUSE) != 0;
+     s->activating = (kind & UI_WINDOW_ACTIVATING) != 0 && !s->no_key;
+     s->theme_light = (kind & UI_WINDOW_LIGHT) != 0uLL;
++    if (!s->is_panel) apply_staged_chrome(s);
+     if ((kind & UI_WINDOW_HEADLESS_DAEMON) != 0) {
+         s->headless_daemon = true;
+         s->custom_headless = true;
+@@ -1079,7 +1080,7 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
+         destroy_shell(s, false);
+         return 0uLL;
+     }
+-    if (s->is_panel && (s->kind == UI_SURFACE_WAYLAND || s->x11_argb_colormap)) {
++    if ((s->is_panel || s->transparent) && (s->kind == UI_SURFACE_WAYLAND || s->x11_argb_colormap)) {
+         ui_gpu_enable_transparency(s->gpu);
+     }
+     ui_gpu_set_theme(s->gpu, s->theme_light);
+diff --git a/pkg/ui/linux/shell_linux.h b/pkg/ui/linux/shell_linux.h
+index 9d5ceaf..be54954 100644
+--- a/pkg/ui/linux/shell_linux.h
++++ b/pkg/ui/linux/shell_linux.h
+@@ -11,6 +11,7 @@
+ #include "third_party/xdg-shell-client-protocol.h"
+ #include "third_party/xdg-decoration-unstable-v1-client-protocol.h"
+ #include "third_party/cursor-shape-v1-client-protocol.h"
++#include "third_party/ext-background-effect-v1-client-protocol.h"
+ #if UI_LINUX_HAS_TEXT_INPUT
+ #include "third_party/text-input-unstable-v3-client-protocol.h"
+ #endif
+@@ -109,6 +110,10 @@ typedef struct LinuxShell {
+     bool          no_key;
+     bool          ignores_mouse;
+     bool          activating;
++    // ui.WindowChrome: the app draws its own title bar, see-through pixels, blur behind them.
++    bool          own_titlebar;
++    bool          transparent;
++    bool          want_blur;
+     uint64_t      next_tick_ns;
+     char          title[256];
+ 
+@@ -146,6 +151,16 @@ typedef struct LinuxShell {
+     uint32_t              ptr_serial;
+     bool                  ptr_inside;
+     uint8_t               ptr_buttons; // bit 0 left, bit 1 right, bit 2 middle
++    uint32_t              press_serial;
++    double                press_x, press_y;
++    bool                  move_armed;   // the press becomes a window move once the pointer travels
++    bool                  press_eaten;  // the app never saw this press, so it gets no release
++    uint32_t              edge;         // XDG_TOPLEVEL_RESIZE_EDGE_* under the pointer
++    struct ext_background_effect_manager_v1 *blur_mgr;
++    struct ext_background_effect_surface_v1 *blur;
++    bool                  can_blur;
++    uint32_t              corner_pt;             // blur stays inside corners the app rounds by this much
++    uint32_t              blur_w, blur_h, blur_r; // the region last asked for, in surface units
+     struct wl_output     *wl_out[MAX_OUTPUTS];
+     int32_t               out_x[MAX_OUTPUTS];
+     int32_t               out_y[MAX_OUTPUTS];
+@@ -178,6 +193,8 @@ typedef struct LinuxShell {
+     int32_t               pending_w, pending_h;
+     bool                  pending_full;
+     bool                  acked_full; // the last acked configure was fullscreen
++    bool                  pending_max, acked_max;
++    uint32_t              pending_tiled, acked_tiled; // XDG_TOPLEVEL_RESIZE_EDGE_* bits
+     double                ptr_x, ptr_y;
+     bool                  axis_fine;
+ 
+@@ -340,6 +357,8 @@ UI_LINUX_INTERNAL bool     wayland_frame_ready(LinuxShell *s);
+ UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s);
+ UI_LINUX_INTERNAL void     wayland_clear_remap_backoff(LinuxShell *s);
+ UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s);
++UI_LINUX_INTERNAL uint64_t wayland_chrome_request(LinuxShell *s, uint64_t request);
++UI_LINUX_INTERNAL uint64_t wayland_chrome_state(const LinuxShell *s);
+ UI_LINUX_INTERNAL void     wayland_set_title(LinuxShell *s);
+ UI_LINUX_INTERNAL uint64_t wayland_set_cursor(LinuxShell *s, uint32_t kind);
+ UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMetrics *out);
+diff --git a/pkg/ui/linux/third_party/ext-background-effect-v1-client-protocol.h b/pkg/ui/linux/third_party/ext-background-effect-v1-client-protocol.h
+new file mode 100644
+index 0000000..3ade5b1
+--- /dev/null
++++ b/pkg/ui/linux/third_party/ext-background-effect-v1-client-protocol.h
+@@ -0,0 +1,321 @@
++/* Generated by wayland-scanner 1.26.0 */
++
++#ifndef EXT_BACKGROUND_EFFECT_V1_CLIENT_PROTOCOL_H
++#define EXT_BACKGROUND_EFFECT_V1_CLIENT_PROTOCOL_H
++
++#include <stdint.h>
++#include <stddef.h>
++#include "wayland-client.h"
++
++#ifdef  __cplusplus
++extern "C" {
++#endif
++
++/**
++ * @page page_ext_background_effect_v1 The ext_background_effect_v1 protocol
++ * @section page_ifaces_ext_background_effect_v1 Interfaces
++ * - @subpage page_iface_ext_background_effect_manager_v1 - background effect factory
++ * - @subpage page_iface_ext_background_effect_surface_v1 - background effects for a surface
++ * @section page_copyright_ext_background_effect_v1 Copyright
++ * <pre>
++ *
++ * Copyright (C) 2015 Martin Gräßlin
++ * Copyright (C) 2015 Marco Martin
++ * Copyright (C) 2020 Vlad Zahorodnii
++ * Copyright (C) 2024 Xaver Hugl
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a
++ * copy of this software and associated documentation files (the "Software"),
++ * to deal in the Software without restriction, including without limitation
++ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
++ * and/or sell copies of the Software, and to permit persons to whom the
++ * Software is furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice (including the next
++ * paragraph) shall be included in all copies or substantial portions of the
++ * Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++ * DEALINGS IN THE SOFTWARE.
++ * </pre>
++ */
++struct ext_background_effect_manager_v1;
++struct ext_background_effect_surface_v1;
++struct wl_region;
++struct wl_surface;
++
++#ifndef EXT_BACKGROUND_EFFECT_MANAGER_V1_INTERFACE
++#define EXT_BACKGROUND_EFFECT_MANAGER_V1_INTERFACE
++/**
++ * @page page_iface_ext_background_effect_manager_v1 ext_background_effect_manager_v1
++ * @section page_iface_ext_background_effect_manager_v1_desc Description
++ *
++ * This protocol provides a way to improve visuals of translucent surfaces
++ * by applying effects like blur to the background behind them.
++ *
++ * The capabilities are send when the global is bound, and every time they
++ * change. Note that when the capability goes away, the corresponding effect
++ * is no longer applied by the compositor, even if it was set before.
++ *
++ * Warning! The protocol described in this file is currently in the testing
++ * phase. Backward compatible changes may be added together with the
++ * corresponding interface version bump. Backward incompatible changes can
++ * only be done by creating a new major version of the extension.
++ * @section page_iface_ext_background_effect_manager_v1_api API
++ * See @ref iface_ext_background_effect_manager_v1.
++ */
++/**
++ * @defgroup iface_ext_background_effect_manager_v1 The ext_background_effect_manager_v1 interface
++ *
++ * This protocol provides a way to improve visuals of translucent surfaces
++ * by applying effects like blur to the background behind them.
++ *
++ * The capabilities are send when the global is bound, and every time they
++ * change. Note that when the capability goes away, the corresponding effect
++ * is no longer applied by the compositor, even if it was set before.
++ *
++ * Warning! The protocol described in this file is currently in the testing
++ * phase. Backward compatible changes may be added together with the
++ * corresponding interface version bump. Backward incompatible changes can
++ * only be done by creating a new major version of the extension.
++ */
++extern const struct wl_interface ext_background_effect_manager_v1_interface;
++#endif
++#ifndef EXT_BACKGROUND_EFFECT_SURFACE_V1_INTERFACE
++#define EXT_BACKGROUND_EFFECT_SURFACE_V1_INTERFACE
++/**
++ * @page page_iface_ext_background_effect_surface_v1 ext_background_effect_surface_v1
++ * @section page_iface_ext_background_effect_surface_v1_desc Description
++ *
++ * The background effect object provides a way to specify a region behind
++ * a surface that should have background effects like blur applied.
++ *
++ * If the wl_surface associated with the ext_background_effect_surface_v1
++ * object has been destroyed, this object becomes inert.
++ * @section page_iface_ext_background_effect_surface_v1_api API
++ * See @ref iface_ext_background_effect_surface_v1.
++ */
++/**
++ * @defgroup iface_ext_background_effect_surface_v1 The ext_background_effect_surface_v1 interface
++ *
++ * The background effect object provides a way to specify a region behind
++ * a surface that should have background effects like blur applied.
++ *
++ * If the wl_surface associated with the ext_background_effect_surface_v1
++ * object has been destroyed, this object becomes inert.
++ */
++extern const struct wl_interface ext_background_effect_surface_v1_interface;
++#endif
++
++#ifndef EXT_BACKGROUND_EFFECT_MANAGER_V1_ERROR_ENUM
++#define EXT_BACKGROUND_EFFECT_MANAGER_V1_ERROR_ENUM
++enum ext_background_effect_manager_v1_error {
++	/**
++	 * the surface already has a background effect object
++	 */
++	EXT_BACKGROUND_EFFECT_MANAGER_V1_ERROR_BACKGROUND_EFFECT_EXISTS = 0,
++};
++#endif /* EXT_BACKGROUND_EFFECT_MANAGER_V1_ERROR_ENUM */
++
++#ifndef EXT_BACKGROUND_EFFECT_MANAGER_V1_CAPABILITY_ENUM
++#define EXT_BACKGROUND_EFFECT_MANAGER_V1_CAPABILITY_ENUM
++enum ext_background_effect_manager_v1_capability {
++	/**
++	 * the compositor supports applying blur
++	 */
++	EXT_BACKGROUND_EFFECT_MANAGER_V1_CAPABILITY_BLUR = 1,
++};
++#endif /* EXT_BACKGROUND_EFFECT_MANAGER_V1_CAPABILITY_ENUM */
++
++/**
++ * @ingroup iface_ext_background_effect_manager_v1
++ * @struct ext_background_effect_manager_v1_listener
++ */
++struct ext_background_effect_manager_v1_listener {
++	/**
++	 * capabilities of the compositor
++	 *
++	 * 
++	 */
++	void (*capabilities)(void *data,
++			     struct ext_background_effect_manager_v1 *ext_background_effect_manager_v1,
++			     uint32_t flags);
++};
++
++/**
++ * @ingroup iface_ext_background_effect_manager_v1
++ */
++static inline int
++ext_background_effect_manager_v1_add_listener(struct ext_background_effect_manager_v1 *ext_background_effect_manager_v1,
++					      const struct ext_background_effect_manager_v1_listener *listener, void *data)
++{
++	return wl_proxy_add_listener((struct wl_proxy *) ext_background_effect_manager_v1,
++				     (void (**)(void)) listener, data);
++}
++
++#define EXT_BACKGROUND_EFFECT_MANAGER_V1_DESTROY 0
++#define EXT_BACKGROUND_EFFECT_MANAGER_V1_GET_BACKGROUND_EFFECT 1
++
++/**
++ * @ingroup iface_ext_background_effect_manager_v1
++ */
++#define EXT_BACKGROUND_EFFECT_MANAGER_V1_CAPABILITIES_SINCE_VERSION 1
++
++/**
++ * @ingroup iface_ext_background_effect_manager_v1
++ */
++#define EXT_BACKGROUND_EFFECT_MANAGER_V1_DESTROY_SINCE_VERSION 1
++/**
++ * @ingroup iface_ext_background_effect_manager_v1
++ */
++#define EXT_BACKGROUND_EFFECT_MANAGER_V1_GET_BACKGROUND_EFFECT_SINCE_VERSION 1
++
++/** @ingroup iface_ext_background_effect_manager_v1 */
++static inline void
++ext_background_effect_manager_v1_set_user_data(struct ext_background_effect_manager_v1 *ext_background_effect_manager_v1, void *user_data)
++{
++	wl_proxy_set_user_data((struct wl_proxy *) ext_background_effect_manager_v1, user_data);
++}
++
++/** @ingroup iface_ext_background_effect_manager_v1 */
++static inline void *
++ext_background_effect_manager_v1_get_user_data(struct ext_background_effect_manager_v1 *ext_background_effect_manager_v1)
++{
++	return wl_proxy_get_user_data((struct wl_proxy *) ext_background_effect_manager_v1);
++}
++
++static inline uint32_t
++ext_background_effect_manager_v1_get_version(struct ext_background_effect_manager_v1 *ext_background_effect_manager_v1)
++{
++	return wl_proxy_get_version((struct wl_proxy *) ext_background_effect_manager_v1);
++}
++
++/**
++ * @ingroup iface_ext_background_effect_manager_v1
++ *
++ * Informs the server that the client will no longer be using this
++ * protocol object. Existing objects created by this object are not
++ * affected.
++ */
++static inline void
++ext_background_effect_manager_v1_destroy(struct ext_background_effect_manager_v1 *ext_background_effect_manager_v1)
++{
++	wl_proxy_marshal_flags((struct wl_proxy *) ext_background_effect_manager_v1,
++			 EXT_BACKGROUND_EFFECT_MANAGER_V1_DESTROY, NULL, wl_proxy_get_version((struct wl_proxy *) ext_background_effect_manager_v1), WL_MARSHAL_FLAG_DESTROY);
++}
++
++/**
++ * @ingroup iface_ext_background_effect_manager_v1
++ *
++ * Instantiate an interface extension for the given wl_surface to add
++ * effects like blur for the background behind it.
++ *
++ * If the given wl_surface already has a ext_background_effect_surface_v1
++ * object associated, the background_effect_exists protocol error will be
++ * raised.
++ */
++static inline struct ext_background_effect_surface_v1 *
++ext_background_effect_manager_v1_get_background_effect(struct ext_background_effect_manager_v1 *ext_background_effect_manager_v1, struct wl_surface *surface)
++{
++	struct wl_proxy *id;
++
++	id = wl_proxy_marshal_flags((struct wl_proxy *) ext_background_effect_manager_v1,
++			 EXT_BACKGROUND_EFFECT_MANAGER_V1_GET_BACKGROUND_EFFECT, &ext_background_effect_surface_v1_interface, wl_proxy_get_version((struct wl_proxy *) ext_background_effect_manager_v1), 0, NULL, surface);
++
++	return (struct ext_background_effect_surface_v1 *) id;
++}
++
++#ifndef EXT_BACKGROUND_EFFECT_SURFACE_V1_ERROR_ENUM
++#define EXT_BACKGROUND_EFFECT_SURFACE_V1_ERROR_ENUM
++enum ext_background_effect_surface_v1_error {
++	/**
++	 * the associated surface has been destroyed
++	 */
++	EXT_BACKGROUND_EFFECT_SURFACE_V1_ERROR_SURFACE_DESTROYED = 0,
++};
++#endif /* EXT_BACKGROUND_EFFECT_SURFACE_V1_ERROR_ENUM */
++
++#define EXT_BACKGROUND_EFFECT_SURFACE_V1_DESTROY 0
++#define EXT_BACKGROUND_EFFECT_SURFACE_V1_SET_BLUR_REGION 1
++
++
++/**
++ * @ingroup iface_ext_background_effect_surface_v1
++ */
++#define EXT_BACKGROUND_EFFECT_SURFACE_V1_DESTROY_SINCE_VERSION 1
++/**
++ * @ingroup iface_ext_background_effect_surface_v1
++ */
++#define EXT_BACKGROUND_EFFECT_SURFACE_V1_SET_BLUR_REGION_SINCE_VERSION 1
++
++/** @ingroup iface_ext_background_effect_surface_v1 */
++static inline void
++ext_background_effect_surface_v1_set_user_data(struct ext_background_effect_surface_v1 *ext_background_effect_surface_v1, void *user_data)
++{
++	wl_proxy_set_user_data((struct wl_proxy *) ext_background_effect_surface_v1, user_data);
++}
++
++/** @ingroup iface_ext_background_effect_surface_v1 */
++static inline void *
++ext_background_effect_surface_v1_get_user_data(struct ext_background_effect_surface_v1 *ext_background_effect_surface_v1)
++{
++	return wl_proxy_get_user_data((struct wl_proxy *) ext_background_effect_surface_v1);
++}
++
++static inline uint32_t
++ext_background_effect_surface_v1_get_version(struct ext_background_effect_surface_v1 *ext_background_effect_surface_v1)
++{
++	return wl_proxy_get_version((struct wl_proxy *) ext_background_effect_surface_v1);
++}
++
++/**
++ * @ingroup iface_ext_background_effect_surface_v1
++ *
++ * Informs the server that the client will no longer be using this protocol
++ * object. The effect regions will be removed on the next commit.
++ */
++static inline void
++ext_background_effect_surface_v1_destroy(struct ext_background_effect_surface_v1 *ext_background_effect_surface_v1)
++{
++	wl_proxy_marshal_flags((struct wl_proxy *) ext_background_effect_surface_v1,
++			 EXT_BACKGROUND_EFFECT_SURFACE_V1_DESTROY, NULL, wl_proxy_get_version((struct wl_proxy *) ext_background_effect_surface_v1), WL_MARSHAL_FLAG_DESTROY);
++}
++
++/**
++ * @ingroup iface_ext_background_effect_surface_v1
++ *
++ * This request sets the region of the surface that will have its
++ * background blurred.
++ *
++ * The blur region is specified in the surface-local coordinates, and
++ * clipped by the compositor to the surface size.
++ *
++ * The initial value for the blur region is empty. Setting the pending
++ * blur region has copy semantics, and the wl_region object can be
++ * destroyed immediately. A NULL wl_region removes the effect.
++ *
++ * The blur region is double-buffered state, and will be applied on
++ * the next wl_surface.commit.
++ *
++ * The blur algorithm is subject to compositor policies.
++ *
++ * If the associated surface has been destroyed, the surface_destroyed
++ * error will be raised.
++ */
++static inline void
++ext_background_effect_surface_v1_set_blur_region(struct ext_background_effect_surface_v1 *ext_background_effect_surface_v1, struct wl_region *region)
++{
++	wl_proxy_marshal_flags((struct wl_proxy *) ext_background_effect_surface_v1,
++			 EXT_BACKGROUND_EFFECT_SURFACE_V1_SET_BLUR_REGION, NULL, wl_proxy_get_version((struct wl_proxy *) ext_background_effect_surface_v1), 0, region);
++}
++
++#ifdef  __cplusplus
++}
++#endif
++
++#endif
+diff --git a/pkg/ui/linux/third_party/ext-background-effect-v1-protocol.c b/pkg/ui/linux/third_party/ext-background-effect-v1-protocol.c
+new file mode 100644
+index 0000000..4f4107c
+--- /dev/null
++++ b/pkg/ui/linux/third_party/ext-background-effect-v1-protocol.c
+@@ -0,0 +1,80 @@
++/* Generated by wayland-scanner 1.26.0 */
++
++/*
++ * Copyright (C) 2015 Martin Gräßlin
++ * Copyright (C) 2015 Marco Martin
++ * Copyright (C) 2020 Vlad Zahorodnii
++ * Copyright (C) 2024 Xaver Hugl
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a
++ * copy of this software and associated documentation files (the "Software"),
++ * to deal in the Software without restriction, including without limitation
++ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
++ * and/or sell copies of the Software, and to permit persons to whom the
++ * Software is furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice (including the next
++ * paragraph) shall be included in all copies or substantial portions of the
++ * Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++ * DEALINGS IN THE SOFTWARE.
++ */
++
++#include <stdbool.h>
++#include <stdlib.h>
++#include <stdint.h>
++#include "wayland-util.h"
++
++#ifndef __has_attribute
++# define __has_attribute(x) 0  /* Compatibility with non-clang compilers. */
++#endif
++
++#if (__has_attribute(visibility) || defined(__GNUC__) && __GNUC__ >= 4)
++#define WL_PRIVATE __attribute__ ((visibility("hidden")))
++#else
++#define WL_PRIVATE
++#endif
++
++extern const struct wl_interface ext_background_effect_surface_v1_interface;
++extern const struct wl_interface wl_region_interface;
++extern const struct wl_interface wl_surface_interface;
++
++static const struct wl_interface *ext_background_effect_v1_types[] = {
++	NULL,
++	&ext_background_effect_surface_v1_interface,
++	&wl_surface_interface,
++	&wl_region_interface,
++};
++
++static const struct wl_message ext_background_effect_manager_v1_requests[] = {
++	{ "destroy", "", ext_background_effect_v1_types + 0 },
++	{ "get_background_effect", "no", ext_background_effect_v1_types + 1 },
++};
++
++static const struct wl_message ext_background_effect_manager_v1_events[] = {
++	{ "capabilities", "u", ext_background_effect_v1_types + 0 },
++};
++
++WL_PRIVATE const struct wl_interface ext_background_effect_manager_v1_interface = {
++	"ext_background_effect_manager_v1", 1,
++	2, ext_background_effect_manager_v1_requests,
++	1, ext_background_effect_manager_v1_events,
++};
++
++static const struct wl_message ext_background_effect_surface_v1_requests[] = {
++	{ "destroy", "", ext_background_effect_v1_types + 0 },
++	{ "set_blur_region", "?o", ext_background_effect_v1_types + 3 },
++};
++
++WL_PRIVATE const struct wl_interface ext_background_effect_surface_v1_interface = {
++	"ext_background_effect_surface_v1", 1,
++	2, ext_background_effect_surface_v1_requests,
++	0, NULL,
++};
++
+diff --git a/pkg/ui/linux/wayland_linux.c b/pkg/ui/linux/wayland_linux.c
+index 669619c..6c058e1 100644
+--- a/pkg/ui/linux/wayland_linux.c
++++ b/pkg/ui/linux/wayland_linux.c
+@@ -30,6 +30,22 @@ void blood_linux_stage_layer(const LayerRequest *request, uint64_t count) {
+     if (has_staged_layer) staged_layer = *request;
+ }
+ 
++// Matches ui.WindowChrome. Applies to every later standard window opened on this thread.
++enum { CHROME_OWN_TITLEBAR = 1u, CHROME_TRANSPARENT = 2u, CHROME_BLUR = 4u };
++static _Thread_local uint64_t staged_chrome, staged_corner;
++
++void blood_linux_stage_chrome(uint64_t flags, uint64_t corner_pt) {
++    staged_chrome = flags;
++    staged_corner = corner_pt;
++}
++
++static void apply_staged_chrome(LinuxShell *s) {
++    s->own_titlebar = (staged_chrome & CHROME_OWN_TITLEBAR) != 0u;
++    s->corner_pt = staged_corner > 64u ? 64u : (uint32_t)staged_corner;
++    s->want_blur = (staged_chrome & CHROME_BLUR) != 0u;
++    s->transparent = s->want_blur || (staged_chrome & CHROME_TRANSPARENT) != 0u;
++}
++
+ // One registry per window. Keep the role and its remap state with that registry.
+ typedef struct {
+     LinuxShell *shell;
+@@ -56,6 +72,14 @@ uint64_t blood_linux_layer_active(uint64_t handle) {
+     WaylandRegistry *reg = wayland_registry(s);
+     return reg && reg->manager;
+ }
++uint64_t blood_linux_chrome_request(uint64_t handle, uint64_t request) {
++    BORROW_SHELL(s, handle);
++    return s && !s->dead && s->kind == UI_SURFACE_WAYLAND ? wayland_chrome_request(s, request) : 0;
++}
++uint64_t blood_linux_chrome_state(uint64_t handle) {
++    BORROW_SHELL(s, handle);
++    return s && !s->dead && s->kind == UI_SURFACE_WAYLAND ? wayland_chrome_state(s) : 0;
++}
+ #endif
+ 
+ #define WL_CLIP_MAX                   (4u * 1024u * 1024u)
+@@ -814,6 +838,17 @@ static const struct wl_keyboard_listener kbd_l = {
+ };
+ 
+ // The compositor accepts only the latest enter serial, even for the default arrow.
++static bool apply_shape(LinuxShell *s, uint32_t shape) {
++    if (!s->cur_mgr || !s->wl_ptr || !s->ptr_inside) return true;
++    if (!s->cur_dev) {
++        s->cur_dev = wp_cursor_shape_manager_v1_get_pointer(s->cur_mgr, s->wl_ptr);
++        if (!s->cur_dev) return false;
++    }
++    wp_cursor_shape_device_v1_set_shape(s->cur_dev, s->ptr_serial, shape);
++    if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) { shell_die(s); return false; }
++    return true;
++}
++
+ static bool apply_cursor(LinuxShell *s, uint32_t kind) {
+     static const uint32_t shapes[] = {
+         [UI_CURSOR_DEFAULT]   = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT,
+@@ -822,32 +857,83 @@ static bool apply_cursor(LinuxShell *s, uint32_t kind) {
+         [UI_CURSOR_RESIZE_EW] = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_EW_RESIZE,
+         [UI_CURSOR_RESIZE_NS] = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NS_RESIZE,
+     };
+-    if (!s->cur_mgr || !s->wl_ptr || !s->ptr_inside) return true;
+-    if (!s->cur_dev) {
+-        s->cur_dev = wp_cursor_shape_manager_v1_get_pointer(s->cur_mgr, s->wl_ptr);
+-        if (!s->cur_dev) return false;
+-    }
+-    wp_cursor_shape_device_v1_set_shape(s->cur_dev, s->ptr_serial, shapes[kind]);
+-    if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) { shell_die(s); return false; }
+-    return true;
++    return apply_shape(s, shapes[kind]);
+ }
+ 
+ UI_LINUX_INTERNAL uint64_t wayland_set_cursor(LinuxShell *s, uint32_t kind) {
+-    if (!s || !s->cur_mgr || !s->wl_dpy || !apply_cursor(s, kind)) return 0uLL;
++    if (!s || !s->cur_mgr || !s->wl_dpy) return 0uLL;
++    // On an edge the resize arrow stays; leaving the edge restores the app's shape.
++    if (!s->edge && !apply_cursor(s, kind)) return 0uLL;
+     s->cur_kind = kind;
+     return 1uLL;
+ }
+ 
++#define CHROME_EDGE_PT   5.0
++#define CHROME_CORNER_PT 14.0
++#define CHROME_DRAG_PT   4.0
++
++// A window without a system title bar has no system borders either: its outer points resize it.
++static uint32_t chrome_edge_at(const LinuxShell *s, double x, double y) {
++    if (!s->own_titlebar || !s->xdg_top || s->acked_full || s->acked_max) return XDG_TOPLEVEL_RESIZE_EDGE_NONE;
++    double w = (double)s->w_pt, h = (double)s->h_pt;
++    if (x < 0.0 || y < 0.0 || x > w || y > h) return XDG_TOPLEVEL_RESIZE_EDGE_NONE;
++    bool side = x < CHROME_EDGE_PT || x >= w - CHROME_EDGE_PT;
++    bool cap = y < CHROME_EDGE_PT || y >= h - CHROME_EDGE_PT;
++    if (!side && !cap) return XDG_TOPLEVEL_RESIZE_EDGE_NONE;
++    // Along one edge, the ends reach further so corners are easy to hit.
++    double rx = cap ? CHROME_CORNER_PT : CHROME_EDGE_PT;
++    double ry = side ? CHROME_CORNER_PT : CHROME_EDGE_PT;
++    uint32_t e = 0u;
++    if (y < ry) e |= XDG_TOPLEVEL_RESIZE_EDGE_TOP;
++    else if (y >= h - ry) e |= XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM;
++    if (x < rx) e |= XDG_TOPLEVEL_RESIZE_EDGE_LEFT;
++    else if (x >= w - rx) e |= XDG_TOPLEVEL_RESIZE_EDGE_RIGHT;
++    return e & ~s->acked_tiled;
++}
++
++static void chrome_track_edge(LinuxShell *s) {
++    static const uint32_t shapes[] = {
++        [XDG_TOPLEVEL_RESIZE_EDGE_TOP]          = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_N_RESIZE,
++        [XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM]       = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_S_RESIZE,
++        [XDG_TOPLEVEL_RESIZE_EDGE_LEFT]         = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_W_RESIZE,
++        [XDG_TOPLEVEL_RESIZE_EDGE_TOP_LEFT]     = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NW_RESIZE,
++        [XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_LEFT]  = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_SW_RESIZE,
++        [XDG_TOPLEVEL_RESIZE_EDGE_RIGHT]        = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_E_RESIZE,
++        [XDG_TOPLEVEL_RESIZE_EDGE_TOP_RIGHT]    = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NE_RESIZE,
++        [XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_RIGHT] = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_SE_RESIZE,
++    };
++    uint32_t e = s->ptr_buttons ? XDG_TOPLEVEL_RESIZE_EDGE_NONE : chrome_edge_at(s, s->ptr_x, s->ptr_y);
++    if (e == s->edge) return;
++    s->edge = e;
++    if (e) (void)apply_shape(s, shapes[e]);
++    else (void)apply_cursor(s, s->cur_kind);
++}
++
++// The compositor takes the pointer for the move and never reports the release, so every press
++// ends here, outside the window, where it clicks nothing.
++static void chrome_start_move(LinuxShell *s) {
++    s->move_armed = false;
++    for (uint32_t btn = UI_BUTTON_LEFT; btn <= UI_BUTTON_MIDDLE; btn++) {
++        if (s->ptr_buttons & (1u << btn)) push_point(s, EV_UP, xkb_mods(s->xkb_st) | (btn << UI_BUTTON_SHIFT), -1.0, -1.0);
++    }
++    s->ptr_buttons = 0u;
++    xdg_toplevel_move(s->xdg_top, s->wl_seat, s->press_serial);
++    if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) shell_die(s);
++}
++
+ static void ptr_enter(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y) {
+     (void)p;
+     LinuxShell *s = d;
+     if (!sf || sf != s->wl_surf || !ui_shell_core_is_visible(&s->core)) return;
+     s->ptr_serial = ser;
+     s->ptr_inside = true;
++    s->edge = 0u;
+     (void)apply_cursor(s, s->cur_kind);
+     double us = (double)ui_scale_of(s);
+     s->ptr_x = wl_fixed_to_double(x) / us;
+     s->ptr_y = wl_fixed_to_double(y) / us;
++    chrome_track_edge(s);
++    if (s->edge) return;
+     // Report the entry point so hover and a wheel before motion hit what is under the pointer.
+     push_point(s, EV_MOVE, xkb_mods(s->xkb_st), s->ptr_x, s->ptr_y);
+ }
+@@ -857,6 +943,9 @@ static void pointer_left(LinuxShell *s) {
+     bool dragging = s->ptr_buttons != 0u;
+     s->ptr_inside = false;
+     s->ptr_buttons = 0u;
++    s->move_armed = false;
++    s->press_eaten = false;
++    s->edge = 0u;
+     if (!dragging) push_point(s, EV_MOVE, xkb_mods(s->xkb_st), -1.0, -1.0);
+ }
+ static void ptr_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf) {
+@@ -871,7 +960,15 @@ static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x,
+     double us = (double)ui_scale_of(s);
+     s->ptr_x = wl_fixed_to_double(x) / us;
+     s->ptr_y = wl_fixed_to_double(y) / us;
+-    push_point(s, EV_MOVE, xkb_mods(s->xkb_st), s->ptr_x, s->ptr_y);
++    if (s->move_armed && hypot(s->ptr_x - s->press_x, s->ptr_y - s->press_y) >= CHROME_DRAG_PT) {
++        chrome_start_move(s);
++        return;
++    }
++    uint32_t was = s->edge;
++    chrome_track_edge(s);
++    // Nothing in the app is hovered while the pointer is on an edge.
++    if (!s->edge) push_point(s, EV_MOVE, xkb_mods(s->xkb_st), s->ptr_x, s->ptr_y);
++    else if (!was) push_point(s, EV_MOVE, xkb_mods(s->xkb_st), -1.0, -1.0);
+ }
+ static inline bool wayland_button_code(uint32_t button, uint32_t *out) {
+     switch (button) {
+@@ -890,6 +987,23 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t,
+     if (wayland_button_code(button, &btn)) {
+         bool pressed = state == WL_POINTER_BUTTON_STATE_PRESSED;
+         uint8_t bit = (uint8_t)(1u << btn);
++        if (btn == UI_BUTTON_LEFT && pressed) {
++            s->press_serial = ser;
++            s->press_x = s->ptr_x;
++            s->press_y = s->ptr_y;
++            uint32_t edge = s->ptr_buttons ? XDG_TOPLEVEL_RESIZE_EDGE_NONE : chrome_edge_at(s, s->ptr_x, s->ptr_y);
++            if (edge) {
++                s->press_eaten = true;
++                xdg_toplevel_resize(s->xdg_top, s->wl_seat, ser, edge);
++                if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) shell_die(s);
++                return;
++            }
++        } else if (btn == UI_BUTTON_LEFT) {
++            s->move_armed = false;
++            if (s->press_eaten) { s->press_eaten = false; return; }
++        }
++        // The release that ended a window move, on a compositor that reports it.
++        if (!pressed && !(s->ptr_buttons & bit)) return;
+         if (pressed) s->ptr_buttons |= bit; else s->ptr_buttons &= (uint8_t)~bit;
+         push_point(s, pressed ? EV_DOWN : EV_UP, xkb_mods(s->xkb_st) | (btn << UI_BUTTON_SHIFT), s->ptr_x, s->ptr_y);
+     }
+@@ -1039,9 +1153,19 @@ static void top_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h,
+     s->pending_w = w;
+     s->pending_h = h;
+     s->pending_full = false;
++    s->pending_max = false;
++    s->pending_tiled = 0u;
+     const uint32_t *st;
+     wl_array_for_each(st, states) {
+-        if (*st == XDG_TOPLEVEL_STATE_FULLSCREEN) s->pending_full = true;
++        switch (*st) {
++            case XDG_TOPLEVEL_STATE_FULLSCREEN: s->pending_full = true; break;
++            case XDG_TOPLEVEL_STATE_MAXIMIZED: s->pending_max = true; break;
++            case XDG_TOPLEVEL_STATE_TILED_LEFT: s->pending_tiled |= XDG_TOPLEVEL_RESIZE_EDGE_LEFT; break;
++            case XDG_TOPLEVEL_STATE_TILED_RIGHT: s->pending_tiled |= XDG_TOPLEVEL_RESIZE_EDGE_RIGHT; break;
++            case XDG_TOPLEVEL_STATE_TILED_TOP: s->pending_tiled |= XDG_TOPLEVEL_RESIZE_EDGE_TOP; break;
++            case XDG_TOPLEVEL_STATE_TILED_BOTTOM: s->pending_tiled |= XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM; break;
++            default: break;
++        }
+     }
+ }
+ static void top_close(void *d, struct xdg_toplevel *t) {
+@@ -1060,6 +1184,8 @@ static void surf_configure(void *d, struct xdg_surface *xs, uint32_t ser) {
+     xdg_surface_ack_configure(xs, ser);
+     // Only a change is news: a configure sent before a fullscreen request repeats the old state.
+     if (s->acked_full != s->pending_full) s->fullscreen = s->acked_full = s->pending_full;
++    s->acked_max = s->pending_max;
++    s->acked_tiled = s->pending_tiled;
+     s->configured = true;
+     if (s->pending_w > 0 && s->pending_h > 0) {
+         set_size(s, wayland_points(s, s->pending_w), wayland_points(s, s->pending_h));
+@@ -1293,6 +1419,48 @@ static void apply_empty_input_region(LinuxShell *s) {
+     }
+ }
+ 
++// The compositor may stop and resume blurring while the window is open.
++static void blur_caps(void *d, struct ext_background_effect_manager_v1 *m, uint32_t flags) {
++    (void)m;
++    LinuxShell *s = d;
++    bool can = (flags & EXT_BACKGROUND_EFFECT_MANAGER_V1_CAPABILITY_BLUR) != 0u;
++    if (can == s->can_blur) return;
++    s->can_blur = can;
++    if (s->configured) ui_linux_request_repaint(s);
++}
++static const struct ext_background_effect_manager_v1_listener blur_l = { .capabilities = blur_caps };
++
++// Keeps the blur region on the window's shape. It is pending state: the next commit applies it
++// together with the buffer of the same size.
++static void sync_blur_region(LinuxShell *s) {
++    if (!s->want_blur || !s->blur_mgr || !s->wl_surf) return;
++    if (!s->blur) {
++        s->blur = ext_background_effect_manager_v1_get_background_effect(s->blur_mgr, s->wl_surf);
++        if (!s->blur) return;
++    }
++    float us = ui_scale_of(s);
++    uint32_t w = (uint32_t)lroundf((float)s->w_pt * us), h = (uint32_t)lroundf((float)s->h_pt * us);
++    bool square = s->acked_max || s->acked_full || s->acked_tiled;
++    uint32_t r = square ? 0u : (uint32_t)lroundf((float)s->corner_pt * us);
++    if (r > w / 2u) r = w / 2u;
++    if (r > h / 2u) r = h / 2u;
++    if (w == s->blur_w && h == s->blur_h && r == s->blur_r) return;
++    struct wl_region *region = wl_compositor_create_region(s->wl_comp);
++    if (!region) return;
++    wl_region_add(region, 0, (int32_t)r, (int32_t)w, (int32_t)(h - 2u * r));
++    for (uint32_t i = 0u; i < r; i++) {
++        double dy = (double)r - (double)i - 0.5;
++        int32_t in = (int32_t)ceil((double)r - sqrt((double)r * r - dy * dy));
++        wl_region_add(region, in, (int32_t)i, (int32_t)w - 2 * in, 1);
++        wl_region_add(region, in, (int32_t)(h - 1u - i), (int32_t)w - 2 * in, 1);
++    }
++    ext_background_effect_surface_v1_set_blur_region(s->blur, region);
++    wl_region_destroy(region);
++    s->blur_w = w;
++    s->blur_h = h;
++    s->blur_r = r;
++}
++
+ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const char *iface, uint32_t ver) {
+     WaylandRegistry *state = d;
+     LinuxShell *s = state->shell;
+@@ -1310,6 +1478,9 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
+         s->deco_mgr = wl_registry_bind(reg, name, &zxdg_decoration_manager_v1_interface, 1);
+     } else if (strcmp(iface, wp_cursor_shape_manager_v1_interface.name) == 0 && !s->cur_mgr) {
+         s->cur_mgr = wl_registry_bind(reg, name, &wp_cursor_shape_manager_v1_interface, 1);
++    } else if (s->want_blur && strcmp(iface, ext_background_effect_manager_v1_interface.name) == 0 && !s->blur_mgr) {
++        s->blur_mgr = wl_registry_bind(reg, name, &ext_background_effect_manager_v1_interface, 1);
++        if (s->blur_mgr) ext_background_effect_manager_v1_add_listener(s->blur_mgr, &blur_l, s);
+ #if UI_LINUX_HAS_TEXT_INPUT
+     } else if (strcmp(iface, zwp_text_input_manager_v3_interface.name) == 0 && !s->ti_mgr) {
+         s->ti_mgr = wl_registry_bind(reg, name, &zwp_text_input_manager_v3_interface, 1);
+@@ -1394,6 +1565,10 @@ static void destroy_toplevel(LinuxShell *s) {
+     s->pending_h = 0;
+     s->pending_full = false;
+     s->acked_full = false;
++    s->pending_max = s->acked_max = false;
++    s->pending_tiled = s->acked_tiled = 0u;
++    s->move_armed = false;
++    s->press_eaten = false;
+ }
+ 
+ // Gives the surface its xdg-shell window; the caller commits. On false, destroy_toplevel cleans up.
+@@ -1412,7 +1587,7 @@ static bool create_toplevel(LinuxShell *s, const char *app_id) {
+         s->deco = zxdg_decoration_manager_v1_get_toplevel_decoration(s->deco_mgr, s->xdg_top);
+         if (s->deco) {
+             zxdg_toplevel_decoration_v1_add_listener(s->deco, &deco_l, s);
+-            uint32_t mode = s->is_panel
++            uint32_t mode = s->is_panel || s->own_titlebar
+                 ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE
+                 : ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE;
+             zxdg_toplevel_decoration_v1_set_mode(s->deco, mode);
+@@ -1437,6 +1612,10 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
+     }
+     destroy_toplevel(s);
+     wayland_drop_frame(s);
++    if (s->blur) { ext_background_effect_surface_v1_destroy(s->blur); s->blur = NULL; }
++    if (s->blur_mgr) { ext_background_effect_manager_v1_destroy(s->blur_mgr); s->blur_mgr = NULL; }
++    s->can_blur = false;
++    s->blur_w = s->blur_h = s->blur_r = 0u;
+     if (s->wl_surf) { wl_surface_destroy(s->wl_surf); s->wl_surf = NULL; }
+     release_wl_keyboard(s);
+     release_wl_pointer(s);
+@@ -1614,6 +1793,7 @@ UI_LINUX_INTERNAL void wayland_request_frame(LinuxShell *s) {
+         WaylandRegistry *reg = wayland_registry(s);
+         if (reg && reg->surface) layer_size(s, reg, false);
+     }
++    sync_blur_region(s);
+     s->frame_cb = wl_surface_frame(s->wl_surf);
+     if (s->frame_cb) wl_callback_add_listener(s->frame_cb, &frame_l, s);
+ }
+@@ -1734,6 +1914,35 @@ UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s) {
+     return 1;
+ }
+ 
++// Requests match ui.begin_window_move, ui.minimize_window and ui.toggle_maximized.
++UI_LINUX_INTERNAL uint64_t wayland_chrome_request(LinuxShell *s, uint64_t request) {
++    if (s->dead || !s->xdg_top || !s->own_titlebar) return 0;
++    switch (request) {
++        case 1u:
++            if (!(s->ptr_buttons & (1u << UI_BUTTON_LEFT)) || !s->wl_seat) return 0;
++            s->move_armed = true;
++            return 1;
++        case 2u:
++            xdg_toplevel_set_minimized(s->xdg_top);
++            break;
++        case 3u:
++            if (s->acked_max) xdg_toplevel_unset_maximized(s->xdg_top);
++            else xdg_toplevel_set_maximized(s->xdg_top);
++            break;
++        default:
++            return 0;
++    }
++    if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) { shell_die(s); return 0; }
++    return 1;
++}
++
++// Bits match ui.ChromeState.
++UI_LINUX_INTERNAL uint64_t wayland_chrome_state(const LinuxShell *s) {
++    return (s->own_titlebar && s->xdg_top ? 1u : 0u) | (s->acked_max ? 2u : 0u) |
++           (s->acked_full ? 4u : 0u) | (s->acked_tiled ? 8u : 0u) |
++           (s->transparent ? 16u : 0u) | (s->blur && s->can_blur ? 32u : 0u);
++}
++
+ static bool wayland_transform_swaps_axes(int32_t tr) {
+     switch (tr) {
+         case WL_OUTPUT_TRANSFORM_90:
+diff --git a/pkg/ui/linux/wayland_stubs.c b/pkg/ui/linux/wayland_stubs.c
+index f78a450..107ac65 100644
+--- a/pkg/ui/linux/wayland_stubs.c
++++ b/pkg/ui/linux/wayland_stubs.c
+@@ -13,4 +13,13 @@ uint64_t blood_linux_layer_active(uint64_t handle) {
+     (void)handle;
+     return 0;
+ }
++void blood_linux_stage_chrome(uint64_t flags, uint64_t corner_pt) { (void)flags; (void)corner_pt; }
++uint64_t blood_linux_chrome_request(uint64_t handle, uint64_t request) {
++    (void)handle; (void)request;
++    return 0;
++}
++uint64_t blood_linux_chrome_state(uint64_t handle) {
++    (void)handle;
++    return 0;
++}
+ #endif
+diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
+index de3cb0a..2c3b4f7 100644
+--- a/pkg/ui/linux_shell_tests.blood
++++ b/pkg/ui/linux_shell_tests.blood
+@@ -7434,6 +7434,145 @@ int main(void) {
+     }
+ }
+ 
++test "a Wayland window with its own title bar moves, resizes, minimizes and maximizes, and blurs inside its corners" {
++    if std.os.target_os() != 0 { return }
++    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
++        // No compositor answers: every request is read back from the other end of the socket.
++        let probe = r##"#include "pkg/ui/linux/shell_linux.c"
++#include <assert.h>
++#include <sys/socket.h>
++
++void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
++
++static LinuxShell s = {
++    .kind = UI_SURFACE_WAYLAND, .w_pt = 600u, .h_pt = 400u, .ui_scale = 1.0f, .own_titlebar = true,
++    .want_blur = true, .corner_pt = 10u, .mu = PTHREAD_MUTEX_INITIALIZER, .wake_fds = { -1, -1 },
++};
++static int peer;
++
++// Counts requests with `op` sent to `proxy` since the last call; `last` gets the last one's words.
++static uint32_t sent(void *proxy, uint32_t op, uint32_t *last) {
++    static uint32_t buf[4096];
++    assert(wl_display_flush(s.wl_dpy) >= 0);
++    ssize_t n = recv(peer, buf, sizeof(buf), MSG_DONTWAIT);
++    uint32_t count = 0u;
++    for (ssize_t at = 0; n > 0 && at < n / 4; at += buf[at + 1] >> 18) {
++        if (buf[at] != wl_proxy_get_id(proxy) || (buf[at + 1] & 0xffffu) != op) continue;
++        count++;
++        if (last) memcpy(last, buf + at + 2, (buf[at + 1] >> 16) - 8u);
++    }
++    return count;
++}
++static HostEvent next(void) {
++    assert(s.head != s.tail);
++    return s.inbox[s.head++ % INBOX_CAP];
++}
++static void empty(void) { assert(s.head == s.tail); }
++static void at(double x, double y) { ptr_motion(&s, s.wl_ptr, 0u, wl_fixed_from_double(x), wl_fixed_from_double(y)); }
++static void button(uint32_t serial, bool down) {
++    ptr_button(&s, s.wl_ptr, serial, 0u, 0x110u, down ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED);
++}
++static void configure(const uint32_t *states, size_t n) {
++    struct wl_array a = { .size = n * 4u, .alloc = n * 4u, .data = (void *)states };
++    top_configure(&s, s.xdg_top, 0, 0, &a);
++    surf_configure(&s, s.xdg_surf, 1u);
++}
++
++int main(void) {
++    int sv[2];
++    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
++    peer = sv[1];
++    ui_shell_core_init(&s.core, true);
++    s.wl_dpy = wl_display_connect_to_fd(sv[0]);
++    s.wl_reg = wl_display_get_registry(s.wl_dpy);
++    s.wl_comp = wl_registry_bind(s.wl_reg, 1, &wl_compositor_interface, 4);
++    s.xdg_base = wl_registry_bind(s.wl_reg, 2, &xdg_wm_base_interface, 2);
++    s.wl_seat = wl_registry_bind(s.wl_reg, 3, &wl_seat_interface, 5);
++    s.blur_mgr = wl_registry_bind(s.wl_reg, 4, &ext_background_effect_manager_v1_interface, 1);
++    s.wl_ptr = wl_seat_get_pointer(s.wl_seat);
++    s.wl_surf = wl_compositor_create_surface(s.wl_comp);
++    assert(create_toplevel(&s, "app"));
++    uint32_t w[16];
++
++    // Blur keeps off the corners, once per shape, and covers all of a maximized window.
++    sync_blur_region(&s);
++    assert(s.blur_w == 600u && s.blur_h == 400u && s.blur_r == 10u && sent(s.blur, 1u, NULL) == 1u);
++    sync_blur_region(&s);
++    assert(sent(s.blur, 1u, NULL) == 0u);
++    configure((uint32_t[]){ XDG_TOPLEVEL_STATE_MAXIMIZED }, 1);
++    sync_blur_region(&s);
++    assert(s.blur_r == 0u && sent(s.blur, 1u, NULL) == 1u);
++    assert(!(wayland_chrome_state(&s) & 32u));
++    blur_caps(&s, s.blur_mgr, EXT_BACKGROUND_EFFECT_MANAGER_V1_CAPABILITY_BLUR);
++    assert(wayland_chrome_state(&s) == (1u | 2u | 32u));
++    s.head = s.tail;
++
++    // The outer points of a maximized window are the app's, those of a free one resize it.
++    ptr_enter(&s, s.wl_ptr, 1u, s.wl_surf, wl_fixed_from_int(1), wl_fixed_from_int(200));
++    assert(next().kind == EV_MOVE && s.edge == 0u);
++    assert(wayland_chrome_request(&s, 3u) == 1 && sent(s.xdg_top, XDG_TOPLEVEL_UNSET_MAXIMIZED, NULL) == 1u);
++    configure(NULL, 0);
++    assert(wayland_chrome_request(&s, 3u) == 1 && sent(s.xdg_top, XDG_TOPLEVEL_SET_MAXIMIZED, NULL) == 1u);
++    assert(wayland_chrome_request(&s, 2u) == 1 && sent(s.xdg_top, XDG_TOPLEVEL_SET_MINIMIZED, NULL) == 1u);
++    s.head = s.tail;
++    at(598.0, 390.0);
++    assert(s.edge == XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_RIGHT && next().a == -16);
++    at(598.0, 200.0);
++    empty();
++    button(7u, true);
++    button(8u, false);
++    empty();
++    assert(sent(s.xdg_top, XDG_TOPLEVEL_RESIZE, w) == 1u);
++    assert(w[1] == 7u && w[2] == XDG_TOPLEVEL_RESIZE_EDGE_RIGHT);
++    configure((uint32_t[]){ XDG_TOPLEVEL_STATE_TILED_RIGHT }, 1);
++    assert(chrome_edge_at(&s, 598.0, 200.0) == 0u && chrome_edge_at(&s, 1.0, 200.0) == XDG_TOPLEVEL_RESIZE_EDGE_LEFT);
++    configure(NULL, 0);
++
++    // A move needs a held button, waits for the pointer to travel, and ends the press off the window.
++    assert(wayland_chrome_request(&s, 1u) == 0);
++    at(300.0, 20.0);
++    s.head = s.tail;
++    button(9u, true);
++    assert(next().kind == EV_DOWN && wayland_chrome_request(&s, 1u) == 1);
++    at(302.0, 20.0);
++    assert(next().kind == EV_MOVE && sent(s.xdg_top, XDG_TOPLEVEL_MOVE, NULL) == 0u);
++    at(304.0, 20.0);
++    HostEvent up = next();
++    assert(up.kind == EV_UP && up.a == -16 && up.b == -16);
++    assert(sent(s.xdg_top, XDG_TOPLEVEL_MOVE, w) == 1u && w[1] == 9u);
++    button(10u, false);
++    empty();
++
++    // A press released in place stays a click, and a later drag moves nothing.
++    button(11u, true);
++    assert(next().kind == EV_DOWN && wayland_chrome_request(&s, 1u) == 1);
++    button(12u, false);
++    assert(next().kind == EV_UP);
++    at(200.0, 60.0);
++    assert(next().kind == EV_MOVE && sent(s.xdg_top, XDG_TOPLEVEL_MOVE, NULL) == 0u);
++
++    // Only the left button moves the window, and the move ends the other held buttons too.
++    ptr_button(&s, s.wl_ptr, 13u, 0u, 0x111u, WL_POINTER_BUTTON_STATE_PRESSED);
++    assert(next().kind == EV_DOWN && wayland_chrome_request(&s, 1u) == 0);
++    button(14u, true);
++    assert(next().kind == EV_DOWN && wayland_chrome_request(&s, 1u) == 1);
++    at(210.0, 60.0);
++    assert(next().kind == EV_UP);
++    HostEvent right = next();
++    assert(right.kind == EV_UP && (right.mods & UI_BUTTON_MASK) == (UI_BUTTON_RIGHT << UI_BUTTON_SHIFT));
++    assert(s.ptr_buttons == 0u && sent(s.xdg_top, XDG_TOPLEVEL_MOVE, w) == 1u && w[1] == 14u);
++
++    // Without the option nothing changes for other apps.
++    s.own_titlebar = false;
++    assert(chrome_edge_at(&s, 1.0, 1.0) == 0u && wayland_chrome_request(&s, 2u) == 0);
++    assert((wayland_chrome_state(&s) & 1u) == 0u);
++    return 0;
++}
++"##
++        assert run_wayland_probe(probe)?
++    }
++}
++
+ test "a Wayland window follows the scale of the outputs it is on, and forgets an unplugged one" {
+     if std.os.target_os() != 0u8 { return }
+     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+diff --git a/pkg/ui/window/chrome.blood b/pkg/ui/window/chrome.blood
+new file mode 100644
+index 0000000..f24b43a
+--- /dev/null
++++ b/pkg/ui/window/chrome.blood
+@@ -0,0 +1,81 @@
++/// Window chrome an app draws itself on Wayland: its own title bar, see-through pixels, and blur
++/// of the desktop behind them.
++namespace ui
++
++/// What later standard windows leave to the app. Panels, HUDs, X11 and other systems ignore it.
++@derive(Copy, Eq, Show)
++pub struct WindowChrome {
++    /// No system title bar or borders. The outer 5 points of the window resize it.
++    pub own_titlebar: bool = false
++    /// Pixels the app does not paint show the desktop.
++    pub transparent: bool = false
++    /// Blurs the desktop behind see-through pixels where the compositor can. Implies `transparent`.
++    pub blur: bool = false
++    /// The radius the app rounds the window's corners by, up to 64, so blur does not show outside
++    /// them. Ignored while maximized, full screen or tiled, where the app should paint square corners.
++    pub corner_radius: u32 = 0
++}
++
++/// What the compositor made of the window. All false where the system draws the title bar.
++@derive(Copy, Eq, Show)
++pub struct ChromeState {
++    /// The app has to draw the title bar and its buttons.
++    pub own_titlebar: bool = false
++    pub maximized: bool = false
++    pub fullscreen: bool = false
++    pub tiled: bool = false
++    pub transparent: bool = false
++    /// The desktop is blurred right now. Paint an opaque background when it is not.
++    pub blurred: bool = false
++}
++
++/// Native extension for `ui.window_chrome` and the title bar functions of `Window`.
++pub extern service ChromeHost {
++    priv fn stage(flags: u64, corner_pt: u64) = "blood_linux_stage_chrome"
++    priv fn request(handle: u64, request: u64) -> u64 = "blood_linux_chrome_request"
++    priv fn state(handle: u64) -> u64 = "blood_linux_chrome_state"
++}
++
++priv fn chrome_flags(chrome: ui.WindowChrome) -> u64 {
++    (if chrome.own_titlebar { 1 } else { 0 })
++        | (if chrome.transparent { 2 } else { 0 })
++        | (if chrome.blur { 4 } else { 0 })
++}
++
++priv fn chrome_state_of(bits: u64) -> ui.ChromeState {
++    ui.ChromeState {
++        own_titlebar: (bits & 1) != 0
++        maximized: (bits & 2) != 0
++        fullscreen: (bits & 4) != 0
++        tiled: (bits & 8) != 0
++        transparent: (bits & 16) != 0
++        blurred: (bits & 32) != 0
++    }
++}
++
++/// Sets the chrome of every standard window this thread opens from now on.
++pub fn window_chrome(chrome: ui.WindowChrome) needs { ui.ChromeHost } {
++    ui.ChromeHost.stage(chrome_flags(chrome), chrome.corner_radius.to_u64())
++}
++
++/// Lets the pointer drag the window once it travels 4 points from the current press. Call it when
++/// the title bar is pressed: a press released in place is still an ordinary click. False when no
++/// button is down or the system draws the title bar.
++pub fn begin_window_move(handle: u64) -> bool needs { ui.ChromeHost } {
++    handle != 0 && ui.ChromeHost.request(handle, 1) == 1
++}
++
++/// Asks to minimize the window; the compositor may ignore it.
++pub fn minimize_window(handle: u64) -> bool needs { ui.ChromeHost } {
++    handle != 0 && ui.ChromeHost.request(handle, 2) == 1
++}
++
++/// Asks to maximize the window, or to restore it. `chrome_state` follows once the compositor agrees.
++pub fn toggle_maximized(handle: u64) -> bool needs { ui.ChromeHost } {
++    handle != 0 && ui.ChromeHost.request(handle, 3) == 1
++}
++
++/// The chrome of the window behind `handle` (`Window.host_handle`, `Runner.window_handle`).
++pub fn chrome_state(handle: u64) -> ui.ChromeState needs { ui.ChromeHost } {
++    if handle == 0 { ui.ChromeState {} } else { chrome_state_of(ui.ChromeHost.state(handle)) }
++}
+diff --git a/pkg/ui/window/chrome_tests.blood b/pkg/ui/window/chrome_tests.blood
+new file mode 100644
+index 0000000..0c8f8f6
+--- /dev/null
++++ b/pkg/ui/window/chrome_tests.blood
+@@ -0,0 +1,19 @@
++namespace ui
++
++test "window chrome flags and state bits match the Linux host" {
++    assert chrome_flags(WindowChrome {}) == 0
++    assert chrome_flags(WindowChrome { own_titlebar: true }) == 1
++    assert chrome_flags(WindowChrome { transparent: true, blur: true }) == 6
++    assert chrome_state_of(0) == ChromeState {}
++    let s = chrome_state_of(35)
++    assert s.own_titlebar && s.maximized && s.blurred
++    assert !s.fullscreen && !s.tiled && !s.transparent
++    assert chrome_state_of(28) == ChromeState { fullscreen: true, tiled: true, transparent: true }
++}
++
++test "a window without a host has no chrome and takes no requests" {
++    provide { ui.ChromeHost } {
++        assert ui.chrome_state(0) == ChromeState {}
++        assert !ui.begin_window_move(0) && !ui.minimize_window(0) && !ui.toggle_maximized(0)
++    }
++}
+-- 
+2.98.0
+

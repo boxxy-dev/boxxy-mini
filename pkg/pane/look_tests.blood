@@ -1,0 +1,32 @@
+namespace bx.pane
+
+test "a font's name loses an old size but not its own number" {
+    for (name, want) in [
+        ("", "Monospace"), ("Monospace 12", "Monospace"), ("JetBrains Mono 12.5", "JetBrains Mono"), ("Hack 11pt", "Hack")
+        ("Fira Code 14px", "Fira Code"), ("Noto Sans Symbols 2", "Noto Sans Symbols 2"), ("Source Sans 3", "Source Sans 3")
+        ("3270 Nerd Font", "3270 Nerd Font"), ("B612 Mono", "B612 Mono"), ("'Hack 12', monospace", "Hack,monospace")
+    ] { assert family_of(name) == want }
+}
+
+test "a taller cell keeps its letters whole and lands on pixels" {
+    let m = Measured { width: 8.4, ascent: 12.0, descent: 3.5, line: 15.5 }
+    let s = bx.settings.Settings {}
+    let normal = cell_of(m, s, 1.0)
+    assert normal.cell_h == 16.0
+    s.cell_height_scale = 1.6
+    s.cell_width_scale = 1.25
+    let large = cell_of(m, s, 1.5)
+    assert large.cell_h > normal.cell_h && (large.cell_h * 1.5 - std.f32.round(large.cell_h * 1.5)).abs() < 0.001
+    assert (large.cell_w - 10.5).abs() < 0.001
+}
+
+test "colors come as the settings write them" {
+    assert bx.theme.Rgb.parse_css("rgb(12, 300,7)") == .Some(bx.theme.Rgb { r: 12, g: 255, b: 7 })
+    assert bx.theme.Rgb.parse_css("#102030") == .Some(bx.theme.Rgb { r: 16, g: 32, b: 48 })
+    assert bx.theme.Rgb.parse_css("rgb(1,2)") is .None && bx.theme.Rgb.parse_css("red") is .None
+}
+
+test "a missing font gives way to one with letters of the same width" {
+    assert pattern("Adwaita Mono", "weight=80") == "Adwaita Mono,monospace:weight=80"
+    assert pattern("Odd:-Name", "weight=80") == "Odd\\:\\-Name,monospace:weight=80"
+}

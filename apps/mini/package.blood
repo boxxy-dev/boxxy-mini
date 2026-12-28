@@ -1,0 +1,38 @@
+Package {
+    name: "bx.mini"
+    entry: "bx.mini.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+    deps: [
+        Dep { name: "bx.bookmarks", caps: [] }
+        Dep { name: "bx.bookmarks_ui", caps: [] }
+        Dep { name: "bx.cli", caps: [], allow_ffi: true }
+        Dep { name: "bx.colors_ui", caps: [] }
+        Dep { name: "bx.core", caps: [] }
+        Dep { name: "bx.desktop", caps: [], allow_ffi: true }
+        Dep { name: "bx.ext", caps: [] }
+        Dep { name: "bx.icons", caps: [] }
+        Dep { name: "bx.keys", caps: [] }
+        Dep { name: "bx.kit", caps: [] }
+        Dep { name: "bx.launch", caps: [], allow_ffi: true }
+        Dep { name: "bx.palette_ui", caps: [] }
+        Dep { name: "bx.palettes", caps: [] }
+        Dep { name: "bx.pane", caps: [], allow_ffi: true }
+        Dep { name: "bx.prefs_ui", caps: [] }
+        Dep { name: "bx.settings", caps: [] }
+        Dep { name: "bx.shell", caps: [], allow_ffi: true }
+        Dep { name: "bx.single", caps: [], allow_ffi: true }
+        Dep { name: "bx.store", caps: [], allow_ffi: true }
+        Dep { name: "bx.store_ui", caps: [] }
+        Dep { name: "bx.telemetry", caps: [], allow_ffi: true }
+        Dep { name: "bx.theme", caps: [] }
+        Dep { name: "bx.updater", caps: [], allow_ffi: true }
+        Dep { name: "bx.welcome_ui", caps: [] }
+        Dep { name: "image", source: .Blood, caps: [] }
+        Dep { name: "pty", source: .Blood, caps: [], allow_ffi: true }
+        Dep { name: "ui", source: .Blood, caps: [], allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, caps: [], allow_ffi: true }
+        Dep { name: "ui.terminal", source: .Blood, caps: [], allow_ffi: true }
+    ]
+    // No native code of its own. It provides the C library, which the shells are read with.
+    ffi: Ffi {}
+}

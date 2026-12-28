@@ -1,0 +1,377 @@
+/// What a style makes of a theme's colors: outlines, shadows, corners, hover and press colors.
+/// Widgets take finished values from here and never ask which style is on.
+namespace bx.theme
+
+/// An offset shadow. Hard ones have no `blur`.
+@derive(Copy, std.Eq, std.Show)
+pub struct Shadow { pub x: f32, pub y: f32, pub blur: f32, pub color: Color }
+
+/// Corner sizes from small parts to dialogs.
+@derive(Copy, std.Eq, std.Show)
+pub struct Radius { pub xs: f32, pub sm: f32, pub md: f32, pub lg: f32, pub xl: f32 }
+
+/// A status color as a fill, the text on it, and as text on a card.
+@derive(Copy, std.Eq, std.Show)
+pub struct Signal { pub fill: Color, pub on: Color, pub text: Color }
+
+/// The colors of a line from its top to its bottom.
+@derive(Copy, std.Eq, std.Show)
+pub struct Edge { pub top: Color, pub bottom: Color }
+
+/// Everything widgets are drawn with. Sizes are in points.
+@derive(std.Eq, std.Show)
+pub struct Tokens {
+    pub style: Style
+    pub dark: bool
+    /// Whether cards are dark, which a theme may have either way.
+    pub card_dark: bool
+    /// Whether what is behind glass can be blurred. If not, glass is solid.
+    pub can_blur: bool = true
+    /// Whether the blurred desktop is behind the window.
+    pub over_desktop: bool = false
+
+    pub window: Color
+    pub window_text: Color
+    pub sidebar: Color
+    pub sidebar_text: Color
+    pub card: Color
+    pub card_text: Color
+    pub header: Color
+    pub header_text: Color
+    pub popover: Color
+    pub popover_text: Color
+    pub accent: Color
+    pub accent_text: Color
+    pub secondary: Color
+    pub secondary_text: Color
+    pub highlight: Color
+    pub highlight_text: Color
+    /// Outlines, unless a part has its own below.
+    pub ink: Color
+    pub shadow: Color
+
+    /// `secondary` and `highlight` as text on a card, and as a faint fill.
+    pub secondary_readable: Color
+    pub secondary_faint: Color
+    pub highlight_readable: Color
+    pub highlight_faint: Color
+    /// Behind found text.
+    pub found: Color
+    pub danger: Signal
+    pub warning: Signal
+    pub success: Signal
+
+    /// Fill of buttons and tabs.
+    pub control: Color
+    /// Outline of buttons, tabs, switches and pills.
+    pub control_border: Color
+    /// Outline of lists and cards. Their fill comes from `panel`.
+    pub panel_border: Color
+    /// Track of switches and of rows of buttons.
+    pub trough: Color
+    pub hover: Color
+    pub press: Color
+    /// Hovered items of right-click menus.
+    pub menu_hover: Color
+    /// Text on the three above.
+    pub hover_text: Color
+
+    pub border: f32
+    /// Outline of small parts, and dividers.
+    pub thin_border: f32
+    /// Lines below header bars and beside sidebars.
+    pub chrome_border: f32
+    pub tab_gap: f32
+    /// How far a pressed control moves right and down.
+    pub press_shift: f32
+    pub radius: Radius
+
+    pub shadow_control: Shadow
+    pub shadow_pressed: Shadow
+    pub shadow_card: Shadow
+    /// Hovered pills.
+    pub shadow_lifted: Shadow
+    /// Popovers and dialogs.
+    pub shadow_popover: Shadow
+    /// Text fields.
+    pub shadow_field: Shadow
+    pub shadow_menu_hover: Shadow
+
+    pub scroll: ScrollBar
+}
+
+/// A scroll bar that lies over the content. It gets wider under the pointer.
+@derive(Copy, std.Eq, std.Show)
+pub struct ScrollBar {
+    pub thumb: Color
+    pub thumb_hover: Color
+    pub track_hover: Color
+    pub radius: f32
+    pub width: f32 = 6.0
+    pub width_hover: f32 = 12.0
+    /// Keeps it clear of the handle that resizes the sidebar.
+    pub inset: f32 = 5.0
+}
+
+/// A value for dark themes and one for light ones.
+@derive(Copy)
+priv struct Pair { dark: f32, light: f32 }
+
+priv fn Pair.pick(p: Pair, dark: bool) -> f32 { if dark { p.dark } else { p.light } }
+
+priv const BORDER: f32 = 2.0
+priv const HAIRLINE: f32 = 0.18
+priv const SOFT_HOVER: f32 = 0.10
+priv const SOFT_PRESS: f32 = 0.18
+/// Fainter than controls, so that a button on a hovered row still shows.
+priv const SOFT_ROW: Pair = Pair { dark: 0.10, light: 0.07 }
+priv const SOFT_CONTROL: Pair = Pair { dark: 0.14, light: 0.11 }
+/// How much stronger a control may get when it would not show on one of the theme's surfaces.
+priv const CONTROL_STEP: f32 = 0.01
+priv const MAX_CONTROL_STEPS: u64 = 16
+/// How far the color of a card is from what is below it.
+priv const SOFT_PANEL: Pair = Pair { dark: 0.08, light: 0.05 }
+priv const SOFT_FIELD: Pair = Pair { dark: 0.12, light: 0.08 }
+/// The smallest difference that shows without an outline, in one sRGB channel.
+priv const MIN_GAP: f32 = 0.045
+priv const MIN_CONTRAST: f32 = 4.5
+
+priv const GLASS_CONTROL: Pair = Pair { dark: 0.66, light: 0.82 }
+priv const GLASS_PANEL: Pair = Pair { dark: 0.55, light: 0.70 }
+priv const SEE_THROUGH_STEP: f32 = 0.02
+/// Light on the upper edge of glass, and shade on its lower one.
+priv const GLASS_CONTROL_LIGHT: Pair = Pair { dark: 0.20, light: 0.80 }
+priv const GLASS_CONTROL_SHADE: Pair = Pair { dark: 0.10, light: 0.08 }
+
+pub fn Theme.tokens(t: Theme) -> Tokens {
+    let c = t.colors
+    let card_dark = c.card.is_dark()
+    let window = c.window.color()
+    let window_text = c.window_text.color()
+    let card = c.card.color()
+    let card_text = c.card_text.color()
+    let accent = c.accent.color()
+    let accent_text = c.accent_text.color()
+    let secondary = c.secondary.color()
+    let highlight = c.highlight.color()
+    let ink = c.ink.color()
+    let shadow = c.shadow.color()
+    let tactile = Tokens {
+        style: .Tactile, dark: t.dark, card_dark
+        window, window_text
+        sidebar: c.sidebar.color(), sidebar_text: c.sidebar_text.color()
+        card, card_text
+        header: c.header.color(), header_text: c.header_text.color()
+        popover: c.popover.color(), popover_text: c.popover_text.color()
+        accent, accent_text
+        secondary, secondary_text: c.secondary_text.color()
+        highlight, highlight_text: c.highlight_text.color()
+        ink, shadow
+        secondary_readable: c.secondary.readable_on(card_dark).color(), secondary_faint: secondary.alpha(0.16)
+        highlight_readable: c.highlight.readable_on(card_dark).color(), highlight_faint: highlight.alpha(0.22)
+        found: highlight.alpha(0.32)
+        danger: signal(t.status.danger, card_dark, if t.dark { 0xc01c28 } else { 0xe01b24 }, 0xffffff, if card_dark { 0xff7b63 } else { 0xc01c28 })
+        warning: signal(t.status.warning, card_dark, 0xe5a50a, 0x111418, if card_dark { 0xf8e45c } else { 0xae7b03 })
+        success: signal(t.status.success, card_dark, if t.dark { 0x26a269 } else { 0x2ec27e }, 0xffffff, if card_dark { 0x8ff0a4 } else { 0x1b8553 })
+        control: card, control_border: ink, panel_border: ink, trough: window
+        hover: card.mix(accent, 0.82), press: accent, menu_hover: accent, hover_text: accent_text
+        border: BORDER, thin_border: 1.5, chrome_border: BORDER, tab_gap: 4.0, press_shift: 1.0
+        radius: Radius { xs: 2.0, sm: 4.0, md: 8.0, lg: 10.0, xl: 12.0 }
+        shadow_control: hard(2.0, 3.0, shadow), shadow_pressed: hard(1.0, 1.0, shadow)
+        shadow_card: hard(3.0, 4.0, shadow), shadow_lifted: hard(4.0, 5.0, shadow), shadow_popover: hard(4.0, 5.0, shadow)
+        shadow_field: hard(2.0, 2.0, shadow), shadow_menu_hover: hard(2.0, 2.0, shadow)
+        scroll: ScrollBar {
+            thumb: if t.dark { window_text.alpha(0.42) } else { ink.alpha(0.45) }
+            thumb_hover: accent, track_hover: window.alpha(0.78), radius: 2.0
+        }
+    }
+    match t.style {
+        .Tactile => tactile
+        .Soft => soften(tactile)
+        .Glass => {
+            let soft = soften(tactile)
+            let control = see_through(soft.control, card_text, GLASS_CONTROL)
+            Tokens {
+                style: .Glass, control, trough: control
+                radius: Radius { xs: 5.0, sm: 8.0, md: 12.0, lg: 15.0, xl: 18.0 }
+                shadow_popover: blurred(8.0, 28.0, shadow, 0.24, t.dark)
+                ..soft
+            }
+        }
+    }
+}
+
+priv fn soften(t: Tokens) -> Tokens {
+    let below = [t.card, t.window, t.sidebar, t.popover]
+    let control = soft_control(below, t.card_text, t.dark)
+    let hover = t.card.tint(t.card_text, SOFT_ROW.pick(t.dark))
+    let none = Shadow { x: 0.0, y: 0.0, blur: 0.0, color: TRANSPARENT }
+    Tokens {
+        style: .Soft
+        // Opaque, so that `alpha` still only ever fades it.
+        ink: t.window.tint(t.window_text, HAIRLINE)
+        control, control_border: TRANSPARENT, panel_border: TRANSPARENT, trough: control
+        hover, press: t.card.tint(t.card_text, SOFT_PRESS), menu_hover: hover, hover_text: t.card_text
+        // The fills of tabs are as far apart as tactile ones, whose outlines add to the gap.
+        border: 1.0, thin_border: 1.0, chrome_border: 0.0, tab_gap: 4.0 + 2.0 * BORDER, press_shift: 0.0
+        radius: Radius { xs: 4.0, sm: 6.0, md: 9.0, lg: 12.0, xl: 15.0 }
+        shadow_control: blurred(1.0, 2.0, t.shadow, 0.10, t.dark), shadow_pressed: none
+        shadow_card: blurred(1.0, 4.0, t.shadow, 0.14, t.dark)
+        shadow_lifted: blurred(2.0, 6.0, t.shadow, 0.16, t.dark)
+        shadow_popover: blurred(4.0, 16.0, t.shadow, 0.20, t.dark)
+        shadow_field: none, shadow_menu_hover: none
+        scroll: ScrollBar { thumb: t.window_text.alpha(0.42), radius: 6.0, ..t.scroll }
+        ..t.clone()
+    }
+}
+
+priv fn signal(own: Option<Rgb>, card_dark: bool, fill: u32, on: u32, text: u32) -> Signal {
+    if own is .Some(c) { return Signal { fill: c.color(), on: c.text_on().color(), text: c.readable_on(card_dark).color() } }
+    Signal { fill: Rgb.from_u32(fill).color(), on: Rgb.from_u32(on).color(), text: Rgb.from_u32(text).color() }
+}
+
+priv fn hard(x: f32, y: f32, color: Color) -> Shadow { Shadow { x, y, blur: 0.0, color } }
+
+priv fn blurred(y: f32, blur: f32, color: Color, alpha: f32, dark: bool) -> Shadow {
+    Shadow { x: 0.0, y, blur, color: color.alpha(if dark { alpha * 1.8 } else { alpha }) }
+}
+
+/// The fill of buttons without an outline: a tint of the card, strong enough to show on each of the
+/// surfaces `below` (card, window, sidebar, popover) and on lists there.
+priv fn soft_control(below: [Color], text: Color, dark: bool) -> Color {
+    let card = below[0]
+    let start = SOFT_CONTROL.pick(dark)
+    for step in 0..=MAX_CONTROL_STEPS {
+        let color = card.tint(text, start + step.to_f32() * CONTROL_STEP)
+        if shows_on_all(color, below) { return color }
+    }
+    card.tint(text, start)
+}
+
+priv fn shows_on_all(color: Color, below: [Color]) -> bool {
+    let card = below[0]
+    let window = below[1]
+    for surface in below {
+        for s in [surface, soft_panel(card, surface, window, card), soft_panel(window, surface, window, card)] {
+            if gap(color, s) < MIN_GAP { return false }
+        }
+    }
+    true
+}
+
+/// `fill`, or another color of the theme or a tint of `below` when the two are too close.
+priv fn soft_panel(fill: Color, below: Color, window: Color, card: Color) -> Color {
+    if gap(fill, below) >= MIN_GAP { return fill }
+    for other in [window, card] { if gap(other, below) >= MIN_GAP && other.is_dark() == fill.is_dark() { return other } }
+    away(below, SOFT_PANEL)
+}
+
+/// `color`, lighter when it is dark and darker when it is light.
+priv fn away(color: Color, by: Pair) -> Color {
+    if color.is_dark() { color.tint(WHITE, by.dark) } else { color.tint(BLACK, by.light) }
+}
+
+/// `color` with the given alpha, or more where `text` on it could get hard to read. That is
+/// measured over white and black, so it holds for whatever is behind it. Text never has to be
+/// easier to read than on the solid color.
+priv fn see_through(color: Color, text: Color, alpha: Pair) -> Color {
+    let wanted = std.f32.min(MIN_CONTRAST, contrast(text, color))
+    let solid = color.alpha(1.0)
+    let a = alpha.pick(color.is_dark())
+    while a < 1.0 && (contrast(text, WHITE.tint(solid, a)) < wanted || contrast(text, BLACK.tint(solid, a)) < wanted) {
+        a += SEE_THROUGH_STEP
+    }
+    color.alpha(std.f32.min(a, 1.0))
+}
+
+/// The edge of a raised control, whose top may catch the light.
+pub fn Tokens.control_edge(t: Tokens) -> Edge {
+    match t.style {
+        .Tactile | .Soft => Edge { top: t.control_border, bottom: t.control_border }
+        .Glass => glass_edge(GLASS_CONTROL_LIGHT, GLASS_CONTROL_SHADE, t.dark)
+    }
+}
+
+priv fn glass_edge(light: Pair, shade: Pair, dark: bool) -> Edge {
+    Edge { top: WHITE.alpha(light.pick(dark)), bottom: BLACK.alpha(shade.pick(dark)) }
+}
+
+/// Whether the sidebar shows the blurred desktop, where that can be blurred.
+pub fn Tokens.wants_desktop(t: Tokens) -> bool { t.style == .Glass }
+
+/// Whether dialogs blur what is behind them. Nothing around them may fade then.
+pub fn Tokens.blurs_dialogs(t: Tokens) -> bool { t.style == .Glass && t.can_blur }
+
+/// Whether the header bar of the main window has the color of the terminal below it.
+pub fn Tokens.header_continues_terminal(t: Tokens) -> bool { t.style != .Tactile }
+
+/// Whether buttons in header bars are only an icon until they are pointed at.
+pub fn Tokens.bare_header_buttons(t: Tokens) -> bool { t.style != .Tactile }
+
+/// The color of a hovered control filled with `fill`, whose text stays `text`.
+pub fn Tokens.hover_on(t: Tokens, fill: Color, text: Color) -> Color {
+    match t.style { .Tactile => t.hover, .Soft | .Glass => fill.tint(text, SOFT_HOVER) }
+}
+
+/// The same for buttons in a menu.
+pub fn Tokens.menu_hover_on(t: Tokens, fill: Color, text: Color) -> Color {
+    match t.style { .Tactile => t.menu_hover, .Soft | .Glass => fill.tint(text, SOFT_HOVER) }
+}
+
+/// The color of a pressed control filled with `fill`, whose text stays `text`.
+pub fn Tokens.press_on(t: Tokens, fill: Color, text: Color) -> Color {
+    match t.style { .Tactile => t.accent, .Soft | .Glass => fill.tint(text, SOFT_PRESS) }
+}
+
+/// The hovered and the pressed color of a control that already has a strong one, such as a selected
+/// or a destructive button.
+pub fn Tokens.solid_hover_press(t: Tokens, fill: Color, text: Color) -> (Color, Color) {
+    match t.style { .Tactile => (fill, fill), .Soft | .Glass => (t.hover_on(fill, text), t.press_on(fill, text)) }
+}
+
+/// The hovered and the pressed color of a button without a fill, on any background.
+pub fn bare_hover_press(icon: Color) -> (Color, Color) { (icon.alpha(SOFT_HOVER), icon.alpha(SOFT_PRESS)) }
+
+/// The fill of a list or card that would be `fill`, on `below`. Styles without an outline there
+/// pick another color when the two are too close.
+pub fn Tokens.panel(t: Tokens, fill: Color, below: Color) -> Color {
+    match t.style {
+        .Tactile => fill
+        .Soft => soft_panel(fill, below, t.window, t.card)
+        .Glass => see_through(soft_panel(fill, below, t.window, t.card), t.card_text, GLASS_PANEL)
+    }
+}
+
+/// The fill of a text field that would be `fill`, on `below`.
+pub fn Tokens.field(t: Tokens, fill: Color, below: Color) -> Color {
+    let soft = if fill.is_dark() == below.is_dark() { away(below, SOFT_FIELD) } else { fill }
+    match t.style { .Tactile => fill, .Soft => soft, .Glass => see_through(soft, t.card_text, GLASS_PANEL) }
+}
+
+/// The outline of a text field.
+pub fn Tokens.field_border(t: Tokens, focused: bool) -> Color { t.field_border_or(if focused { t.accent } else { t.ink }, focused) }
+
+/// The same, but always `tactile` in the tactile style.
+pub fn Tokens.field_border_or(t: Tokens, tactile: Color, focused: bool) -> Color {
+    match t.style { .Tactile => tactile, .Soft | .Glass => if focused { t.accent } else { TRANSPARENT } }
+}
+
+/// An outline for pills, whose fill is enough in most styles.
+pub fn Tokens.outline(t: Tokens, tactile: Color) -> Color {
+    match t.style { .Tactile => tactile, .Soft | .Glass => TRANSPARENT }
+}
+
+/// The shadow of a small raised part. `x` and `y` are its offset in the tactile style.
+pub fn Tokens.lift(t: Tokens, x: f32, y: f32) -> Shadow {
+    match t.style { .Tactile => hard(x, y, t.shadow), .Soft | .Glass => t.shadow_control }
+}
+
+/// These tokens for a header bar over a terminal of the color `below`, in styles where it
+/// continues the terminal.
+pub fn Tokens.with_header_like(t: Tokens, below: Color) -> Tokens {
+    let out = t.clone()
+    if !t.header_continues_terminal() { return out }
+    out.header = below
+    if contrast(t.header_text, below) < MIN_CONTRAST { out.header_text = if below.is_dark() { WHITE } else { BLACK } }
+    out
+}

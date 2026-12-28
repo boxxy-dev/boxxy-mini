@@ -1,0 +1,261 @@
+// Written by tools/icons. Change that, not this file.
+namespace bx.icons
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum Icon {
+    Box3d
+    Appearance
+    Bell
+    BookmarkFilled
+    Bug
+    BuildCircle
+    CelestialLoader
+    Chat
+    ChatNone
+    CheckRound
+    Clock
+    ComicBubble
+    Console
+    CrossSmall
+    DialogWarning
+    DockLeft
+    DocumentEdit
+    Down
+    DragHandle
+    EditClear
+    EditClearAll
+    EditCopy
+    EditFind
+    EntryClear
+    ExpandVertical
+    ExternalLink
+    File
+    FolderOpen
+    FolderRemote
+    FolderSilhouette
+    Git
+    GitBranch
+    Globe
+    Image
+    Left
+    Lock
+    MediaPlaybackPause
+    MediaPlaybackStart
+    MediaPlaybackStop
+    Minus
+    Monitor
+    ObjectSelect
+    ObjectSelect2
+    OpenMenu
+    Pager
+    PaperPlane
+    Pencil
+    Plus
+    Python
+    Right
+    Running
+    Settings
+    Spinner
+    SplitClose
+    SplitHorizontal
+    SplitMaximize
+    SplitUnmaximize
+    SplitVertical
+    TabNew
+    TabOverview
+    Terminal
+    TerminalWorking
+    TextLeft
+    Timer
+    Tui
+    Up
+    UpArrowInAStar
+    UserBookmarks
+    UserTrash
+    UtilitiesTerminal
+    Vibe
+    ViewFullscreen
+    ViewMore
+    ViewPin
+    ViewRefresh
+    ViewRestore
+    VisualBell
+    Walking2
+    WindowClose
+    WindowNew
+    ZoomFit
+    ZoomFitBest
+}
+
+pub const ALL: [Icon; 82] = [
+    .Box3d
+    .Appearance
+    .Bell
+    .BookmarkFilled
+    .Bug
+    .BuildCircle
+    .CelestialLoader
+    .Chat
+    .ChatNone
+    .CheckRound
+    .Clock
+    .ComicBubble
+    .Console
+    .CrossSmall
+    .DialogWarning
+    .DockLeft
+    .DocumentEdit
+    .Down
+    .DragHandle
+    .EditClear
+    .EditClearAll
+    .EditCopy
+    .EditFind
+    .EntryClear
+    .ExpandVertical
+    .ExternalLink
+    .File
+    .FolderOpen
+    .FolderRemote
+    .FolderSilhouette
+    .Git
+    .GitBranch
+    .Globe
+    .Image
+    .Left
+    .Lock
+    .MediaPlaybackPause
+    .MediaPlaybackStart
+    .MediaPlaybackStop
+    .Minus
+    .Monitor
+    .ObjectSelect
+    .ObjectSelect2
+    .OpenMenu
+    .Pager
+    .PaperPlane
+    .Pencil
+    .Plus
+    .Python
+    .Right
+    .Running
+    .Settings
+    .Spinner
+    .SplitClose
+    .SplitHorizontal
+    .SplitMaximize
+    .SplitUnmaximize
+    .SplitVertical
+    .TabNew
+    .TabOverview
+    .Terminal
+    .TerminalWorking
+    .TextLeft
+    .Timer
+    .Tui
+    .Up
+    .UpArrowInAStar
+    .UserBookmarks
+    .UserTrash
+    .UtilitiesTerminal
+    .Vibe
+    .ViewFullscreen
+    .ViewMore
+    .ViewPin
+    .ViewRefresh
+    .ViewRestore
+    .VisualBell
+    .Walking2
+    .WindowClose
+    .WindowNew
+    .ZoomFit
+    .ZoomFitBest
+]
+
+/// How `i` is drawn.
+pub fn drawing(i: Icon) -> Drawing {
+    match i {
+        .Box3d => part_1(0)
+        .Appearance => part_1(1)
+        .Bell => part_1(2)
+        .BookmarkFilled => part_1(3)
+        .Bug => part_1(4)
+        .BuildCircle => part_1(5)
+        .CelestialLoader => part_1(6)
+        .Chat => part_1(7)
+        .ChatNone => part_1(8)
+        .CheckRound => part_1(9)
+        .Clock => part_1(10)
+        .ComicBubble => part_1(11)
+        .Console => part_1(12)
+        .CrossSmall => part_1(13)
+        .DialogWarning => part_1(14)
+        .DockLeft => part_1(15)
+        .DocumentEdit => part_1(16)
+        .Down => part_1(17)
+        .DragHandle => part_1(18)
+        .EditClear => part_1(19)
+        .EditClearAll => part_1(20)
+        .EditCopy => part_1(21)
+        .EditFind => part_1(22)
+        .EntryClear => part_1(23)
+        .ExpandVertical => part_1(24)
+        .ExternalLink => part_1(25)
+        .File => part_1(26)
+        .FolderOpen => part_1(27)
+        .FolderRemote => part_1(28)
+        .FolderSilhouette => part_1(29)
+        .Git => part_1(30)
+        .GitBranch => part_1(31)
+        .Globe => part_1(32)
+        .Image => part_1(33)
+        .Left => part_1(34)
+        .Lock => part_1(35)
+        .MediaPlaybackPause => part_1(36)
+        .MediaPlaybackStart => part_1(37)
+        .MediaPlaybackStop => part_1(38)
+        .Minus => part_1(39)
+        .Monitor => part_2(0)
+        .ObjectSelect => part_2(1)
+        .ObjectSelect2 => part_2(2)
+        .OpenMenu => part_2(3)
+        .Pager => part_2(4)
+        .PaperPlane => part_2(5)
+        .Pencil => part_2(6)
+        .Plus => part_2(7)
+        .Python => part_2(8)
+        .Right => part_2(9)
+        .Running => part_2(10)
+        .Settings => part_2(11)
+        .Spinner => part_2(12)
+        .SplitClose => part_2(13)
+        .SplitHorizontal => part_2(14)
+        .SplitMaximize => part_2(15)
+        .SplitUnmaximize => part_2(16)
+        .SplitVertical => part_2(17)
+        .TabNew => part_2(18)
+        .TabOverview => part_2(19)
+        .Terminal => part_2(20)
+        .TerminalWorking => part_2(21)
+        .TextLeft => part_2(22)
+        .Timer => part_2(23)
+        .Tui => part_2(24)
+        .Up => part_2(25)
+        .UpArrowInAStar => part_2(26)
+        .UserBookmarks => part_2(27)
+        .UserTrash => part_2(28)
+        .UtilitiesTerminal => part_2(29)
+        .Vibe => part_2(30)
+        .ViewFullscreen => part_2(31)
+        .ViewMore => part_2(32)
+        .ViewPin => part_2(33)
+        .ViewRefresh => part_2(34)
+        .ViewRestore => part_2(35)
+        .VisualBell => part_2(36)
+        .Walking2 => part_2(37)
+        .WindowClose => part_2(38)
+        .WindowNew => part_2(39)
+        .ZoomFit => part_3(0)
+        .ZoomFitBest => part_3(1)
+    }
+}

@@ -1,0 +1,108 @@
+/// Unpacks archives that come from the network.
+namespace bx.fetch
+
+/// What an archive has to look like.
+pub struct Shape {
+    /// The one folder at the top. It is left out of the paths below.
+    pub top: str
+    /// The folders and files that may be in it, such as `share/` and `bin/example`.
+    pub inside: Vec<str>
+    /// The most bytes of all files together, and the most files.
+    pub most_bytes: u64
+    pub most_files: u64
+}
+
+priv const STEP: u64 = 262_144
+
+/// The file that is being written.
+priv linear struct Crate { to: str, open: Option<std.os.Fd> = .None, files: u64 = 0, bytes: u64 = 0 }
+
+/// Unpacks a `.tar.gz` file into `to`, an empty folder. Refuses links, paths that lead elsewhere, and
+/// everything that `shape` doesn't name. After a failure, some of the files are there.
+pub fn unpack(archive: str, to: str, shape: Shape) needs { std.sys.Fs, std.os.Libc } fails { Failed } {
+    let fd = std.sys.Fs.open(archive, .Read) catch { e => fail Failed { why: disk(e) } }
+    defer std.sys.Fs.close_quiet(move fd)
+    // The headers and the padding count too.
+    let gz = std.compress.gzip.Reader.with_options(fd.borrow(), std.compress.gzip.Options { max_out: shape.most_bytes + (shape.most_files + 64) * 2048 })
+    let reader = tar.Reader.with_options(tar.Options.extract())
+    let crate = Crate { to: to.clone() }
+    defer crate.close()
+    let some: Vec<u8> = []
+    while inflate(mut gz, mut some)? {
+        reader.push(some)
+        crate.take(mut reader, shape)?
+    }
+    reader.finish()
+    crate.take(mut reader, shape)?
+    reader.expect_end() catch { e => fail Failed { why: .BadArchive("$e") } }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(to)) catch { e => fail Failed { why: disk(e) } }
+}
+
+/// Whether there is more.
+priv fn inflate(mut gz: std.compress.gzip.Reader, mut out: Vec<u8>) -> bool needs { std.os.Libc } fails { Failed } {
+    out.clear()
+    try { gz.next(mut out, STEP)? is .Some(_) } catch {
+        std.os.Errno { code } => fail Failed { why: .Disk("error $code") }
+        std.compress.gzip.Error.OutputTooLarge => fail Failed { why: .TooLarge }
+        std.compress.gzip.Error.Truncated => fail Failed { why: .BadArchive("it is cut off") }
+        _ => fail Failed { why: .BadArchive("it is damaged") }
+    }
+}
+
+/// Writes what has arrived.
+priv fn Crate.take(mut c: Crate, mut r: tar.Reader, shape: Shape) needs { std.sys.Fs } fails { Failed } {
+    while true {
+        let step = r.next() catch { e => fail Failed { why: .BadArchive("$e") } }
+        match step {
+            .Entry { header } => c.begin(header, shape)?
+            .Data { at, len } => {
+                c.bytes += len
+                if c.bytes > shape.most_bytes { fail Failed { why: .TooLarge } }
+                if c.open is .Some(fd) { std.sys.Fs.write_all(fd, r.buffer()[at..at + len]) catch { e => fail Failed { why: disk(e) } } }
+            }
+            .EntryEnd => c.end()?
+            .NeedMore | .End => return
+        }
+    }
+}
+
+priv fn Crate.begin(mut c: Crate, h: tar.Header, shape: Shape) needs { std.sys.Fs } fails { Failed } {
+    let path = h.path.clone()
+    while path.ends_with("/") { path = path[..path.len() - 1].clone() }
+    let is_dir = h.kind == .Directory
+    if is_dir && path == shape.top { return }
+    let start = "${shape.top}/"
+    if !(is_dir || h.kind == .Regular) || !path.starts_with(start) { fail Failed { why: .BadArchive("$path doesn't belong there") } }
+    let rest = path[start.len()..].clone()
+    let full = if is_dir { "$rest/" } else { rest.clone() }
+    // A folder may also be one on the way to what is expected.
+    if !shape.inside.any({ i => full == i || (i.ends_with("/") && full.starts_with(i)) || (is_dir && i.starts_with(full)) }) { fail Failed { why: .BadArchive("$path doesn't belong there") } }
+    let at = std.path.join(c.to, rest)
+    try {
+        if is_dir { std.sys.Fs.make_dir_all(at)? } else {
+            c.files += 1
+            if c.files > shape.most_files { fail Failed { why: .TooLarge } }
+            std.sys.Fs.make_dir_all(std.path.parent(at) ?? c.to.clone())?
+            let mode: u32 = if (h.mode & 0o100) != 0 { 0o755 } else { 0o644 }
+            let new = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(at), .CreateNew, mode)?
+            let old = std.mem.replace(mut c.open, .Some(move new))
+            if move old is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+        }
+    } catch {
+        std.sys.IoError { path: which, kind } => fail Failed { why: .Disk("$which: $kind") }
+        Failed { why } => fail Failed { why }
+    }
+}
+
+priv fn Crate.end(mut c: Crate) needs { std.sys.Fs } fails { Failed } {
+    let open = std.mem.replace(mut c.open, .None)
+    let .Some(fd) = move open else { return }
+    defer std.sys.Fs.close_quiet(move fd)
+    // A crash of the computer must not leave a program with holes in it.
+    std.sys.Fs.sync(fd, .Ordered) catch { e => fail Failed { why: disk(e) } }
+}
+
+priv fn Crate.close(move c: Crate) needs { std.sys.Fs } {
+    let Crate { open, .. } = move c
+    if move open is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+}

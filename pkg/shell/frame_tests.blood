@@ -1,0 +1,248 @@
+/// The window as the user sees it, without a real one.
+namespace bx.shell
+
+struct Rig { w: ui.Scene<Event<()>>, f: Frame<bx.ext.NoExtension>, shell: ui.FakeShell, now: u64 = 0 }
+
+priv fn show(f: Frame<bx.ext.NoExtension>, mut v: ui.View<Event<()>>) { v.stack("root", ui.Box { h: .Fill }) { mut v =>
+    f.view(mut v)
+    v.key(.F { n: 24 }, ui.Mods {}, .Wake)
+} }
+
+priv fn hear(mut f: Frame<bx.ext.NoExtension>, move e: Event<()>, move cmds: ui.Cmds<Event<()>>) -> ui.Cmds<Event<()>> {
+    f.update(move e, ui.key("root"), mut cmds)
+    cmds
+}
+
+/// A window with some tabs, whose first one shows.
+fn Rig.new(tabs: u64) -> Rig {
+    let theme = bx.theme.boxxy_dark()
+    let f = Frame.new<bx.ext.NoExtension>(bx.kit.Kit { tokens: theme.tokens() }, bx.ext.NoExtension {}, Start {
+        settings: bx.settings.Settings {}, keymap: bx.keys.keymap(bx.keys.actions(), []), home: "/home/me"
+    })
+    for i in 0..tabs { let _ = f.open_tab(.Some("/home/me/tab$i")) }
+    let _ = f.set_chrome(ui.ChromeState { own_titlebar: true })
+    let r = Rig { w: ui.Scene.open<Event<()>>(1024, 1200.0, 800.0), f: move f, shell: ui.FakeShell {} }
+    r.step()
+    r.tell(.Window(ui.WindowInfo { w: 1200.0, h: 800.0, scale: 1.0, focused: true }))
+    let _ = r.f.tabs.select(0)
+    r.f.asks.clear()
+    r.step()
+    r
+}
+
+fn Rig.step(mut r: Rig) { let _ = r.w.step_with(r.f, mut r.shell, ui.OutlineText {}, show) }
+
+fn Rig.send(mut r: Rig, ev: ui.Input) {
+    r.w.input_with(mut r.f, ev, show, hear)
+    r.step()
+}
+
+/// Something that happens outside of the view.
+fn Rig.tell(mut r: Rig, move e: Event<()>) {
+    let cmds = ui.Cmds.new<Event<()>>()
+    r.f.update(move e, ui.key("root"), mut cmds)
+    r.w.invalidate()
+    r.step()
+}
+
+/// Moves the keyboard to where the window last said, because `tell` can't.
+fn Rig.settle(mut r: Rig) {
+    r.f.told = .Nothing
+    r.key(.F { n: 24 }, ui.Mods {})
+}
+
+fn Rig.key(mut r: Rig, key: ui.KeyIn, mods: ui.Mods) { r.send(.Key { key, mods }) }
+
+/// Lets a second pass, so that whatever moves comes to rest.
+fn Rig.wait(mut r: Rig) {
+    for _ in 0..60 {
+        r.now += 16_666_667
+        r.send(.Tick { now_ns: r.now })
+    }
+}
+
+/// A key for the terminal that shows.
+fn Rig.type_key(mut r: Rig, key: ui.KeyIn, mods: ui.Mods) {
+    let e = ui.InputEvent { kind: .Key { key, repeat: false }, x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }, mods, time_ns: 0 }
+    r.tell(.Pane { id: r.f.active_pane() ?? 0, event: .Input(move e) })
+}
+
+/// The middle of tab `at`.
+fn Rig.tab(r: Rig, at: u64) -> (f32, f32) {
+    let l = layout(r.f)
+    (r.f.tab_left(l, at) + l.tab * 0.5, HEADER * 0.5)
+}
+
+fn Rig.press(mut r: Rig, at: (f32, f32)) {
+    r.send(.Move { x: at.0, y: at.1 })
+    r.send(.Down { x: at.0, y: at.1 })
+}
+
+fn Rig.let_go(mut r: Rig, at: (f32, f32)) { r.send(.Up { x: at.0, y: at.1 }) }
+
+/// A press on tab `id`, for buttons that the scene doesn't know.
+fn Rig.press_tab(mut r: Rig, id: u64, button: ui.Button, clicks: u32 = 1) {
+    let e = ui.InputEvent { kind: .Down { button, clicks }, x: 9.0, y: 9.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 100.0, h: 34.0 }, mods: ui.Mods {}, time_ns: 0 }
+    r.tell(.Tab { id, input: move e })
+}
+
+fn Rig.order(r: Rig) -> Vec<u64> { [t.id for t in r.f.tabs.items] }
+
+const CTRL_SHIFT: ui.Mods = ui.Mods { cmd: true, shift: true }
+
+test "shortcuts open, switch and close tabs, and other keys go to the terminal" {
+    let r = Rig.new(2)
+    r.type_key(.Char { ch: 116 }, CTRL_SHIFT)
+    assert r.order() == [1, 2, 3] && r.f.tabs.active_id() == .Some(3)
+    assert r.f.live[2].folder == .Some("/home/me/tab0")
+    r.type_key(.Tab, ui.Mods { cmd: true })
+    assert r.f.tabs.active_id() == .Some(1)
+    r.type_key(.Char { ch: 119 }, CTRL_SHIFT)
+    assert r.order() == [2, 3] && r.f.gone.len() == 1
+    let id = r.f.tabs.active_id() ?? 0
+    r.type_key(.Char { ch: 97 }, ui.Mods {})
+    assert r.order() == [2, 3] && r.f.tabs.active_id() == .Some(id)
+}
+
+test "a dragged tab changes its place, and Escape brings it back" {
+    let r = Rig.new(4)
+    let from = r.tab(0)
+    let to = r.tab(2)
+    r.press(from)
+    r.send(.Move { x: from.0 + 3.0, y: from.1 })
+    assert r.f.tabs.drag is .None
+    r.send(.Move { x: to.0, y: to.1 })
+    assert r.order() == [2, 3, 1, 4] && r.f.tabs.active_id() == .Some(1)
+    r.key(.Escape, ui.Mods {})
+    assert r.order() == [1, 2, 3, 4] && r.f.press is .None
+    r.let_go(to)
+    r.wait()
+    r.press(from)
+    r.send(.Move { x: to.0, y: to.1 })
+    r.let_go(to)
+    assert r.order() == [2, 3, 1, 4] && r.f.tabs.drag is .None
+}
+
+test "the middle button closes a tab, and two clicks make the window large" {
+    let r = Rig.new(3)
+    r.press_tab(2, .Middle)
+    assert r.order() == [1, 3]
+    r.press_tab(3, .Left, 2)
+    assert r.f.asks == [.Maximize]
+}
+
+test "the empty part of the header bar moves the window" {
+    let r = Rig.new(1)
+    r.press((700.0, 22.0))
+    assert r.f.asks == [.Move]
+}
+
+test "the menu of a tab names it, and the terminal gets the keyboard back" {
+    let r = Rig.new(2)
+    r.press_tab(2, .Right)
+    assert r.f.menu is .Some(_) && r.f.tabs.active_id() == .Some(1)
+    assert !r.f.live[0].pane.is_focused()
+    r.tell(.Menu(.Paint(.Some(.Red))))
+    assert r.f.menu is .None && r.f.tabs.items[1].color == .Some(.Red)
+    assert r.f.live[0].pane.is_focused()
+    r.f.open_menu(2)
+    if r.f.menu is .Some(m) { assert m.title.text.value.is_empty() }
+    r.tell(.Menu(.Rename))
+    assert r.f.tabs.items[1].custom is .None
+    r.f.open_menu(1)
+    r.tell(.Menu(.CloseOthers))
+    assert r.order() == [1]
+}
+
+test "a sidebar leaves room for the terminal, and its width goes in steps" {
+    let r = Rig.new(1)
+    let whole = layout(r.f).width
+    r.f.run(.ToggleSidebar)
+    r.tell(.Wake)
+    let l = layout(r.f)
+    assert whole == 1200.0 && l.sidebar == 400.0 && l.width == 1200.0 - l.left
+    let edge: (f32, f32) = (l.left - 3.0, 400.0)
+    r.wait()
+    r.press(edge)
+    r.send(.Move { x: edge.0 + 57.0, y: 400.0 })
+    assert layout(r.f).sidebar == 450.0 && r.f.asks.is_empty()
+    r.send(.Move { x: 1190.0, y: 400.0 })
+    assert layout(r.f).width >= CONTENT_MIN
+    r.let_go((1190.0, 400.0))
+    assert r.f.asks == [.Save]
+}
+
+test "tabs get narrower until they scroll, and the one that shows is always in sight" {
+    let r = Rig.new(3)
+    assert layout(r.f).tab == TAB_MAX
+    for _ in 0..20 { r.tell(.NewTab) }
+    let l = layout(r.f)
+    assert l.tab == TAB_MIN
+    let right = r.f.tab_left(l, 22) + l.tab
+    assert (right - l.strip - l.shown).abs() < 1.0
+    r.tell(.Scroll(-10000.0))
+    assert r.f.scroll == 0.0
+    assert r.f.run(.PrevTab) && r.f.scroll > 0.0
+}
+
+test "a bell rings for tabs in the background until they are looked at" {
+    let r = Rig.new(2)
+    r.f.live[1].pane.show("\x07", 0)
+    r.f.take_notices(1)
+    assert r.f.tabs.items[1].bell is .Some(_)
+    assert r.f.run(.NextTab) && r.f.tabs.items[1].bell is .None
+}
+
+test "larger text asks the app, and the size of the desktop's text widens nothing else" {
+    let r = Rig.new(1)
+    assert r.f.run(.ZoomIn) && r.f.run(.ResetZoom) && r.f.asks == [.Zoom(.Some(1)), .Zoom(.None)]
+    let before = layout(r.f)
+    r.f.configure(bx.settings.Settings {}, bx.theme.boxxy_light(), 1.5)
+    assert r.f.kit.zoom == 1.5 && layout(r.f).tab == before.tab
+}
+
+test "corners are round only while the window floats on the desktop" {
+    let r = Rig.new(1)
+    assert r.f.corner() == 0.0
+    let floating = ui.ChromeState { own_titlebar: true, transparent: true }
+    let _ = r.f.set_chrome(floating)
+    assert r.f.corner() == 10.0
+    for c in [ui.ChromeState { maximized: true, ..floating }, ui.ChromeState { tiled: true, ..floating }, ui.ChromeState { fullscreen: true, ..floating }] {
+        let _ = r.f.set_chrome(c)
+        assert r.f.corner() == 0.0
+    }
+}
+
+test "the sidebar slides in from outside, and the window buttons stay where they are" {
+    let r = Rig.new(1)
+    let content = ui.key("root").child("content").child("column")
+    for opening in [true, false] {
+        r.f.run(.ToggleSidebar)
+        r.tell(.Wake)
+        let moving: u32 = 0
+        for _ in 0..30 {
+            r.now += 16_666_667
+            r.send(.Tick { now_ns: r.now })
+            let column = r.w.rect_of(content) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+            assert (column.x + column.w - 1200.0).abs() < 1.0
+            if r.w.rect_of(ui.key("root").child("side").child("dock")) is .Some(dock) {
+                assert (dock.x + dock.w - column.x).abs() < 1.0
+                if dock.x < -1.0 { moving += 1 }
+            }
+        }
+        assert moving > 5
+        assert r.f.sidebar.open == opening
+    }
+}
+
+test "Vi mode keeps the keys from the program, and its shortcut and those of the window go on working" {
+    let r = Rig.new(1)
+    r.type_key(.Char { ch: 118 }, ui.Mods { cmd: true, shift: true })
+    assert !r.f.live[0].pane.is_vi()
+    assert r.f.run(.ToggleViMode) && r.f.live[0].pane.is_vi()
+    r.type_key(.Char { ch: 116 }, CTRL_SHIFT)
+    assert r.order() == [1, 2]
+    let _ = r.f.tabs.select(0)
+    assert r.f.live[0].pane.is_vi() && !r.f.live[1].pane.is_vi()
+    assert r.f.run(.ToggleViMode) && !r.f.live[0].pane.is_vi()
+}

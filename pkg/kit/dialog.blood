@@ -1,0 +1,124 @@
+/// Dialogs in the middle of the window, and short messages at its bottom.
+namespace bx.kit
+
+priv const MARGIN: f32 = 24.0
+priv const DIALOG_RADIUS: f32 = 12.0
+/// How large a dialog is when it starts to open. It swings a little, as those of GNOME do.
+priv const SMALL: f32 = 0.8
+priv const OPENING: motion.Token = motion.Token { enter: motion.Spring { duration: 0.28, bounce: 0.38 }, exit: motion.Spring { duration: 0.13, bounce: 0.0 } }
+
+@derive(Copy)
+pub struct Dialog {
+    pub open: bool
+    pub width: f32
+    /// Fixed, or as high as its content.
+    pub height: Option<f32> = .None
+    /// `DialogFrame` for those whose parts fill themselves.
+    pub surface: bx.theme.Surface = .Dialog
+    pub pad: ui.Insets = ui.Insets.zero()
+    pub gap: f32 = 0.0
+    /// How far below the middle of the window it is.
+    pub lower: f32 = 0.0
+}
+
+/// How high a dialog can get.
+pub fn dialog_room(window: ui.Size) -> f32 { std.num.max<f32>(window.h - 2.0 * MARGIN, 200.0) }
+
+/// A dialog over the window, which gets darker. Declare it last in the root of the window, a
+/// stack, also while it is closed, or it can't move out. `close` comes when the user presses beside
+/// it, or Escape.
+@inline
+pub fn Kit.dialog<Msg: std.Clone>(k: Kit, mut v: ui.View<Msg>, key: str, d: Dialog, move close: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let shown = v.spring(key, if d.open { 1.0 } else { 0.0 }, OPENING)
+    if !d.open && shown <= 0.01 { return }
+    let window = v.vp()
+    // Never quite invisible, or its fields could not get the keyboard when it opens.
+    let part = std.num.max<f32>(ui.clamp01(shown), 0.01)
+    v.stack("${key}-beside", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(paint(k.tokens.dialog_dim())), opacity: part, blocks_input: d.open }) }) { _v => }
+    // While it closes, what is below already gets the keyboard and the pointer.
+    if d.open {
+        v.on_click(close.clone())
+        v.decorative()
+    }
+    let w = std.num.min<f32>(d.width, window.w - 2.0 * MARGIN)
+    let most = dialog_room(window)
+    let h: ui.Sizing = match d.height { .Some(h) => .Fixed(std.num.min<f32>(h, most)), .None => .Hug }
+    let line = k.outline_of(d.surface)
+    let pad = ui.Insets { left: d.pad.left + line, top: d.pad.top + line, right: d.pad.right + line, bottom: d.pad.bottom + line }
+    let look = ui.Style { overlay: true, clip_children: true, opacity: part, scale: SMALL + (1.0 - SMALL) * shown, ..k.surface(d.surface, DIALOG_RADIUS) }
+    v.col("${key}-middle", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { left: 0.0, top: 2.0 * d.lower, right: 0.0, bottom: 0.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        v.col(key, ui.Box { w: .Fixed(w), h, max_h: most, gap: d.gap, pad, style: v.style(look) }) { mut v =>
+            v.key(.Escape, ui.Mods {}, move close)
+            body(mut v)
+        }
+    }
+}
+
+/// What a question asks, above its answers: a heading and a sentence, in the middle.
+pub fn Kit.question<Msg>(k: Kit, mut v: ui.View<Msg>, title: str, text: str) {
+    let ink = k.tokens.popover_text
+    k.text(mut v, "title", title, bx.theme.TITLE_2, ink, .Center)
+    if !text.is_empty() { k.text(mut v, "text", text, bx.theme.BODY, faded(ink, 0.9), .Center) }
+}
+
+pub struct Toast {
+    /// The small colored first line. Without one, `text` is a single bold line.
+    pub title: str = ""
+    pub title_color: Option<bx.theme.Color> = .None
+    pub text: str
+    /// The label of its button.
+    pub action: str = ""
+    /// Whether the pointer is over it, as the last `Over` said.
+    pub over: bool = false
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ToastEvent {
+    Act
+    Close
+    /// The pointer came over it, or left it.
+    Over(bool)
+}
+
+/// How long the user needs to read a message, in seconds.
+pub fn reading_time(text: str) -> f32 {
+    let count: f32 = 0.0
+    for _ in text.chars() { count += 1.0 }
+    std.num.max<f32>(3.0, count * 0.06)
+}
+
+priv const TOAST_GAP: f32 = 24.0
+priv const TOAST_TEXT: bx.theme.Text = bx.theme.Text { size: bx.theme.BASE_SIZE * 0.94, weight: 600 }
+priv const TOAST_WIDTH: f32 = 350.0
+
+/// A message at the bottom of the window. It stays until the app drops it. `key` has to be another
+/// one for each message.
+pub fn Kit.toast<Msg>(k: Kit, mut v: ui.View<Msg>, key: str, m: Toast, send: |ToastEvent| -> Msg) {
+    let t = k.tokens
+    let line = k.outline_of(.Toast)
+    let look = ui.Style { overlay: true, fade_enter: true, fade_exit: true, enter_dy: TOAST_GAP * 2.0, ..k.surface(.Toast, DIALOG_RADIUS) }
+    let place = ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: TOAST_GAP }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }
+    v.col("${key}-place", place) { mut v =>
+        let pad = ui.Insets { left: 16.0 + line, top: 7.0, right: 8.0 + line, bottom: 7.0 }
+        v.row(key, ui.Box { w: .Hug, min_h: 48.0, gap: 12.0, align: .Center, pad, style: v.style(look) }) { mut v =>
+            v.col("text", ui.Box { w: .Hug, gap: 1.0, max_w: TOAST_WIDTH + 90.0 }) { mut v =>
+                if m.title.is_empty() { k.text(mut v, "line", m.text, bx.theme.HEADING, t.popover_text) } else {
+                    k.text(mut v, "title", m.title, bx.theme.CAPTION_HEADING, m.title_color ?? t.secondary_readable)
+                    v.col("body", ui.Box { w: .Hug, max_w: TOAST_WIDTH }) { mut v => k.text(mut v, "line", m.text, TOAST_TEXT, t.popover_text) }
+                }
+            }
+            if !m.action.is_empty() { k.button(mut v, "act", Button { label: m.action.clone(), tone: .Suggested }, send(.Act)) }
+            let round = ui.Style { corners: .Circle, hover_bg: .Some(paint(t.window)), focus_for: v.scope_id().child("close"), focus_ring_only: true }
+            v.row("close", ui.Box { align: .Center, justify: .Center, style: v.style(round), ..ui.Box.fixed(28.0, 28.0) }) { mut v =>
+                k.icon(mut v, "icon", bx.icons.Want { icon: .WindowClose, size: 14.0 }, t.popover_text)
+            }
+            finish(mut v, "Close", false, send(.Close))
+        }
+        v.on_input_masked(ui.InputMask.of(.Move).with(.Leave), |move e| match e.kind {
+            .Move => if m.over { .Take } else { .Send(send(.Over(true))) }
+            .Leave => .Send(send(.Over(false)))
+            _ => .Pass
+        })
+        v.describe_live_polite()
+    }
+}

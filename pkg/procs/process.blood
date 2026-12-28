@@ -1,0 +1,143 @@
+/// Running programs, read from `/proc`. Any of them can end between two reads, so what is missing
+/// is simply left out.
+namespace bx.procs
+
+/// A process number is given out again after its process ended. With the start time it is unique.
+@derive(Copy, std.Eq, std.Show)
+pub struct Id { pub pid: u32, pub started: u64 }
+
+@derive(std.Eq, std.Show)
+pub struct Process {
+    pub id: Id
+    /// At most 15 bytes, and chosen by the program itself.
+    pub name: str
+    pub parent: u32
+    pub group: u32
+    pub session: u32
+    /// The group in the foreground of its terminal, or 0.
+    pub front: u32
+    /// It ended, but its parent hasn't asked for the exit code yet.
+    pub ended: bool
+}
+
+/// Something a shell is running.
+@derive(std.Eq, std.Show)
+pub struct Running {
+    pub id: Id
+    /// The whole command.
+    pub command: str
+}
+
+/// Reads the content of a `/proc/PID/stat`.
+pub fn parse_stat(text: str) -> Option<Process> {
+    // The name is in parentheses, and can contain some too.
+    let open = text.find("(") ?? return .None
+    let close = last_index(text, ")") ?? return .None
+    if close < open { return .None }
+    let after = text[close + 1..].clone()
+    let rest = words(after)
+    if rest.len() < 20 { return .None }
+    let pid = number(text[..open].trim())?
+    .Some(Process {
+        id: Id { pid, started: (try std.num.parse_u64(rest[19])).ok()? }
+        name: text[open + 1..close].clone()
+        parent: number(rest[1])?, group: number(rest[2])?, session: number(rest[3])?
+        // -1 without a terminal.
+        front: number(rest[5]) ?? 0
+        ended: rest[0] == "Z" || rest[0] == "X"
+    })
+}
+
+priv fn number(text: str) -> Option<u32> {
+    let n = (try std.num.parse_u64(text)).ok()?
+    if n > std.u32.MAX.to_u64() { .None } else { .Some(n.to_u32()) }
+}
+
+pub fn find(pid: u32) -> Option<Process> needs { std.sys.Fs } { parse_stat(read_lossy("/proc/$pid/stat")?) }
+
+/// Whether this very process still runs.
+pub fn is_running(id: Id) -> bool needs { std.sys.Fs } {
+    let .Some(p) = find(id.pid) else { return false }
+    p.id == id && !p.ended
+}
+
+pub fn all() -> Vec<Process> needs { std.sys.Fs } {
+    let out: Vec<Process> = []
+    for entry in (try std.sys.Fs.list("/proc")).ok() ?? [] {
+        if number(entry.name) is .Some(pid) && find(pid) is .Some(p) { out.push(p) }
+    }
+    out
+}
+
+pub fn args(pid: u32) -> Vec<str> needs { std.sys.Fs } {
+    let text = read_lossy("/proc/$pid/cmdline") ?? ""
+    [a.clone() for a in text.split("\0") if !a.trim().is_empty()]
+}
+
+/// The folder a process is in. None if that was deleted, or the process belongs to someone else.
+pub fn folder(pid: u32) -> Option<str> needs { std.sys.Fs } {
+    let path = (try std.sys.Fs.read_link("/proc/$pid/cwd")).ok()?
+    if (try std.sys.Fs.exists(path)).ok() == .Some(true) { .Some(path) } else { .None }
+}
+
+priv fn read_lossy(path: str) -> Option<str> needs { std.sys.Fs } {
+    .Some((try std.sys.Fs.read(path)).ok()?.into_str_lossy())
+}
+
+/// A shell and all it started, among `procs`: the processes of its session, also when their parent
+/// is gone, and the children of all those, also when they have a session of their own, as under
+/// `sudo`. `known` are members found earlier, which stay in the family when their parent ends.
+/// Processes that ended are left out.
+pub fn family(procs: Vec<Process>, shell: Id, known: Vec<Id>) -> Vec<Process> {
+    // The number of a session is free for others once the shell and all of the session are gone.
+    let is_ours = false
+    for p in procs { if p.id == shell || (p.session == shell.pid && known.contains(p.id)) { is_ours = true } }
+    let pids: Set<u32> = Set.new()
+    for p in procs {
+        if p.id == shell || known.contains(p.id) || (is_ours && p.session == shell.pid) { let _ = pids.insert(p.id.pid) }
+    }
+    let before: u64 = 0
+    while pids.len() > before {
+        before = pids.len()
+        for p in procs { if pids.contains(p.parent) { let _ = pids.insert(p.id.pid) } }
+    }
+    [p.clone() for p in procs if !p.ended && pids.contains(p.id.pid)]
+}
+
+/// The program in the foreground of a shell's terminal, by the name that people know it by. None
+/// while the shell waits for a command.
+pub fn foreground(shell: u32) -> Option<str> needs { std.sys.Fs } {
+    let p = find(shell)?
+    if p.ended { return .None }
+    let busy = p.front != 0 && p.front != p.group
+    if !busy && !is_command(p) { return .None }
+    let leader = if busy { find(p.front) } else { Option.Some(p.clone()) }
+    let is_gone = true
+    if leader is .Some(l) { is_gone = l.ended }
+    if is_gone {
+        // The first program of `a | b` can end before the others.
+        for other in all() { if other.group == p.front && !other.ended { leader = .Some(other.clone()) } }
+    }
+    let .Some(found) = leader else { return .None }
+    .Some(command_name(args(found.id.pid)) ?? found.name)
+}
+
+/// What closing this shell would end, without the shell itself and without helpers of its prompt.
+pub fn running(shell: Id) -> Vec<Running> needs { std.sys.Fs } {
+    let out: Vec<Running> = []
+    for p in family(all(), shell, []) {
+        if p.id == shell { if !is_command(p) { continue } } else if is_prompt_helper(p.name) { continue }
+        let command = std.text.join(args(p.id.pid), " ")
+        out.push(Running { id: p.id, command: if command.is_empty() { p.name.clone() } else { command } })
+    }
+    out
+}
+
+/// Whether a terminal's first process is a program of its own, such as `nvim` or `sh -c …`, and
+/// not a shell that waits for commands.
+priv fn is_command(p: Process) -> bool needs { std.sys.Fs } {
+    if !is_shell(p.name) { return true }
+    let given = args(p.id.pid)
+    for i in 1..given.len() { if given[i] == "-c" { return true } }
+    false
+}

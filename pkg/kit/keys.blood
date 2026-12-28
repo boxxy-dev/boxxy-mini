@@ -1,0 +1,30 @@
+/// From Blood's names for keys to those of shortcuts.
+namespace bx.kit
+
+/// On Linux, Blood calls Ctrl `cmd` and Super `ctrl`.
+pub fn mods_of(m: ui.Mods) -> bx.keys.Mods { bx.keys.Mods { ctrl: m.cmd, alt: m.opt, shift: m.shift, logo: m.ctrl } }
+
+/// None for keys that can't be in a shortcut.
+pub fn key_of(k: ui.KeyIn) -> Option<bx.keys.Key> {
+    .Some(match k {
+        .Tab => .Tab, .Enter => .Enter, .Escape => .Escape, .Backspace => .Backspace, .Space => .Space
+        .Insert => .Insert, .Delete => .Delete, .Home => .Home, .End => .End, .PageUp => .PageUp, .PageDown => .PageDown
+        .Left => .Left, .Right => .Right, .Up => .Up, .Down => .Down
+        .F { n } => .F(n)
+        .Char { ch } => .Char(ch)
+        .Hotkey { .. } => return .None
+    })
+}
+
+/// A shortcut in Blood's names. None for keys that Blood doesn't tell apart.
+pub fn chord_of(c: bx.keys.Chord) -> Option<(ui.KeyIn, ui.Mods)> {
+    let key: ui.KeyIn = match c.key {
+        .Tab => .Tab, .Enter => .Enter, .Escape => .Escape, .Backspace => .Backspace, .Space => .Space
+        .Insert => .Insert, .Delete => .Delete, .Home => .Home, .End => .End, .PageUp => .PageUp, .PageDown => .PageDown
+        .Left => .Left, .Right => .Right, .Up => .Up, .Down => .Down
+        .F(n) => .F { n }
+        .Char(ch) => .Char { ch }
+        _ => return .None
+    }
+    .Some((key, ui.Mods { cmd: c.mods.ctrl, opt: c.mods.alt, shift: c.mods.shift, ctrl: c.mods.logo }))
+}

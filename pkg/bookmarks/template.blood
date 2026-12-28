@@ -1,0 +1,42 @@
+/// The `{{{variable}}}`s of a script.
+namespace bx.bookmarks
+
+/// A variable with its braces, as bytes of the script.
+@derive(std.Eq, std.Show)
+pub struct Variable { pub from: u64, pub to: u64, pub name: str }
+
+/// Every place with a variable, in order. Empty names count, so that they can be shown as such.
+pub fn variables(script: str) -> Vec<Variable> {
+    let out: Vec<Variable> = []
+    let at: u64 = 0
+    while (try script.find_from("{{{", at)).ok() is .Some(from) {
+        at = from + 1
+        let .Some(end) = (try script.find_from("}", from + 3)).ok() else { break }
+        if end == from + 3 || end + 3 > script.len() || script[end..end + 3] != "}}}" { continue }
+        out.push(Variable { from, to: end + 3, name: script[from + 3..end].trim() })
+        at = end + 3
+    }
+    out
+}
+
+/// The names to ask for, each once, in the order of the script.
+pub fn names(script: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in variables(script) { if v.name != "" && !out.contains(v.name) { out.push(v.name.clone()) } }
+    out
+}
+
+/// The script with a value for each of `names`. What a value contains is never filled in again.
+pub fn fill(script: str, names: [str], values: [str]) -> str {
+    let out = ""
+    let at: u64 = 0
+    for v in variables(script) {
+        out.push(script[at..v.from])
+        let value = script[v.from..v.to].clone()
+        for i in 0..names.len() { if names[i] == v.name && i < values.len() { value = values[i].clone() } }
+        out.push(value)
+        at = v.to
+    }
+    out.push(script[at..])
+    out
+}

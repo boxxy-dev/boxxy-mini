@@ -1,0 +1,176 @@
+/// A color to choose freely: a button with the color, and a popup with a square, a bar for the hue,
+/// a field for its code, and colors to start from.
+namespace bx.kit
+
+/// Hue in degrees, saturation and value from 0 to 1.
+@derive(Copy, std.Eq, std.Show)
+pub struct Hsv { pub h: f32, pub s: f32, pub v: f32 }
+
+pub fn Hsv.of(c: bx.theme.Rgb) -> Hsv {
+    let (r, g, b) = (c.r.to_f32() / 255.0, c.g.to_f32() / 255.0, c.b.to_f32() / 255.0)
+    let top = std.num.max<f32>(r, std.num.max<f32>(g, b))
+    let span = top - std.num.min<f32>(r, std.num.min<f32>(g, b))
+    if span <= 0.0 { return Hsv { h: 0.0, s: 0.0, v: top } }
+    let h = if top == r { (g - b) / span } else if top == g { (b - r) / span + 2.0 } else { (r - g) / span + 4.0 }
+    Hsv { h: (if h < 0.0 { h + 6.0 } else { h }) * 60.0, s: span / top, v: top }
+}
+
+pub fn Hsv.rgb(c: Hsv) -> bx.theme.Rgb { bx.theme.Rgb { r: c.channel(5.0), g: c.channel(3.0), b: c.channel(1.0) } }
+
+/// One of red, green and blue, which differ only in where on the circle of hues they start.
+priv fn Hsv.channel(c: Hsv, start: f32) -> u8 {
+    let turned = start + c.h / 60.0
+    let at = turned - 6.0 * std.f32.floor(turned / 6.0)
+    let missing = std.num.clamp<f32>(std.num.min<f32>(at, 4.0 - at), 0.0, 1.0)
+    std.f32.round((c.v - c.v * c.s * missing) * 255.0).to_u8()
+}
+
+/// The strongest color of a hue.
+priv fn pure(hue: f32) -> bx.theme.Color { Hsv { h: hue, s: 1.0, v: 1.0 }.rgb().color() }
+
+pub struct ColorPicker {
+    /// The button it is open at.
+    pub open: Option<ui.Id> = .None
+    /// Keeps the hue while the color is gray.
+    pub color: Hsv = Hsv { h: 0.0, s: 0.0, v: 0.0 }
+    pub code: Input = Input {}
+}
+
+pub enum ColorEvent {
+    Toggle(ui.Id)
+    Close
+    /// A place in the square, both from 0 to 1.
+    Shade { s: f32, v: f32 }
+    Hue(f32)
+    Code(FieldEvent)
+    Preset(bx.theme.Rgb)
+}
+
+pub fn ColorPicker.of(c: bx.theme.Rgb) -> ColorPicker { ColorPicker { color: Hsv.of(c), code: Input.of(c.hex()) } }
+
+/// The new color when it changed.
+pub fn ColorPicker.update<Msg>(mut p: ColorPicker, move e: ColorEvent, mut cmds: ui.Cmds<Msg>) -> Option<bx.theme.Rgb> {
+    let before = p.color.rgb()
+    match move e {
+        .Toggle(button) => if p.open is .Some(_) { p.close(mut cmds) } else {
+            p.open = .Some(button)
+            p.code = Input.of(before.hex())
+        }
+        .Close => p.close(mut cmds)
+        .Shade { s, v } => p.set(Hsv { s: ui.clamp01(s), v: ui.clamp01(v), ..p.color })
+        .Hue(h) => p.set(Hsv { h: std.num.clamp<f32>(h, 0.0, 360.0), ..p.color })
+        .Preset(c) => p.set(Hsv.of(c))
+        .Code(change) => {
+            p.code.update(move change, mut cmds)
+            // What was typed stays as it is, also while it is no color yet.
+            if bx.theme.Rgb.parse(p.code.text.value) is .Some(c) && c != before { p.color = Hsv.of(c) }
+        }
+    }
+    let now = p.color.rgb()
+    if now == before { .None } else { .Some(now) }
+}
+
+priv fn ColorPicker.set(mut p: ColorPicker, color: Hsv) {
+    p.color = color
+    p.code.text.set(color.rgb().hex())
+}
+
+priv fn ColorPicker.close<Msg>(mut p: ColorPicker, mut cmds: ui.Cmds<Msg>) {
+    if p.open is .Some(button) { cmds.focus(button) }
+    p.open = .None
+}
+
+pub fn Kit.color_button<Msg>(k: Kit, mut v: ui.View<Msg>, key: str, name: str, p: ColorPicker, selected: bool, send: |move ColorEvent| -> Msg) {
+    let t = k.tokens
+    let id = v.scope_id().child(key)
+    let open = p.open == .Some(id)
+    let look = shaded(ui.Style {
+        radius: SMALL_RADIUS, border: .Some(paint(if open || selected { t.accent } else { t.control_border })), border_w: t.border
+        ..control(Paint { fill: if open { t.hover } else { t.control }, ..toned(t, t.control, t.card_text) }, false, id)
+    }, t.shadow_control, t.press_shift)
+    v.row(key, ui.Box { align: .Center, justify: .Center, style: v.style(look), ..ui.Box.fixed(28.0, 28.0) }) { mut v => k.plain_dot(mut v, p.color.rgb().color(), 16.0) }
+    finish(mut v, "$name (${p.color.rgb().hex()})", false, send(.Toggle(id)))
+}
+
+pub const PICKER: ui.Size = ui.Size { w: 236.0, h: 140.0 }
+priv const PICKER_PAD: f32 = 12.0
+priv const HUE_BAR: f32 = 12.0
+priv const PIN: f32 = 16.0
+priv const HUE_STEP: f32 = 5.0
+priv const SHADE_STEP: f32 = 0.05
+priv const CORNER: f32 = 6.0
+
+/// The open popup of `p`, or nothing. Draw it where `Kit.popup` says.
+pub fn Kit.color_popup<Msg: std.Clone>(k: Kit, mut v: ui.View<Msg>, key: str, p: ColorPicker, presets: [bx.theme.Rgb], send: |move ColorEvent| -> Msg) {
+    let .Some(button) = p.open else { return }
+    let line = k.outline_of(.Popup)
+    let popup = Popup { at: ui.Float { anchor: button, gap: 4.0, to_end: true }, width: .Fixed(PICKER.w + 2.0 * (PICKER_PAD + line)), pad: PICKER_PAD, gap: 10.0 }
+    k.popup(mut v, key, popup, send(.Close)) { mut v => k.color_fields(mut v, p, presets, send) }
+}
+
+/// What is in that popup, for a column that is open already.
+pub fn Kit.color_fields<Msg: std.Clone>(k: Kit, mut v: ui.View<Msg>, p: ColorPicker, presets: [bx.theme.Rgb], send: |move ColorEvent| -> Msg) {
+    shade_square(mut v, p.color, send)
+    hue_bar(mut v, p.color, send)
+    v.row("code", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.rect("color", ui.Box { style: v.style(ui.Style { radius: CORNER, bg: .Some(paint(p.color.rgb().color())), border: .Some(paint(k.tokens.ink)), border_w: 1.0 }), ..ui.Box.fixed(30.0, 30.0) })
+        let bad = bx.theme.Rgb.parse(p.code.text.value) is .None
+        k.field(mut v, "field", Field { hint: "#RRGGBB", below: k.tokens.popover, height: 30.0, mono: true, invalid: bad }, p.code, |move e| send(.Code(move e)))
+    }
+    if presets.len() > 0 {
+        v.row("presets", ui.Box { gap: 6.0 }) { mut v =>
+            for i in 0..presets.len() {
+                let c = presets[i]
+                let chosen = c == p.color.rgb()
+                let look = ui.Style { radius: CORNER, bg: .Some(paint(c.color())), border: .Some(paint(if chosen { k.tokens.popover_text } else { k.tokens.ink })), border_w: if chosen { 2.0 } else { 1.0 }, focus_for: v.scope_id().index(i) }
+                v.row_ix(i, ui.Box { style: v.style(look), ..ui.Box.fixed(22.0, 22.0) }) { _v => }
+                finish(mut v, c.hex(), false, send(.Preset(c)))
+            }
+        }
+    }
+}
+
+priv fn pin<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, color: bx.theme.Color) {
+    let look = ui.Style { corners: .Circle, bg: .Some(paint(color)), border: .Some(paint(bx.theme.WHITE)), border_w: 2.0, shadow_blur: 1.0, shadow_alpha: 0.45 }
+    v.col("pin", ui.Box { w: .Fixed(x + PIN), h: .Fixed(y + PIN), pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.rect("dot", ui.Box { style: v.style(look), ..ui.Box.fixed(PIN, PIN) })
+    }
+}
+
+priv fn shade(from: bx.theme.Color, to: bx.theme.Color, vertical: bool) -> ui.Style {
+    ui.Style { radius: CORNER, gradient: .Some(ui.Gradient { from: paint(from), to: paint(to), vertical }) }
+}
+
+priv fn shade_square<Msg>(mut v: ui.View<Msg>, c: Hsv, send: |move ColorEvent| -> Msg) {
+    let ring = ui.Style { radius: CORNER, focus_for: v.scope_id().child("shade") }
+    v.stack("shade", ui.Box { style: v.style(ring), ..ui.Box.fixed(PICKER.w, PICKER.h) }) { mut v =>
+        v.rect("hue", ui.Box { style: v.style(shade(bx.theme.WHITE, pure(c.h), false)), ..ui.Box.fixed(PICKER.w, PICKER.h) })
+        v.rect("dark", ui.Box { style: v.style(shade(bx.theme.BLACK.alpha(0.0), bx.theme.BLACK, true)), ..ui.Box.fixed(PICKER.w, PICKER.h) })
+        pin(mut v, c.s * (PICKER.w - PIN), (1.0 - c.v) * (PICKER.h - PIN), c.rgb().color())
+    }
+    v.on_drag(|e| .Some(send(.Shade { s: (e.x - e.rect.x - PIN * 0.5) / (PICKER.w - PIN), v: 1.0 - (e.y - e.rect.y - PIN * 0.5) / (PICKER.h - PIN) })))
+    v.describe_click_label("Saturation and brightness")
+    v.on_key(.Left, ui.Mods {}, send(.Shade { s: c.s - SHADE_STEP, v: c.v }))
+    v.on_key(.Right, ui.Mods {}, send(.Shade { s: c.s + SHADE_STEP, v: c.v }))
+    v.on_key(.Up, ui.Mods {}, send(.Shade { s: c.s, v: c.v + SHADE_STEP }))
+    v.on_key(.Down, ui.Mods {}, send(.Shade { s: c.s, v: c.v - SHADE_STEP }))
+}
+
+priv fn hue_bar<Msg>(mut v: ui.View<Msg>, c: Hsv, send: |move ColorEvent| -> Msg) {
+    let ring = ui.Style { radius: PIN * 0.5, focus_for: v.scope_id().child("hue") }
+    v.stack("hue", ui.Box { justify: .Center, style: v.style(ring), ..ui.Box.fixed(PICKER.w, PIN) }) { mut v =>
+        v.row("colors", ui.Box { h: .Fixed(PIN), align: .Center }) { mut v =>
+            for i in 0..6 {
+                let (a, b): (f32, f32) = (if i == 0 { HUE_BAR * 0.5 } else { 0.0 }, if i == 5 { HUE_BAR * 0.5 } else { 0.0 })
+                let look = ui.Style { radii: .Some(ui.CornerRadii { tl: a, tr: b, br: b, bl: a }), gradient: .Some(ui.Gradient { from: paint(pure(i.to_f32() * 60.0)), to: paint(pure((i + 1).to_f32() * 60.0)) }) }
+                v.row_ix(i, ui.Box { h: .Fixed(HUE_BAR), style: v.style(look) }) { _v => }
+            }
+        }
+        pin(mut v, c.h / 360.0 * (PICKER.w - PIN), 0.0, pure(c.h))
+    }
+    v.on_drag(|e| .Some(send(.Hue((e.x - e.rect.x - PIN * 0.5) / (PICKER.w - PIN) * 360.0))))
+    v.describe_click_label("Hue")
+    v.describe_range(c.h, 0.0, 360.0, true, true)
+    v.on_key(.Left, ui.Mods {}, send(.Hue(c.h - HUE_STEP)))
+    v.on_key(.Right, ui.Mods {}, send(.Hue(c.h + HUE_STEP)))
+}

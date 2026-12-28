@@ -1,0 +1,35 @@
+/// Opens links and files in the programs that the user chose for them.
+namespace bx.desktop
+
+/// Links of these kinds lead to a program that expects them from strangers. Others could start
+/// anything.
+priv const SCHEMES: [str; 3] = ["https", "http", "mailto"]
+
+/// Whether `open_address` would open it.
+pub fn is_allowed(address: str) -> bool {
+    let colon = address.find(":") ?? return false
+    let scheme = std.text.lower(address[..colon])
+    for c in address.chars() { if c <= 32 || c == 127 { return false } }
+    SCHEMES.any({ s => s == scheme })
+}
+
+/// False if the address isn't allowed or nothing can open it.
+pub fn open_address(address: str) -> bool needs { std.sys.Process } { is_allowed(address) && start(address) }
+
+/// Opens a file or folder. The path has to be a full one.
+pub fn open_path(path: str) -> bool needs { std.sys.Process } { path.starts_with("/") && start(path) }
+
+/// Doesn't wait for the program.
+priv fn start(what: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("xdg-open")
+    std.sys.arg(mut cmd, what)
+    let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }) else { return false }
+    match move child.detach() {
+        .Ok(_) => true
+        .Err(e) => {
+            let std.sys.IoDetachError { child, .. } = move e
+            child.abort()
+            false
+        }
+    }
+}

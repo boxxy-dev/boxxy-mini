@@ -1,0 +1,130 @@
+/// A small picture of the window in a theme and style, for choosing between them.
+namespace bx.kit
+
+priv const WINDOW_RADIUS: f32 = 10.0
+priv const STROKE: f32 = 3.0
+
+/// A part of such a picture, with a bar in place of its label.
+@derive(Copy)
+priv struct Piece { w: ui.Sizing = .Fill, h: f32, radius: f32 = 5.0, fill: bx.theme.Color, ink: bx.theme.Color, bar: f32, lift: f32 = 0.0 }
+
+priv struct Miniature { t: bx.theme.Tokens, wide: bool }
+
+priv fn framed(style: ui.Style, width: f32, color: bx.theme.Color) -> ui.Style { ui.Style { border_w: width, border: .Some(paint(color)), ..style } }
+
+/// Fills the width of its container. Below 240 points it gets crowded. A `wide` one needs 450, and shows
+/// all main colors.
+pub fn Kit.miniature<Msg>(_k: Kit, mut v: ui.View<Msg>, key: str, theme: bx.theme.Theme, height: f32, wide: bool = false) {
+    let m = Miniature { t: theme.tokens(), wide }
+    let t = m.t
+    let look = t.preview(2.0, 4.0, 5.0)
+    let frame = framed(ui.Style { radius: WINDOW_RADIUS, bg: .Some(paint(t.window)), clip_children: true }, look.outline, t.ink)
+    v.col(key, ui.Box { h: .Fixed(height), pad: ui.Insets.all(look.outline), style: v.style(shaded(frame, look.shadow)) }) { mut v =>
+        m.header(mut v)
+        bar(mut v, "under-header", .Fill, .Fixed(t.chrome_border), t.ink)
+        v.row("below", ui.Box { h: .Fill }) { mut v =>
+            m.sidebar(mut v)
+            bar(mut v, "beside-sidebar", .Fixed(t.chrome_border), .Fill, t.ink)
+            m.content(mut v)
+        }
+    }
+    v.decorative()
+}
+
+priv fn Miniature.piece<Msg>(m: Miniature, mut v: ui.View<Msg>, key: str, p: Piece) {
+    let t = m.t
+    let look = framed(ui.Style { radius: p.radius, bg: .Some(paint(p.fill)) }, t.preview(1.5, 0.0, 0.0).outline, t.control_border)
+    if p.lift > 0.0 { look = shaded(look, t.preview(0.0, p.lift, p.lift + 0.5).shadow) }
+    v.row(key, ui.Box { w: p.w, h: .Fixed(p.h), align: .Center, justify: .Center, style: v.style(look) }) { mut v => stroke(mut v, "bar", p.bar, STROKE, p.ink) }
+}
+
+/// A line in place of text.
+priv fn stroke<Msg>(mut v: ui.View<Msg>, key: str, w: f32, h: f32, color: bx.theme.Color) { v.rect(key, ui.Box { style: v.style(ui.Style { corners: .Capsule, bg: .Some(paint(color)) }), ..ui.Box.fixed(w, h) }) }
+
+priv fn Miniature.header<Msg>(m: Miniature, mut v: ui.View<Msg>) {
+    let t = m.t
+    let bare = t.bare_header_buttons()
+    v.row("header", ui.Box { h: .Fixed(28.0), gap: 5.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { bg: .Some(paint(t.header)) }) }) { mut v =>
+        let (tab, name): (ui.Sizing, f32) = if m.wide { (.Fixed(104.0), 70.0) } else { (.Fill, 26.0) }
+        m.piece(mut v, "tab", Piece { w: tab, h: 18.0, fill: t.accent, ink: t.accent_text.alpha(0.85), bar: name + 2.0 })
+        m.piece(mut v, "other", Piece { w: tab, h: 18.0, fill: t.control, ink: t.card_text.alpha(0.55), bar: name - 2.0 })
+        v.spacer("rest", if m.wide { .Fill } else { .Fixed(10.0) }, .Fixed(1.0))
+        for i in 0..2 {
+            v.row_at("button", i, ui.Box { align: .Center, justify: .Center, ..ui.Box.fixed(15.0, 15.0) }) { mut v =>
+                if bare { v.rect("icon", ui.Box { style: v.style(ui.Style { radius: 2.0, bg: .Some(paint(t.header_text.alpha(0.80))) }), ..ui.Box.fixed(6.0, 6.0) }) } else {
+                    m.piece(mut v, "icon", Piece { h: 15.0, radius: 4.5, fill: t.control, ink: t.control, bar: 1.0, lift: 1.0 })
+                }
+            }
+        }
+    }
+}
+
+priv fn Miniature.sidebar<Msg>(m: Miniature, mut v: ui.View<Msg>) {
+    let t = m.t
+    let edge = t.preview(0.0, 0.0, 0.0).sidebar
+    let look = if edge.top == edge.bottom { ui.Style { bg: .Some(paint(edge.top)) } } else { ui.Style { gradient: .Some(ui.Gradient { from: paint(edge.top), to: paint(edge.bottom), vertical: true }) } }
+    v.col("sidebar", ui.Box { w: .Fixed(if m.wide { 142.0 } else { 56.0 }), h: .Fill, gap: 12.0, pad: ui.Insets.all(8.0), style: v.style(look) }) { mut v =>
+        m.piece(mut v, "chosen", Piece { h: 18.0, radius: 6.0, fill: t.accent, ink: t.accent_text.alpha(0.88), bar: if m.wide { 72.0 } else { 22.0 }, lift: 1.5 })
+        stroke(mut v, "one", if m.wide { 84.0 } else { 27.0 }, 3.5, t.sidebar_text.alpha(0.45))
+        stroke(mut v, "two", if m.wide { 62.0 } else { 20.0 }, 3.5, t.sidebar_text.alpha(0.45))
+        if m.wide {
+            v.spacer("rest", .Fixed(1.0), .Fill)
+            m.piece(mut v, "highlight", Piece { h: 15.0, radius: 7.5, fill: t.highlight, ink: t.highlight_text.alpha(0.88), bar: 68.0, lift: 1.5 })
+        }
+    }
+}
+
+priv fn Miniature.content<Msg>(m: Miniature, mut v: ui.View<Msg>) {
+    let t = m.t
+    let card = t.preview(2.0, 2.5, 3.0)
+    // How much longer the lines of a wide one are. Its popover lies beside the card.
+    let more: f32 = if m.wide { 4.2 } else { 1.0 }
+    v.stack("content", ui.Box { h: .Fill }) { mut v =>
+        v.col("page", ui.Box { h: .Fill, pad: ui.Insets { left: 12.0, top: 10.0, right: if m.wide { 132.0 } else { 14.0 }, bottom: 20.0 } }) { mut v =>
+            let look = shaded(framed(ui.Style { radius: 8.0, bg: .Some(paint(t.panel(t.card, t.window))) }, card.outline, t.panel_border), card.shadow)
+            v.col("card", ui.Box { h: .Fill, pad: ui.Insets.all(11.0), gap: 6.0, style: v.style(look) }) { mut v =>
+                stroke(mut v, "title", 48.0 * more, 4.5, t.card_text.alpha(0.86))
+                stroke(mut v, "one", 74.0 * more, STROKE, t.card_text.alpha(0.42))
+                stroke(mut v, "two", 56.0 * more, STROKE, t.card_text.alpha(0.30))
+                v.spacer("rest", .Fixed(1.0), .Fill)
+                v.row("colors", ui.Box { w: .Hug, gap: 5.0 }) { mut v =>
+                    m.piece(mut v, "accent", Piece { w: .Fixed(if m.wide { 60.0 } else { 26.0 }), h: 14.0, fill: t.accent, ink: t.accent_text.alpha(0.88), bar: if m.wide { 42.0 } else { 12.0 }, lift: 1.5 })
+                    m.piece(mut v, "secondary", Piece { w: .Fixed(if m.wide { 52.0 } else { 22.0 }), h: 14.0, fill: t.secondary, ink: t.secondary_text.alpha(0.88), bar: if m.wide { 38.0 } else { 10.0 } })
+                    if m.wide { m.piece(mut v, "highlight", Piece { w: .Fixed(48.0), h: 14.0, fill: t.highlight, ink: t.highlight_text.alpha(0.88), bar: 34.0 }) }
+                }
+            }
+        }
+        v.col("corner", ui.Box { h: .Fill, align: .End, justify: if m.wide { .Start } else { .End }, pad: ui.Insets { left: 0.0, top: if m.wide { 12.0 } else { 0.0 }, right: 12.0, bottom: 10.0 } }) { mut v =>
+            let over = t.preview(1.8, 3.0, 3.5)
+            let look = shaded(framed(ui.Style { radius: 7.0, bg: .Some(paint(over.popover)) }, over.outline, t.ink), over.shadow)
+            v.col("popover", ui.Box { w: .Fixed(if m.wide { 104.0 } else { 64.0 }), gap: 4.0, pad: ui.Insets.all(6.0), style: v.style(look) }) { mut v =>
+                m.piece(mut v, "one", Piece { h: 14.0, radius: 4.0, fill: t.control, ink: t.card_text.alpha(0.55), bar: 28.0 })
+                m.piece(mut v, "two", Piece { h: 12.0, radius: 4.0, fill: t.accent, ink: t.accent_text.alpha(0.88), bar: 24.0 })
+                stroke(mut v, "line", 44.0, STROKE, t.popover_text.alpha(0.65))
+            }
+        }
+    }
+}
+
+/// One of a few choices, shown by the picture of a theme.
+pub struct Picture { pub theme: bx.theme.Theme, pub title: str, pub detail: str, pub tag: str = "", pub height: f32 = 140.0, pub selected: bool = false }
+
+pub fn Kit.picture_choice<Msg>(k: Kit, mut v: ui.View<Msg>, key: str, p: Picture, move msg: Msg) {
+    let t = k.tokens
+    let own = ui.Style {
+        radius: 12.0, bg: .Some(paint(t.control)), border_w: t.border, hover_border: .Some(paint(t.accent)), focus_ring_only: true, focus_for: v.scope_id().child(key)
+        border: .Some(paint(if p.selected { t.accent } else { t.control_border }))
+    }
+    v.col(key, ui.Box { gap: 8.0, pad: ui.Insets.all(12.0), style: v.style(shaded(own, t.shadow_control, t.press_shift)) }) { mut v =>
+        k.miniature(mut v, "picture", p.theme, p.height)
+        v.row("title", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            k.text(mut v, "name", p.title, bx.theme.HEADING, t.card_text)
+            if !p.tag.is_empty() { k.tag(mut v, "tag", p.tag, true) }
+            v.spacer("rest", .Fill, .Fixed(1.0))
+            if p.selected { k.icon(mut v, "check", bx.icons.Want { icon: .ObjectSelect, size: CHECK }, t.accent) }
+        }
+        k.text(mut v, "detail", p.detail, bx.theme.SUBTITLE, faded(t.card_text, 0.7))
+    }
+    finish(mut v, p.title, false, move msg)
+    v.describe_radio(p.selected)
+}

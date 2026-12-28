@@ -1,0 +1,121 @@
+/// The message and the dialog about a new version of the program: first what it is, with a button that
+/// downloads it, and then the question whether to restart.
+namespace bx.shell
+
+/// A new version, and how far it is.
+@derive(std.Eq, std.Show)
+pub struct UpdateOffer {
+    /// The name of the program.
+    pub app: str
+    /// The commits of the version that runs and of the new one.
+    pub current: str = ""
+    pub new: str = ""
+    /// The day it came out, for people.
+    pub released: str = ""
+    /// The page with what changed, if there is one.
+    pub changes: str = ""
+    /// The page where people can download it themselves.
+    pub page: str = ""
+    pub state: UpdateState
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum UpdateState {
+    /// It can be downloaded.
+    Found
+    /// It is downloaded, so that only a restart is left to do.
+    Ready
+    /// Without `curl`, the program can neither look for it nor download it.
+    NoCurl
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum UpdateChoice {
+    /// Not now.
+    Later
+    SeeChanges
+    Download
+    Restart
+    OpenPage
+}
+
+/// It keeps its text while it moves out.
+struct UpdateDialog { open: bool = false, offer: Option<UpdateOffer> = .None }
+
+const UPDATE_KEY: str = "update"
+priv const UPDATE_WIDTH: f32 = 460.0
+
+/// Tells about a new version, or that it is ready now. The user decides with `Ask.Update`. Nothing happens while the user is reading about it.
+pub fn Frame.offer_update<E>(mut f: Frame<E>, offer: UpdateOffer) {
+    if f.update_dialog.open { return }
+    let is_known = f.update_dialog.offer == .Some(offer.clone()) && f.toasts.has(UPDATE_KEY)
+    if is_known { return }
+    let (text, action) = match offer.state {
+        .Found => ("A new version of ${offer.app} is available", "Details")
+        .Ready => ("The update is ready", "Restart")
+        .NoCurl => ("${offer.app} can't look for updates", "Details")
+    }
+    f.toasts.push(Message { text, action, key: UPDATE_KEY })
+    f.update_dialog.offer = .Some(offer.clone())
+}
+
+/// Takes the message back, because another window has a newer one.
+pub fn Frame.withdraw_update<E>(mut f: Frame<E>) { f.toasts.withdraw(UPDATE_KEY) }
+
+/// Whether the user is told about a new version right now.
+pub fn Frame.tells_update<E>(f: Frame<E>) -> bool { f.update_dialog.open || f.toasts.has(UPDATE_KEY) }
+
+/// Opens the dialog about what was offered last.
+pub fn Frame.open_update<E>(mut f: Frame<E>) {
+    if f.update_dialog.offer is .None { return }
+    f.toasts.withdraw(UPDATE_KEY)
+    f.menu = .None
+    f.context = .None
+    f.update_dialog.open = true
+    f.cover_toasts()
+    f.arrange()
+}
+
+fn Frame.answer_update<E>(mut f: Frame<E>, choice: UpdateChoice) {
+    let .Some(offer) = f.update_dialog.offer.clone() else { return }
+    if !f.update_dialog.open { return }
+    match choice {
+        .SeeChanges => {
+            f.asks.push(.Open(.Address(offer.changes)))
+            return
+        }
+        .OpenPage => f.asks.push(.Open(.Address(offer.page)))
+        _ => f.asks.push(.Update(choice))
+    }
+    f.update_dialog.open = false
+    f.cover_toasts()
+}
+
+fn Frame.update_view<E, M: std.Clone + std.Storable>(f: Frame<E>, mut v: ui.View<Event<M>>) {
+    let .Some(o) = f.update_dialog.offer else { return }
+    let k = f.kit
+    let t = k.tokens
+    let look = bx.kit.Dialog { open: f.update_dialog.open, width: UPDATE_WIDTH, pad: ui.Insets.xy(24.0, 22.0), gap: 16.0 }
+    let (title, text, label, choice) = match o.state {
+        .Found => ("Update ${o.app}?", "A new version of ${o.app} is available.", "Download", UpdateChoice.Download)
+        .Ready => ("Restart ${o.app}?", "All open shells will end, along with the programs in them.", "Restart", UpdateChoice.Restart)
+        .NoCurl => ("Updates Need curl", "${o.app} looks for new versions with the program curl, which is not installed. Install it, or download new versions yourself.", "Open Download Page", UpdateChoice.OpenPage)
+    }
+    k.dialog(mut v, "update", look, .Update(.Later)) { mut v =>
+        k.question(mut v, title, text)
+        if o.state != .NoCurl {
+            let rows = [("Current version", o.current.clone()), ("New version", o.new.clone()), ("Released", o.released.clone())]
+            k.list(mut v, "details", rows.len(), t.popover) { mut v, i =>
+                v.row("row", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 9.0) }) { mut v =>
+                    v.row("name", ui.Box { w: .Hug }) { mut v => k.text(mut v, "text", rows[i].0, bx.theme.BODY, t.card_text) }
+                    v.row("value", ui.Box { justify: .End }) { mut v => k.text(mut v, "text", rows[i].1, bx.theme.BODY, t.card_text.alpha(0.7)) }
+                }
+            }
+        }
+        v.row("answers", ui.Box { gap: 10.0 }) { mut v =>
+            k.button(mut v, "later", bx.kit.Button { label: "Later", size: .Call, width: .Fill }, .Update(.Later))
+            if o.state != .NoCurl && !o.changes.is_empty() { k.button(mut v, "changes", bx.kit.Button { label: "See Changes", size: .Call }, .Update(.SeeChanges)) }
+            k.button(mut v, "go", bx.kit.Button { label, tone: .Suggested, size: .Call, width: .Fill }, .Update(choice))
+        }
+    }
+}

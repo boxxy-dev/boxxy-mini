@@ -1,0 +1,45 @@
+namespace bx.mini
+
+test "a start arrives in the other copy as it was asked for" {
+    let q = Request { launch: bx.cli.Launch { target: .NewTab, folder: .Some("/tmp/a b"), command: ["sh", "-c", "echo \"ä\"\n"], hold: true, title: .Some("Test") }, token: "t" }
+    let back = std.json.decode<Request>(std.json.encode(q))?
+    assert std.json.encode(back) == std.json.encode(q) && back.launch.command == q.launch.command && back.launch.target == .NewTab && back.launch.hold
+}
+
+test "the folder keeps the name that the user knows it by, unless that is an old one" {
+    for named in ["", "/usr/lib", "relative"] {
+        let env = std.sys.EnvMap.from([("PWD", named.clone())])?
+        provide { std.sys.Env.Fixed(move env), std.sys.SystemFs, std.sys.FsSys } { assert here() == (std.sys.cwd() ?? "/") }
+    }
+}
+
+test "copying from Boxxy takes what Mini knows, and only reads the originals" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.with_prefix("mini_welcome")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let place = at(td.path())
+        let from = other_dir(place)
+        assert from == "${td.path()}/boxxy-terminal"
+        for dir in ["$from/themes/mine", "$from/bookmarks", "$from/backgrounds", place.config_dir.clone()] { std.sys.Fs.make_dir_all(dir)? }
+        let settings = "{\"padding\": 20, \"interface_style\": \"soft\", \"api_keys\": {\"x\": \"secret\"}, \"enable_telemetry\": false, \"install_id\": \"other\", \"background_image_path\": \"$from/backgrounds/a.png\"}"
+        std.sys.write_text("$from/settings.json", settings)?
+        std.sys.write_text("$from/backgrounds/a.png", "x")?
+        std.sys.write_text("$from/themes/mine/manifest.toml", "schema_version = 2\n")?
+        std.sys.write_text("$from/themes/mine/THEME.toml", LOOK)?
+        std.sys.write_text("$from/bookmarks/a.sh", "true")?
+        let k = read_memory(place, bx.desktop.Settings {})
+        assert is_first_start(k)
+        assert copy_from(from, place.config_dir) is .None
+        let now = read_memory(place, bx.desktop.Settings {})
+        assert !is_first_start(now) && now.settings.padding == 20 && now.settings.interface_style == .Soft && !now.settings.enable_telemetry
+        assert now.themes.any({ t => t.id == "mine" }) && std.sys.Fs.exists("${place.config_dir}/bookmarks/a.sh")?
+        // The picture has to stay when Boxxy goes.
+        assert (now.settings.background_image_path ?? "").starts_with("${place.config_dir}/backgrounds/bg_")
+        let copied = std.sys.Fs.read_text("${place.config_dir}/settings.json")?
+        assert !copied.contains("secret") && !copied.contains("install_id")
+        assert std.sys.Fs.read_text("$from/settings.json")? == settings && std.sys.Fs.exists("$from/backgrounds/a.png")?
+        std.sys.write_text("$from/settings.json", "{broken")?
+        assert copy_from(from, place.config_dir) is .Some(_)
+        assert read_memory(place, bx.desktop.Settings {}).settings.padding == 20
+    }
+}

@@ -1,0 +1,48 @@
+namespace bx.welcome_ui
+
+priv struct Rig { w: ui.Scene<Event>, page: Welcome, shell: ui.FakeShell = ui.FakeShell {} }
+
+priv fn draw(p: Welcome, mut v: ui.View<Event>) { v.stack("root", ui.Box { h: .Fill }) { mut v => p.draw_over(bx.kit.Kit { tokens: bx.theme.boxxy_dark().tokens() }, mut v) } }
+
+priv fn hear(mut p: Welcome, move e: Event, move cmds: ui.Cmds<Event>) -> ui.Cmds<Event> {
+    let _ = p.update(move e)
+    cmds
+}
+
+priv fn Rig.key(mut r: Rig, key: ui.KeyIn) {
+    r.w.input_with(mut r.page, .Key { key, mods: ui.Mods {} }, draw, hear)
+    r.w.invalidate()
+    let _ = r.w.step_with(r.page, mut r.shell, ui.OutlineText {}, draw)
+}
+
+test "the page works with the keyboard alone" {
+    let r = Rig { w: ui.Scene.open<Event>(65536, 1000.0, 800.0), page: Welcome {} }
+    r.page.show("Mini", "Other", true)
+    let _ = r.w.step_with(r.page, mut r.shell, ui.OutlineText {}, draw)
+    r.key(.Tab)
+    r.key(.Tab)
+    r.key(.Enter)
+    assert r.page.asks == [.UseStyle(.Soft)]
+    r.key(.Tab)
+    r.key(.Tab)
+    r.key(.Enter)
+    r.key(.Enter)
+    assert r.page.asks == [.UseStyle(.Soft), .CopySettings] && r.page.open
+    r.key(.Escape)
+    assert r.page.asks == [.UseStyle(.Soft), .CopySettings, .Done] && !r.page.open
+}
+
+test "copying can be tried again after it failed, and not after it worked" {
+    let p = Welcome {}
+    p.show("Mini", "Other", false)
+    let _ = p.update(.Copy)
+    assert p.asks.is_empty()
+    p.show("Mini", "Other", true)
+    p.copied(.Some("The disk is full"))
+    let _ = p.update(.Copy)
+    assert p.asks == [.CopySettings]
+    p.asks.clear()
+    p.copied()
+    let _ = p.update(.Copy)
+    assert p.asks.is_empty()
+}

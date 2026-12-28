@@ -1,0 +1,6 @@
+Package {
+    name: "bx.compare"
+    entry: "bx.compare.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [Dep { name: "image", source: .Blood, caps: [] }]
+}

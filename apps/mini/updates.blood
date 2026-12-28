@@ -1,0 +1,208 @@
+/// New versions of the program: looks for them now and then, and carries out what the user decides. A
+/// second process of the program does the work, so that the windows don't wait.
+namespace bx.mini
+
+const UPDATE_TASK: str = "+update-task"
+priv const REPOSITORY: str = "boxxy-dev/boxxy-mini"
+/// The release with the newest build.
+priv const TAG: str = "nightly"
+priv const ARCHIVE: str = "boxxy-mini-linux-x86_64.tar.gz"
+/// Only builds that are published there replace themselves.
+priv const UPDATED_CHANNEL: str = "nightly"
+priv const INSTALLED_IN: str = ".local/boxxy-mini"
+priv const HOUR: u64 = 3_600_000_000_000
+/// How often to see whether the second process is done.
+priv const GLANCE: u64 = 200_000_000
+
+linear struct Updates {
+    /// None if this copy doesn't update itself.
+    priv from: Option<Origin>
+    priv job: Option<bx.updater.Job> = .None
+    /// The window whose user started a download.
+    priv asked_in: Option<u64> = .None
+    priv next_check: u64 = 0
+    priv next_glance: u64 = 0
+    /// What was offered last.
+    priv release: bx.updater.Release = bx.updater.Release {}
+    /// The date of the release that the user doesn't want to hear about until the next start.
+    priv put_off: Option<str> = .None
+    /// A new version is in place and starts when this one ends.
+    priv restarts: bool = false
+}
+
+priv struct Origin { source: bx.updater.Source, dir: str }
+
+fn Updates.none() -> Updates { Updates { from: .None } }
+
+priv fn origin() -> Option<Origin> needs { std.sys.Env } {
+    let home = std.sys.Env.var_non_empty("HOME")?
+    // Tests put a server on this computer in the place of GitHub.
+    let other = std.sys.Env.var_non_empty("BOXXY_MINI_UPDATE_API") ?? ""
+    let api = if other.starts_with("http://127.0.0.1:") { other } else { "https://api.github.com/repos/$REPOSITORY" }
+    .Some(Origin { source: bx.updater.Source { api, tag: TAG, archive: ARCHIVE, program: NAME, commit: COMMIT, trial_args: ["+version"] }, dir: std.path.join(home, INSTALLED_IN) })
+}
+
+/// Whether this copy looks for new versions: only published builds that were installed, and only as
+/// themselves, not with `--dev`.
+priv fn updates_itself(place: bx.core.Place) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(o) = origin() else { return false }
+    let own = std.sys.Process.self_path() ?? ""
+    CHANNEL == UPDATED_CHANNEL && place.slug is .None && bx.updater.is_installed(o.dir, own)
+}
+
+fn open_updates(place: bx.core.Place) -> Updates needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    Updates { from: if updates_itself(place) { origin() } else { .None } }
+}
+
+/// The second process.
+fn run_update_task(task: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let .Some(o) = origin() else { return 1 }
+    bx.updater.run_job(o.source, o.dir, task)
+}
+
+/// When there is something to do next.
+fn Updates.due(u: Updates) -> Option<u64> { if u.from is .None { .None } else if u.job is .Some(_) { .Some(u.next_glance) } else { .Some(u.next_check) } }
+
+/// Starts a task, instead of the one that runs.
+priv fn Updates.start(mut u: Updates, task: bx.updater.Task, now: u64) -> bool needs { std.sys.Process } {
+    let own = std.sys.Process.self_path() ?? ""
+    let old = std.mem.replace(mut u.job, bx.updater.start(own, [UPDATE_TASK], task))
+    if move old is .Some(j) { j.stop() }
+    u.next_glance = now + GLANCE
+    u.job is .Some(_)
+}
+
+/// What the second process said, if it has ended.
+priv fn Updates.hear(mut u: Updates, now: u64) -> Option<bx.updater.News> needs { std.sys.Process } {
+    if u.job is .None || now < u.next_glance { return .None }
+    u.next_glance = now + GLANCE
+    let job = std.mem.replace(mut u.job, .None)
+    let .Some(j) = move job else { return .None }
+    if j.is_done() { return .Some(j.finish()) }
+    let none = std.mem.replace(mut u.job, .Some(move j))
+    if move none is .Some(other) { other.stop() }
+    .None
+}
+
+/// How the window tells about a release.
+priv fn offer_of(r: bx.updater.Release, state: bx.shell.UpdateState) -> bx.shell.UpdateOffer needs { std.sys.Clock } {
+    let can_compare = bx.updater.is_commit(COMMIT) && bx.updater.is_commit(r.commit)
+    let day = r.date.clone()
+    if (try std.time.parse_rfc3339(r.date)) is .Ok(t) {
+        let d = (try std.time.local(t)).ok() ?? std.time.utc(t)
+        // Without the zero of `%d`.
+        day = std.time.format_civil(d, "%B %e, %Y").replace("  ", " ")
+    }
+    bx.shell.UpdateOffer {
+        app: APP_NAME, current: COMMIT, new: r.commit.clone(), released: day, state
+        changes: if can_compare { "https://github.com/$REPOSITORY/compare/$COMMIT...${r.commit}" } else { "" }
+        page: "https://github.com/$REPOSITORY/releases/tag/$TAG"
+    }
+}
+
+/// Asks for a new version when it is time, and shows what came out.
+fn Shared.follow_updates(mut m: Shared, mut state: State) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, ui.WindowHost } {
+    if m.updates.from is .None || state.windows.is_empty() { return }
+    let now = ui.WindowHost.now_ns()
+    if m.updates.job is .None {
+        if now < m.updates.next_check { return }
+        m.updates.next_check = now + HOUR
+        let _ = m.updates.start(.Check, now)
+        return
+    }
+    let .Some(news) = m.updates.hear(now) else { return }
+    let asked_in = m.updates.asked_in
+    m.updates.asked_in = .None
+    match news {
+        .Nothing => {}
+        .NoCurl => m.offer(mut state, asked_in, .NoCurl)
+        .Update(r) => {
+            m.updates.release = r.clone()
+            if asked_in is .Some(_) || m.updates.put_off != .Some(r.date.clone()) { m.offer(mut state, asked_in, if r.ready { .Ready } else { .Found }) }
+        }
+        .Failed(why) => {
+            if asked_in is .None { say("could not look for a new version: $why") } else {
+                m.offer(mut state, asked_in, .Found)
+                m.tell_update(mut state, asked_in, "The update could not be downloaded", why)
+            }
+        }
+    }
+}
+
+/// The window that the user asked in, or else the one that had the keyboard last.
+priv fn window_for(state: State, asked_in: Option<u64>) -> u64 { state.find(asked_in ?? 0) ?? state.find(state.recent) ?? 0 }
+
+priv fn Shared.offer(m: Shared, mut state: State, asked_in: Option<u64>, how: bx.shell.UpdateState) needs { std.sys.Clock } {
+    let i = window_for(state, asked_in)
+    // Another window may still show what was known before.
+    for k in 0..state.windows.len() { if k != i { state.windows[k].frame.withdraw_update() } }
+    state.windows[i].frame.offer_update(offer_of(m.updates.release, how))
+    for k in 0..state.windows.len() { state.windows[k].dirty = true }
+}
+
+priv fn Shared.tell_update(m: Shared, mut state: State, asked_in: Option<u64>, title: str, text: str) {
+    let i = window_for(state, asked_in)
+    let message = if text.is_empty() { bx.shell.Message { text: title.clone(), key: "download" } } else { bx.shell.Message { title: title.clone(), text: text.clone(), key: "download" } }
+    state.windows[i].frame.toasts.push(message)
+    state.windows[i].dirty = true
+}
+
+/// Carries out a button of the dialog.
+fn Shared.follow_choice(mut m: Shared, mut r: ui.app.Runner<u64, Sent>, mut state: State, win: u64, choice: bx.shell.UpdateChoice) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    let .Some(o) = m.updates.from else { return }
+    let release = m.updates.release.clone()
+    match choice {
+        .Later => m.updates.put_off = .Some(release.date.clone())
+        .Download => {
+            if m.updates.start(.Prepare(release), ui.WindowHost.now_ns()) {
+                m.updates.asked_in = .Some(win)
+                m.tell_update(mut state, .Some(win), "Downloading the update…", "")
+            } else { m.tell_update(mut state, .Some(win), "The update could not be downloaded", "The program can't start itself") }
+        }
+        .Restart => {
+            for i in 0..state.windows.len() {
+                // Changes in the editor would be lost. It asks about them.
+                if state.windows[i].frame.ext.bookmarks.keeps_window() {
+                    m.offer(mut state, .Some(win), .Ready)
+                    return
+                }
+            }
+            if (try bx.updater.switch_to(o.source, o.dir, release)) is .Err(e) {
+                m.offer(mut state, .Some(win), .Found)
+                m.tell_update(mut state, .Some(win), "The update could not be installed", e.why.text())
+                return
+            }
+            m.updates.restarts = true
+            r.request_quit()
+        }
+        .SeeChanges | .OpenPage => {}
+    }
+}
+
+/// Starts the new version if the user asked for that. Call it when the next copy may open its own window
+/// and everything is saved.
+fn Updates.close(move u: Updates, place: bx.core.Place) needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let Updates { from, job, restarts, .. } = move u
+    if move job is .Some(j) { j.stop() }
+    if !restarts { return }
+    let .Some(o) = from else { return }
+    let cmd = std.sys.command(bx.updater.program_path(o.source, o.dir))
+    if place.config_dir != place.stable_dir { for a in ["--config-dir", place.config_dir.clone()] { std.sys.arg(mut cmd, a) } }
+    std.sys.in_dir(mut cmd, std.sys.Env.var_non_empty("HOME") ?? "/")
+    // This was for the start of the old one.
+    cmd.env = .Some(["$name=$value" for (name, value) in std.sys.Env.vars() if name != "XDG_ACTIVATION_TOKEN"])
+    if !start_detached(cmd) { say("the new version is installed, but did not start. Open $APP_NAME again") }
+}
+
+priv fn start_detached(cmd: std.sys.Command) -> bool needs { std.sys.Process } {
+    let started = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })
+    let .Ok(child) = move started else { return false }
+    match move child.detach() {
+        .Ok(_) => true
+        .Err(e) => {
+            let std.sys.IoDetachError { child, .. } = move e
+            child.abort()
+            false
+        }
+    }
+}

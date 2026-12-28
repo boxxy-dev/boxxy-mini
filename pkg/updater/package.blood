@@ -1,0 +1,11 @@
+Package {
+    name: "bx.updater"
+    caps: []
+    test_caps: [.Clock, .Env, .Fs, .Process, .Scheduler]
+    deps: [
+        Dep { name: "bx.fetch", caps: [], allow_ffi: true }
+        Dep { name: "tar", source: .Blood, caps: [] }
+    ]
+    // No native code of its own. The C library reads the archives.
+    ffi: Ffi {}
+}

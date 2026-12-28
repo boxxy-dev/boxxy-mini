@@ -1,0 +1,502 @@
+/// Preferences: a dialog with pages, a search over all of them, a font chooser and a recorder for
+/// shortcuts. It changes its own copy of the settings and the shortcuts, and leaves an `Ask` for the
+/// app to use and save them.
+namespace bx.prefs_ui
+
+/// `Extra` is a page of an extension, by its place in `Prefs.extra`.
+@derive(Copy, std.Eq, std.Show)
+pub enum Page { Terminal, Themes, Integrations, Shortcuts, Advanced, About, Extra(u8) }
+
+pub const PAGES: [Page; 6] = [.Terminal, .Themes, .Integrations, .Shortcuts, .Advanced, .About]
+
+/// The name that the command palette and the command line use.
+pub fn Page.id(p: Page) -> str {
+    match p { .Terminal => "terminal", .Themes => "themes", .Integrations => "integrations", .Shortcuts => "shortcuts", .Advanced => "advanced", .About => "about", .Extra(_) => "" }
+}
+
+/// What the app has to do.
+@derive(std.Eq, std.Show)
+pub enum Ask {
+    /// Use `settings`. It is too early to save them while something is still dragged or typed.
+    Apply { done: bool }
+    /// Use and save `keymap`.
+    Keys
+    /// Call `set_families`.
+    LoadFonts
+    /// Let the user pick a background image and call `set_image`.
+    PickImage
+    /// Delete the copy of a background image that is no longer used.
+    ForgetImage(str)
+    /// Delete one of the user's themes.
+    RemoveTheme(str)
+    /// Show the page with the palettes of the terminal.
+    ShowColors
+    OpenThemes
+    /// Show the themes of the store.
+    BrowseStore
+    /// Look for updates of the installed themes, and show them.
+    CheckAssets
+    OpenConfig
+    OpenKeysFile
+    OpenAddress(str)
+    Copy(str)
+    ResetEverything
+    /// The row of an extension with this id was used.
+    Extra(str)
+}
+
+/// What the About page tells, and the name of the program elsewhere.
+pub struct Product {
+    pub name: str
+    pub short_name: str
+    /// As it is copied, and how it was installed.
+    pub version: str
+    pub channel: str = ""
+    pub developer: str = ""
+    pub license: str = ""
+    pub website: str = ""
+    pub changes: str = ""
+    pub issues: str = ""
+    /// Where everyone can see the anonymous numbers.
+    pub numbers: str = ""
+}
+
+/// A page of an extension. Its rows send `.Want(.Extra(id))`.
+pub struct ExtraPage { pub id: str, pub title: str, pub groups: Vec<Group> }
+
+/// What has to be answered first. It keeps its words while it closes.
+enum Doubt { Theme { id: str, name: str, dark: bool }, Keys, Everything }
+
+struct Question { open: bool = false, about: Doubt = .Keys }
+
+pub struct Prefs {
+    pub open: bool = false
+    pub settings: bx.settings.Settings
+    pub keymap: bx.keys.Keymap
+    pub asks: Vec<Ask> = []
+    pub product: Product
+    pub extra: Vec<ExtraPage> = []
+    /// The picture of the About page.
+    pub logo: Option<ui.ImageId> = .None
+    /// The user's own themes.
+    themes: Vec<bx.theme.Theme> = []
+    system_dark: bool = true
+    page: Page = .Terminal
+    /// How often it was opened, so that each time starts at the top of a page.
+    visit: u64 = 0
+    search: bx.kit.Input = bx.kit.Input {}
+    /// The pages with something that the search finds.
+    hits: Vec<Page> = []
+    /// The search of the page with the shortcuts.
+    filter: bx.kit.Input = bx.kit.Input {}
+    shape: bx.kit.Dropdown = closed()
+    trigger: bx.kit.Dropdown = closed()
+    accent: bx.kit.ColorPicker = bx.kit.ColorPicker {}
+    cursor: bx.kit.ColorPicker = bx.kit.ColorPicker {}
+    command: bx.kit.Input = bx.kit.Input {}
+    regex: bx.kit.Input = bx.kit.Input {}
+    /// What was typed is no pattern, so it isn't used.
+    bad_regex: bool = false
+    /// Something was applied that wasn't saved yet.
+    unsaved: bool = false
+    question: Question = Question {}
+    chooser: Chooser = Chooser {}
+    recorder: Option<Recorder> = .None
+}
+
+pub enum Event {
+    Close
+    Show(Page)
+    Search(bx.kit.FieldEvent)
+    ClearSearch
+    Want(Ask)
+    Flip(Switch)
+    /// Makes a number larger or smaller.
+    Step { what: Number, up: bool }
+    Opacity(bx.kit.Slid)
+    Shape(bx.kit.DropdownEvent)
+    Trigger(bx.kit.DropdownEvent)
+    Handle(bx.settings.MoveHandle)
+    Style(bx.settings.InterfaceStyle)
+    CursorColor(bx.kit.ColorEvent)
+    Accent(bx.kit.ColorEvent)
+    SetAccent(Option<bx.theme.Rgb>)
+    Palette(str)
+    Theme(str)
+    ClearImage
+    Command(bx.kit.FieldEvent)
+    Regex(bx.kit.FieldEvent)
+    ResetRegex
+    /// Asks before a theme is removed, before all shortcuts are reset, and before everything is.
+    AskTheme(str)
+    AskKeys
+    AskEverything
+    Answer(bool)
+    OpenFonts
+    Font(FontEvent)
+    Filter(bx.kit.FieldEvent)
+    ClearFilter
+    /// Opens the recorder for an action, or closes it.
+    Record(Option<bx.keys.Action>)
+    Press { key: ui.KeyIn, mods: ui.Mods }
+    /// A character that would be typed.
+    Typed
+    ResetKeys(bx.keys.Action)
+    /// A button of the recorder. `back` gets the keyboard, or the button would keep it.
+    Recorder { what: RecorderEvent, back: ui.Id }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Switch {
+    Glass, ColoredTabs, KeepFolder, CursorColor, Blinking, HideMouse, Progress, HideScrollbars, InvertScroll, DimPanes, SmartNames, HideHeader
+    FollowSystem, Nautilus, LoginShell, CustomCommand, Grid, AssetChecks, UsageData
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Number { Padding, LineSpacing, ColumnSpacing, PreviewWidth, PreviewHeight }
+
+const SHAPES: [(bx.settings.CursorShape, str); 3] = [(.Block, "Block"), (.IBeam, "I-Beam"), (.Underline, "Underline")]
+const TRIGGERS: [(bx.settings.PreviewTrigger, str); 3] = [(.Never, "Disabled"), (.Click, "On Click (Shift+Click)"), (.Hover, "On Hover")]
+
+pub fn Prefs.new(move product: Product, settings: bx.settings.Settings, keymap: bx.keys.Keymap) -> Prefs {
+    let p = Prefs { settings: settings.clone(), keymap: keymap.clone(), product: move product }
+    p.follow()
+    p.find()
+    p
+}
+
+/// Takes over what was changed elsewhere.
+pub fn Prefs.set_settings(mut p: Prefs, s: bx.settings.Settings) {
+    if p.settings == s { return }
+    p.settings = s.clone()
+    p.follow()
+}
+
+pub fn Prefs.set_themes(mut p: Prefs, themes: [bx.theme.Theme], system_dark: bool) {
+    p.themes = [t.clone() for t in themes]
+    p.system_dark = system_dark
+    p.follow()
+    p.find()
+}
+
+/// Uses a picked image. The user would not see it behind an opaque terminal.
+pub fn Prefs.set_image(mut p: Prefs, path: str) {
+    p.forget_image()
+    p.settings.background_image_path = .Some(path.clone())
+    p.settings.let_through()
+    p.apply()
+}
+
+/// Opens it, on request at the page with this id.
+pub fn Prefs.show(mut p: Prefs, page: str = "") {
+    p.close()
+    p.open = true
+    p.visit += 1
+    p.page = .Terminal
+    for other in p.pages() { if p.id_of(other) == page { p.page = other } }
+    p.follow()
+}
+
+/// Whether something is in use that `Ask.Apply` didn't call done.
+pub fn Prefs.is_unsaved(p: Prefs) -> bool { p.unsaved }
+
+pub fn Prefs.close(mut p: Prefs) {
+    if p.unsaved { p.apply() }
+    p.open = false
+    p.search = bx.kit.Input {}
+    p.filter = bx.kit.Input {}
+    p.shape = closed()
+    p.trigger = closed()
+    p.accent.open = .None
+    p.cursor.open = .None
+    p.command.focused = false
+    p.regex.focused = false
+    p.question.open = false
+    p.chooser.open = false
+    p.recorder = .None
+    p.find()
+}
+
+/// Every page there is.
+fn Prefs.pages(p: Prefs) -> Vec<Page> {
+    let out = PAGES.to_vec()
+    for i in 0..p.extra.len() { out.push(.Extra(i.to_u8())) }
+    out
+}
+
+priv fn Prefs.id_of(p: Prefs, page: Page) -> str { if page is .Extra(i) { p.extra[i.to_u64()].id.clone() } else { page.id() } }
+
+/// Shows what the settings say in the fields, except in one that the user is in.
+fn Prefs.follow(mut p: Prefs) {
+    if !p.command.focused && p.command.text.value != p.settings.custom_command { p.command.text.set(p.settings.custom_command) }
+    if !p.regex.focused && p.regex.text.value != p.settings.custom_regex {
+        p.regex.text.set(p.settings.custom_regex)
+        p.bad_regex = false
+    }
+    if p.accent.open is .None { p.accent = bx.kit.ColorPicker.of(p.accent_in_use()) }
+    if p.cursor.open is .None { p.cursor = bx.kit.ColorPicker.of(bx.theme.Rgb.parse_css(p.settings.cursor_color) ?? bx.theme.PAPER) }
+}
+
+/// The theme in use, without an accent color of the user's own.
+fn Prefs.base_theme(p: Prefs) -> bx.theme.Theme { bx.theme.effective(p.settings.app_theme_id, p.settings.follow_system_scheme, p.system_dark, "", p.themes) }
+
+fn Prefs.own_accent(p: Prefs) -> Option<bx.theme.Rgb> { bx.theme.Rgb.parse(p.settings.custom_accent_color ?? "") }
+
+priv fn Prefs.accent_in_use(p: Prefs) -> bx.theme.Rgb { p.own_accent() ?? p.base_theme().colors.accent }
+
+/// Whether a theme is in use, alone or as one of the two that follow the desktop.
+fn Prefs.uses(p: Prefs, id: str) -> bool {
+    if !p.settings.follow_system_scheme { return std.text.lower(p.settings.app_theme_id) == std.text.lower(id) }
+    let (dark, light) = p.pair()
+    dark.id == id || light.id == id
+}
+
+/// The themes for a dark and a light desktop.
+fn Prefs.pair(p: Prefs) -> (bx.theme.Theme, bx.theme.Theme) { bx.theme.system_pair(p.settings.app_theme_id, p.themes) ?? (bx.theme.boxxy_dark(), bx.theme.boxxy_light()) }
+
+priv fn Prefs.apply(mut p: Prefs, done: bool = true) {
+    p.unsaved = !done
+    p.asks.push(.Apply { done })
+}
+
+priv fn Prefs.forget_image(mut p: Prefs) {
+    if p.settings.background_image_path is .Some(old) { p.asks.push(.ForgetImage(old.clone())) }
+    p.settings.background_image_path = .None
+}
+
+/// None while it is closed. Otherwise what gets the keyboard first. `scope` is where it is drawn.
+pub fn Prefs.over(p: Prefs, scope: ui.Id) -> Option<ui.Id> {
+    if !p.open { return .None }
+    if p.question.open { return .Some(ui.Id.none()) }
+    if p.chooser.open { return .Some(fonts_field(scope)) }
+    if p.recorder is .Some(_) { return .Some(p.capture_id(scope)) }
+    .Some(search_field(scope))
+}
+
+/// Returns whether the terminal gets the keyboard back.
+pub fn Prefs.update<Msg>(mut p: Prefs, move e: Event, mut cmds: ui.Cmds<Msg>) -> bool {
+    match move e {
+        .Close => p.close()
+        .Show(page) => p.turn_to(page)
+        .Search(change) => {
+            p.search.update(move change, mut cmds)
+            p.find()
+        }
+        .ClearSearch => p.set_search("")
+        .Want(ask) => p.asks.push(move ask)
+        .Flip(which) => p.flip(which)
+        .Step { what, up } => p.step(what, up)
+        .Opacity(to) => {
+            p.settings.opacity = std.f64.round(to.value.to_f64()) / 100.0
+            p.apply(to.done)
+        }
+        .Shape(change) => {
+            let at: Option<u64> = .None
+            for i in 0..SHAPES.len() { if SHAPES[i].0 == p.settings.cursor_shape { at = .Some(i) } }
+            if p.shape.update(move change, shapes(), at, mut cmds) is .Some(i) {
+                p.settings.cursor_shape = SHAPES[i].0
+                p.apply()
+            }
+        }
+        .Trigger(change) => {
+            let at: Option<u64> = .None
+            for i in 0..TRIGGERS.len() { if TRIGGERS[i].0 == p.settings.image_preview_trigger { at = .Some(i) } }
+            if p.trigger.update(move change, triggers(), at, mut cmds) is .Some(i) {
+                p.settings.image_preview_trigger = TRIGGERS[i].0
+                p.apply()
+            }
+        }
+        .Handle(when) => {
+            p.settings.pane_move_handle = when
+            p.apply()
+        }
+        .Style(style) => {
+            p.settings.interface_style = style
+            p.apply()
+        }
+        .CursorColor(change) => {
+            if p.cursor.update(move change, mut cmds) is .Some(c) {
+                p.settings.cursor_color = c.hex()
+                p.apply(false)
+            }
+            if p.cursor.open is .None && p.unsaved { p.apply() }
+        }
+        .Accent(change) => {
+            if p.accent.update(move change, mut cmds) is .Some(c) {
+                p.settings.custom_accent_color = .Some(c.hex())
+                p.apply(false)
+            }
+            if p.accent.open is .None && p.unsaved { p.apply() }
+        }
+        .SetAccent(color) => {
+            p.settings.custom_accent_color = if color is .Some(c) { .Some(c.hex()) } else { .None }
+            p.follow()
+            p.apply()
+        }
+        .Palette(name) => {
+            p.settings.palette = move name
+            p.apply()
+        }
+        .Theme(id) => {
+            p.settings.app_theme_id = move id
+            p.settings.follow_system_scheme = false
+            p.follow()
+            p.apply()
+        }
+        .ClearImage => {
+            p.forget_image()
+            if !p.settings.frosted_glass { p.settings.opacity = 1.0 }
+            p.apply()
+        }
+        .Command(change) => {
+            p.command.update(move change, mut cmds)
+            let is_new = p.command.text.value != p.settings.custom_command
+            p.settings.custom_command = p.command.text.value.clone()
+            if is_new || (p.unsaved && !p.command.focused) { p.apply(!p.command.focused) }
+        }
+        .Regex(change) => {
+            p.regex.update(move change, mut cmds)
+            p.take_regex()
+        }
+        .ResetRegex => {
+            p.settings.custom_regex = bx.settings.PATH_REGEX.clone()
+            p.regex.focused = false
+            p.follow()
+            p.apply()
+        }
+        .AskTheme(id) => {
+            let t = bx.theme.find(id, p.themes)
+            p.question = Question { open: true, about: .Theme { id, name: t.name.clone(), dark: t.dark } }
+        }
+        .AskKeys => p.question = Question { open: true, about: .Keys }
+        .AskEverything => p.question = Question { open: true, about: .Everything }
+        .Answer(yes) => p.answer(yes)
+        .OpenFonts => {
+            p.chooser.start(p.settings.font_name, p.settings.font_size)
+            p.asks.push(.LoadFonts)
+        }
+        .Font(change) => if p.chooser.update(move change, mut cmds) {
+            p.settings.font_name = p.chooser.family.clone()
+            p.settings.font_size = p.chooser.size
+            p.apply()
+        }
+        .Filter(change) => p.filter.update(move change, mut cmds)
+        .ClearFilter => p.filter = bx.kit.Input {}
+        .Record(action) => p.recorder = if action is .Some(a) { .Some(Recorder { action: a }) } else { .None }
+        .Press { key, mods } => p.press(key, mods)
+        .Typed => p.refuse_typing()
+        .ResetKeys(action) => p.use_keys(p.keymap.reset(action))
+        .Recorder { what, back } => {
+            p.record(what)
+            if p.recorder is .Some(_) { cmds.focus(back) }
+        }
+    }
+    !p.open
+}
+
+priv fn Prefs.turn_to(mut p: Prefs, page: Page) {
+    // The filter goes with the page that it is on.
+    if page != p.page { p.filter = bx.kit.Input {} }
+    p.page = page
+    p.recorder = .None
+}
+
+/// For prepared screens and tests.
+pub fn Prefs.set_search(mut p: Prefs, text: str) {
+    p.search.text.set(text)
+    p.find()
+}
+
+priv fn Prefs.flip(mut p: Prefs, which: Switch) {
+    let s = p.settings.clone()
+    match which {
+        .Glass => {
+            s.frosted_glass = !s.frosted_glass
+            if s.frosted_glass { s.let_through() } else if s.background_image_path is .None { s.opacity = 1.0 }
+        }
+        .ColoredTabs => s.colored_tabs = !s.colored_tabs
+        .KeepFolder => s.preserve_working_dir = !s.preserve_working_dir
+        .CursorColor => s.cursor_color_override = !s.cursor_color_override
+        .Blinking => s.cursor_blinking = !s.cursor_blinking
+        .HideMouse => s.mouse_autohide = !s.mouse_autohide
+        .Progress => s.enable_progress_bar = !s.enable_progress_bar
+        .HideScrollbars => s.hide_scrollbars = !s.hide_scrollbars
+        .InvertScroll => s.invert_scroll = !s.invert_scroll
+        .DimPanes => s.dim_inactive_panes = !s.dim_inactive_panes
+        .SmartNames => s.smart_tab_naming = !s.smart_tab_naming
+        .HideHeader => s.hide_headerbar = !s.hide_headerbar
+        .FollowSystem => s.follow_system_scheme = !s.follow_system_scheme
+        .Nautilus => s.nautilus_integration = !s.nautilus_integration
+        .LoginShell => s.login_shell = !s.login_shell
+        .CustomCommand => s.use_custom_command = !s.use_custom_command
+        .Grid => s.show_vte_grid = !s.show_vte_grid
+        .AssetChecks => s.enable_asset_update_checks = !s.enable_asset_update_checks
+        .UsageData => s.enable_telemetry = !s.enable_telemetry
+    }
+    p.settings = s
+    p.follow()
+    p.apply()
+}
+
+priv fn Prefs.step(mut p: Prefs, what: Number, up: bool) {
+    let sign: i32 = if up { 1 } else { -1 }
+    match what {
+        .Padding => p.settings.padding = std.num.clamp<i32>(p.settings.padding + 2 * sign, 0, 60)
+        .LineSpacing => p.settings.cell_height_scale = spaced(p.settings.cell_height_scale, sign)
+        .ColumnSpacing => p.settings.cell_width_scale = spaced(p.settings.cell_width_scale, sign)
+        .PreviewWidth => p.settings.preview_max_width = std.num.clamp<i32>(p.settings.preview_max_width + 10 * sign, 90, 600)
+        .PreviewHeight => p.settings.preview_max_height = std.num.clamp<i32>(p.settings.preview_max_height + 10 * sign, 90, 600)
+    }
+    p.apply()
+}
+
+/// A tenth more or less, without the errors that adding up fractions brings.
+priv fn spaced(now: f64, sign: i32) -> f64 { std.num.clamp<f64>(std.f64.round(now * 100.0) + 10.0 * sign.to_f64(), 100.0, 300.0) / 100.0 }
+
+/// Uses what was typed if it is a pattern. One that isn't goes away with the keyboard.
+fn Prefs.take_regex(mut p: Prefs) {
+    let typed = p.regex.text.value.clone()
+    p.bad_regex = (try regex.Matcher.compile(typed, regex.CompileOptions {})).is_err()
+    if p.bad_regex {
+        p.follow()
+        return
+    }
+    let is_new = typed != p.settings.custom_regex
+    p.settings.custom_regex = typed
+    if is_new || (p.unsaved && !p.regex.focused) { p.apply(!p.regex.focused) }
+}
+
+priv fn Prefs.answer(mut p: Prefs, yes: bool) {
+    if !p.question.open { return }
+    p.question.open = false
+    if !yes { return }
+    match p.question.about.clone() {
+        .Theme { id, dark, .. } => {
+            let was_used = p.uses(id) || std.text.lower(p.settings.app_theme_id) == std.text.lower(id)
+            p.themes.retain { t => t.id != id }
+            if was_used {
+                p.settings.app_theme_id = if dark { bx.theme.DARK_ID.clone() } else { bx.theme.LIGHT_ID.clone() }
+                p.follow()
+                p.apply()
+            }
+            p.asks.push(.RemoveTheme(id))
+        }
+        .Keys => p.use_keys(p.keymap.reset_all())
+        .Everything => {
+            // An open dialog would show, and save, what is gone.
+            p.unsaved = false
+            p.close()
+            p.asks.push(.ResetEverything)
+        }
+    }
+}
+
+fn Prefs.use_keys(mut p: Prefs, move keymap: bx.keys.Keymap) {
+    p.keymap = move keymap
+    p.asks.push(.Keys)
+}
+
+priv fn closed() -> bx.kit.Dropdown { bx.kit.Dropdown.new() }
+
+fn shapes() -> Vec<bx.kit.Choice> { [bx.kit.Choice { label: s.1.clone() } for s in SHAPES] }
+fn triggers() -> Vec<bx.kit.Choice> { [bx.kit.Choice { label: s.1.clone() } for s in TRIGGERS] }

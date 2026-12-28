@@ -1,0 +1,8 @@
+Package {
+    name: "bx.theme"
+    caps: []
+    deps: [
+        Dep { name: "bx.palettes", caps: [] }
+        Dep { name: "toml", source: .Blood, caps: [] }
+    ]
+}

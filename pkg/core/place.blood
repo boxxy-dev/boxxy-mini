@@ -1,0 +1,126 @@
+/// Which instance of a program is running, and where it keeps its files.
+namespace bx.core
+
+/// What a program calls itself. Only the app knows this and passes it in.
+pub struct Product {
+    /// Its app id, such as `org.example.App`.
+    pub id: str
+    /// The name of its folders, such as `example-app`.
+    pub dir: str
+    /// How its environment variables start: `EXAMPLE_APP` for `EXAMPLE_APP_DEV`.
+    pub env: str
+}
+
+/// The options every program of the product takes. Each has an environment variable too:
+/// `_DEV`, `_INSTANCE`, `_EPHEMERAL`, `_SYNC_SETTINGS` and `_CONFIG_DIR` after `Product.env`.
+@derive(std.Default, std.Eq, std.Show)
+pub struct StartOptions {
+    /// Run separately from the installed program, with its own settings.
+    pub dev: bool = false
+    /// Like `dev`, under a name of its own.
+    pub instance: Option<str> = .None
+    /// Start with clean default settings and forget them afterwards.
+    pub ephemeral: bool = false
+    /// Copy the settings of the installed program again before starting.
+    pub sync_settings: bool = false
+    /// Keep the settings in this folder. Has to be an absolute path.
+    pub config_dir: Option<str> = .None
+}
+
+/// The running instance. `slug` is none for the installed program.
+@derive(std.Eq, std.Show)
+pub struct Place {
+    pub slug: Option<str>
+    pub ephemeral: bool
+    /// Settings were asked to be copied from `stable_dir` even if this instance has some.
+    pub sync: bool
+    pub app_id: str
+    /// Settings, themes and bookmarks.
+    pub config_dir: str
+    /// The settings of the installed program. The same as `config_dir` when that is running.
+    pub stable_dir: str
+    /// Sockets and other files that need not survive a logout.
+    pub runtime_dir: str
+    /// A folder that was asked for and ignored, because it is not an absolute path.
+    pub ignored_dir: Option<str>
+}
+
+priv const MAX_SLUG: u64 = 48
+
+/// Makes an instance name safe for folders and ids: lowercase letters, digits, `-` and `_`.
+pub fn slug_of(raw: str) -> Option<str> {
+    let out = ""
+    for i in 0..raw.len() {
+        if out.len() >= MAX_SLUG { break }
+        let b = std.text.ascii_lower(raw.byte(i))
+        if b >= 128 { continue }
+        let separator = b == '-' || b == '_'
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || (separator && !out.is_empty()) { out.push_byte(b) }
+    }
+    let end = out.len()
+    while end > 0 && (out.byte(end - 1) == '-' || out.byte(end - 1) == '_') { end -= 1 }
+    if end == 0 { .None } else { .Some(out[0..end].clone()) }
+}
+
+/// Reads 1, true, yes and on, and their opposites, as every Boxxy program does.
+pub fn parse_bool(raw: str) -> Option<bool> {
+    match std.text.lower(raw.trim()) {
+        "1" | "true" | "yes" | "on" => .Some(true)
+        "0" | "false" | "no" | "off" => .Some(false)
+        _ => .None
+    }
+}
+
+/// Whether the environment variable `name` is set and means yes.
+pub fn env_on(name: str) -> bool needs { std.sys.Env } {
+    parse_bool(std.sys.Env.var(name) ?? "") == .Some(true)
+}
+
+priv fn absolute(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(path) = std.sys.Env.var(name) else { return .None }
+    let path = path.trim()
+    if path.starts_with("/") { .Some(path) } else { .None }
+}
+
+/// Finds the running instance. Options win over environment variables. Reads and writes no files.
+pub fn place(product: Product, options: StartOptions) -> Place needs { std.sys.Env } {
+    let env = product.env
+    let ephemeral = options.ephemeral || env_on("${env}_EPHEMERAL")
+    let sync = options.sync_settings || env_on("${env}_SYNC_SETTINGS")
+    let slug = slug_of(options.instance.clone() ?? "")
+    if slug is .None { slug = slug_of(std.sys.Env.var("${env}_INSTANCE") ?? "") }
+    if slug is .None && (options.dev || ephemeral || sync || env_on("${env}_DEV")) { slug = .Some("dev") }
+
+    let temp = "/tmp/${product.dir}-${std.os.current_euid() ?? 0}"
+    let runtime = absolute("XDG_RUNTIME_DIR") ?? temp.clone()
+    let config = absolute("XDG_CONFIG_HOME") ?? match absolute("HOME") {
+        .Some(home) => std.path.join(home, ".config")
+        .None => temp
+    }
+    let stable_dir = std.path.join(config, product.dir)
+    let app_id = product.id.clone()
+    let config_dir = stable_dir.clone()
+    let runtime_dir = std.path.join(runtime, product.dir)
+    if slug is .Some(name) {
+        app_id = if name == "dev" { "${product.id}.Devel" } else { "${product.id}.Devel.i_${name.replace("-", "_")}" }
+        config_dir = if ephemeral { std.path.join(runtime, "${product.dir}-ephemeral-$name") } else { "$stable_dir-$name" }
+        runtime_dir = if ephemeral { "$runtime_dir-$name-ephemeral" } else { "$runtime_dir-$name" }
+    }
+    let ignored_dir: Option<str> = .None
+    for asked in [options.config_dir.clone() ?? "", std.sys.Env.var("${env}_CONFIG_DIR") ?? ""] {
+        let dir = asked.trim()
+        if dir.starts_with("/") {
+            config_dir = std.path.normalize(dir)
+            break
+        }
+        if !dir.is_empty() && ignored_dir is .None { ignored_dir = .Some(dir) }
+    }
+    Place { slug, ephemeral, sync, app_id, config_dir, stable_dir, runtime_dir, ignored_dir }
+}
+
+/// What the header bar shows beside the title of a separate instance.
+pub fn Place.label(p: Place) -> Option<str> {
+    let .Some(slug) = p.slug else { return .None }
+    let ephemeral = if p.ephemeral { " · ephemeral" } else { "" }
+    .Some(if slug == "dev" { "dev$ephemeral" } else { "[dev:$slug$ephemeral]" })
+}

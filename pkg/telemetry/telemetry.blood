@@ -1,0 +1,180 @@
+/// One anonymous message per start of the program. It is kept in a file until the server has it.
+namespace bx.telemetry
+
+/// Beside the settings and not in them, because people share those.
+pub const FILE: str = "telemetry.json"
+/// The server refuses older ones.
+priv const LONGEST_WAIT: i64 = 7 * 24 * 3600 * 1000
+priv const MOST: u64 = 100
+priv const VERSION: u64 = 1
+
+/// Where the messages go.
+pub struct Target {
+    pub address: str
+    pub key: str
+    /// The name that the server counts them under.
+    pub service: str
+    pub version: str
+    /// The folder with the file.
+    pub dir: str
+}
+
+/// What a message says. All of it is cleaned before it is kept.
+@derive(std.Eq, std.Show, std.Json)
+pub struct Launch {
+    pub os: str = ""
+    pub arch: str = ""
+    pub pkg_type: str = ""
+    pub version: str = ""
+    pub shell: str = ""
+    pub desktop: str = ""
+    pub theme_style: str = ""
+    pub theme_source: str = ""
+    pub theme_mode: str = ""
+}
+
+/// `at` counts milliseconds since 1970. The id stays the same until the server has it, so that nothing counts twice.
+@derive(std.Eq, std.Show, std.Json)
+struct Message { id: str, session: str, at: i64, launch: Launch }
+
+@derive(std.Eq, std.Show, std.Json)
+struct Journal { install_id: str, unsent: Vec<Message> }
+
+/// A random id, for `record`.
+pub fn new_id() -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    try { std.Uuid.v4()?.text() } catch { _ => fail std.sys.io(.Invalid, "/dev/urandom") }
+}
+
+fn Launch.cleaned(l: Launch) -> Launch {
+    Launch {
+        os: clean_os(l.os), arch: plain(l.arch), pkg_type: clean_package(l.pkg_type), version: plain(l.version), shell: clean_shell(l.shell), desktop: clean_desktop(l.desktop)
+        theme_style: one_of(l.theme_style, THEME_STYLES), theme_source: one_of(l.theme_source, THEME_SOURCES), theme_mode: one_of(l.theme_mode, THEME_MODES)
+    }
+}
+
+fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// None if there is no file, or nothing in it that can be used.
+fn read(dir: str) -> Option<Journal> needs { std.sys.Fs } {
+    let text = (try bx.core.read(std.path.join(dir, FILE))).ok()? ?? ""
+    let j = (try std.json.decode<Journal>(text)).ok()?
+    if (try std.Uuid.parse(j.install_id)).is_err() { return .None }
+    .Some(j)
+}
+
+fn Journal.save(j: Journal, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } { bx.core.save(std.path.join(dir, FILE), "${std.json.encode(j)}\n")? }
+
+priv fn Journal.drop_old(mut j: Journal, now: i64) {
+    j.unsent.retain { m => m.at >= now - LONGEST_WAIT }
+    if j.unsent.len() > MOST { j.unsent = [m.clone() for m in j.unsent[j.unsent.len() - MOST..]] }
+}
+
+/// Keeps a message about this start until `send`. The first one gets the installation an id.
+pub fn record(dir: str, session: str, l: Launch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let now = now_ms()
+    let j = read(dir) ?? Journal { install_id: new_id()?, unsent: [] }
+    j.unsent.push(Message { id: new_id()?, session: session.clone(), at: now, launch: l.cleaned() })
+    j.drop_old(now)
+    j.save(dir)?
+}
+
+/// Deletes the id and everything unsent. Make sure that nothing sends any more.
+pub fn forget(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.remove(std.path.join(dir, FILE))? } catch {
+        std.sys.IoError { path, kind } => if kind != .NotFound { fail std.sys.IoError { path, kind } }
+    }
+}
+
+/// Sends what waits, and returns whether nothing does any more. What fails stays for the next start.
+pub fn send(t: Target) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let .Some(j) = read(t.dir) else { return true }
+    j.drop_old(now_ms())
+    if j.unsent.is_empty() { return true }
+    let wish = bx.fetch.Wish {
+        address: t.address.clone(), limit: 65_536, seconds: 15, agent: "${t.service}/${t.version}", body: .Some(message_text(t, j))
+        headers: ["Content-Type: application/json", "apikey: ${t.key}"]
+    }
+    if (try bx.fetch.text(wish)).is_err() { return false }
+    // Whoever deleted the file meanwhile doesn't want it back.
+    let .Some(rest) = read(t.dir) else { return true }
+    rest.unsent.retain { m => !j.unsent.any({ sent => sent.id == m.id }) }
+    (try rest.save(t.dir)).is_ok()
+}
+
+/// A request of OpenTelemetry in JSON, which decides the names of these fields.
+@derive(std.Json)
+struct Request { resourceMetrics: Vec<ServiceMetrics> }
+
+@derive(std.Json)
+struct ServiceMetrics { resource: Resource, scopeMetrics: Vec<ScopeMetrics> }
+
+@derive(std.Json)
+struct Resource { attributes: Vec<Attribute> }
+
+@derive(std.Json)
+struct ScopeMetrics { scope: Scope, metrics: Vec<Metric> }
+
+@derive(std.Json)
+struct Scope { name: str }
+
+@derive(std.Json)
+struct Metric { name: str, sum: Sum }
+
+@derive(std.Json)
+struct Sum { aggregationTemporality: u32, isMonotonic: bool, dataPoints: Vec<Point> }
+
+@derive(std.Json)
+struct Point { asDouble: u32, timeUnixNano: str, attributes: Vec<Attribute> }
+
+@derive(std.Json)
+struct Attribute { key: str, value: Text }
+
+@derive(std.Json)
+struct Text { stringValue: str }
+
+/// Each message counts for itself, and not as a sum so far.
+priv const DELTA: u32 = 1
+
+priv fn attribute(key: str, value: str) -> Attribute { Attribute { key: key.clone(), value: Text { stringValue: value.clone() } } }
+
+priv fn point(m: Message, install_id: str) -> Point {
+    let l = m.launch
+    let all = [
+        ("v", "$VERSION"), ("event_id", m.id.clone()), ("install_id", install_id.clone()), ("session_id", m.session.clone())
+        ("os", l.os.clone()), ("arch", l.arch.clone()), ("pkg_type", l.pkg_type.clone()), ("version", l.version.clone()), ("shell", l.shell.clone()), ("desktop", l.desktop.clone())
+        ("theme_style", l.theme_style.clone()), ("theme_source", l.theme_source.clone()), ("theme_mode", l.theme_mode.clone())
+    ]
+    // Left out where it says nothing, such as a theme that is in no list.
+    Point { asDouble: 1, timeUnixNano: "${m.at}000000", attributes: [attribute(key, value) for (key, value) in all if !value.is_empty()] }
+}
+
+fn message_text(t: Target, j: Journal) -> str {
+    let sum = Sum { aggregationTemporality: DELTA, isMonotonic: true, dataPoints: [point(m, j.install_id) for m in j.unsent] }
+    std.json.encode(Request { resourceMetrics: [ServiceMetrics {
+        resource: Resource { attributes: [attribute("service.name", t.service), attribute("service.version", t.version)] }
+        scopeMetrics: [ScopeMetrics { scope: Scope { name: t.service.clone() }, metrics: [Metric { name: "app.launch", sum }] }]
+    }] })
+}
+
+/// The second process, which sends so that no window has to wait.
+pub linear struct Job { priv child: std.sys.IoChild }
+
+/// Starts `program` with `args`. It has to call `send` then.
+pub fn start(program: str, args: [str]) -> Option<Job> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let started = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() })
+    match move started {
+        .Ok(child) => .Some(Job { child: move child })
+        .Err(_) => .None
+    }
+}
+
+/// Whether it is done. Never waits.
+pub fn Job.is_done(mut j: Job) -> bool { match try j.child.try_wait() { .Ok(exit) => exit is .Some(_), .Err(_) => true } }
+
+/// Ends it, early or not. What it didn't send stays.
+pub fn Job.stop(move j: Job) needs { std.sys.Process } {
+    let Job { child } = move j
+    child.abort()
+}

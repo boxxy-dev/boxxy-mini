@@ -1,0 +1,295 @@
+/// The panes of the tabs: opening, closing and moving them, the lines between them, and a pane in the
+/// user's hand.
+namespace bx.shell
+
+/// A line between panes in the user's hand: where the pointer started, and what the line was then.
+@derive(Copy)
+struct Grip { line: bx.splits.Divider, from: f32 }
+
+/// The handle of a pane in the user's hand. It carries the pane once it moves.
+@derive(Copy)
+struct Carry {
+    pane: u64
+    /// Where the pane was in the window. Its handle has to stay there, or the pointer is lost.
+    home: bx.splits.Area
+    from: (f32, f32)
+    now: (f32, f32)
+    moves: bool = false
+    drop: Option<Drop> = .None
+    /// The tab that it is held over, which shows from this time on.
+    waits: Option<(u64, u64)> = .None
+}
+
+/// Where a carried pane would go.
+@derive(Copy, std.Eq, std.Show)
+enum Drop { Beside { pane: u64, side: bx.splits.Side }, Tab(u64) }
+
+/// How long a pane is held over a tab until that one shows.
+priv const SHOW_TAB_AFTER: u64 = 350_000_000
+const LANE: f32 = 20.0
+
+/// The pane that has the keyboard.
+fn Frame.active_pane<E>(f: Frame<E>) -> Option<u64> { if f.tabs.shown_panes() is .Some(p) { .Some(p.active) } else { .None } }
+
+/// Whether a pane shares its tab with others.
+fn Frame.is_split<E>(f: Frame<E>, pane: u64) -> bool { if f.tabs.tab_with(pane) is .Some(at) { f.tabs.items[at].panes.is_split() } else { false } }
+
+/// Where a pane is in the part of the window for terminals. None if it doesn't show.
+fn Frame.area_of<E>(f: Frame<E>, pane: u64) -> Option<bx.splits.Area> {
+    let l = layout(f)
+    let p = f.tabs.shown_panes()?
+    for (id, a) in p.layout(l.width, l.body).0 { if id == pane { return .Some(a) } }
+    .None
+}
+
+/// The folder that a terminal is in, as far as it is known.
+fn Frame.folder_of<E>(f: Frame<E>, i: u64) -> Option<str> { if f.live[i].pane.folder is .Some(own) { .Some(own.clone()) } else { f.live[i].folder.clone() } }
+
+/// The folder for something new: that of the current terminal, if the user wants that.
+fn Frame.next_folder<E>(f: Frame<E>) -> Option<str> {
+    if !f.settings.preserve_working_dir { return .None }
+    f.folder_of(f.shown()?)
+}
+
+fn Frame.add_pane<E>(mut f: Frame<E>, folder: Option<str>, runs: Program = Program {}) -> u64 {
+    let id = f.next_pane
+    f.next_pane += 1
+    let pane = bx.pane.Pane.new(f.options())
+    pane.set_zoom(f.kit.zoom)
+    pane.set_faces(f.faces)
+    f.live.push(Live { id, pane: move pane, folder: folder.clone(), runs: runs.clone() })
+    id
+}
+
+/// Opens a pane beside the current one. False without a tab.
+pub fn Frame.split<E>(mut f: Frame<E>, side: bx.splits.Side, folder: Option<str> = .None) -> bool {
+    let .Some(from) = f.active_pane() else { return false }
+    let id = f.add_pane(if folder is .Some(_) { folder } else { f.next_folder() })
+    let _ = f.tabs.items[f.tabs.active].panes.split(from, side, id)
+    f.arrange()
+    true
+}
+
+fn Frame.toggle_maximize<E>(mut f: Frame<E>) {
+    if f.tabs.items.is_empty() { return }
+    let _ = f.tabs.items[f.tabs.active].panes.toggle_maximize()
+    f.arrange()
+}
+
+/// Puts a terminal away, until `work` can end its shell.
+fn Frame.retire<E>(mut f: Frame<E>, pane: u64) {
+    f.forget_pane(pane)
+    if f.at(pane) is .Some(i) && move (try f.live.remove(i)) is .Ok(l) { f.gone.push(move l) }
+}
+
+/// Forgets what the user was doing with a pane.
+fn Frame.forget_pane<E>(mut f: Frame<E>, pane: u64) {
+    if f.lane == .Some(pane) { f.lane = .None }
+    if f.carry is .Some(c) && (c.pane == pane || c.drop is .Some(.Beside { pane: at, .. }) && at == pane) { f.end_carry() }
+    if f.context is .Some(c) && c.pane == pane { f.context = .None }
+    if f.over == .Pane(pane) { f.over = .Other }
+}
+
+/// Closes a pane with what runs in it, and its tab if it was the last one there.
+pub fn Frame.close_pane<E>(mut f: Frame<E>, pane: u64) {
+    let .Some(at) = f.tabs.tab_with(pane) else { return }
+    if !f.tabs.items[at].panes.remove(pane) {
+        f.close_tab(f.tabs.items[at].id)
+        return
+    }
+    f.grip = .None
+    f.retire(pane)
+    f.forget_question()
+    f.arrange()
+}
+
+/// Moves a pane beside another one, also out of another tab, which goes with its last pane.
+pub fn Frame.move_pane<E>(mut f: Frame<E>, pane: u64, beside: u64, side: bx.splits.Side) -> bool {
+    let .Some(from) = f.tabs.tab_with(pane) else { return false }
+    let .Some(to) = f.tabs.tab_with(beside) else { return false }
+    if pane == beside { return false }
+    if from == to {
+        if !f.tabs.items[to].panes.move_beside(pane, beside, side) { return false }
+    } else {
+        // First into the new tab and then out of the old one, so that it always has a place.
+        if !f.tabs.items[to].panes.split(beside, side, pane) { return false }
+        let target = f.tabs.items[to].id
+        if !f.tabs.items[from].panes.remove(pane) {
+            let old = f.tabs.items[from].id
+            if f.menu is .Some(m) && m.id == old { f.menu = .None }
+            let _ = f.tabs.remove(old)
+        }
+        if f.tabs.position(target) is .Some(at) { let _ = f.tabs.select(at) }
+    }
+    f.lane = .None
+    f.arrange()
+    f.reveal()
+    true
+}
+
+/// Shows the handle of a pane while the pointer is at its upper edge. The first points belong to the
+/// line above, and the zone is larger once the handle shows, so that it doesn't flicker.
+fn Frame.hover_lane<E>(mut f: Frame<E>, pane: u64, y: Option<f32>) {
+    if f.carry is .Some(_) { return }
+    let is_shown = f.lane == .Some(pane)
+    let .Some(i) = f.at(pane) else { return }
+    let stays = false
+    if y is .Some(at) && f.has_handle(pane) && !f.live[i].pane.is_searching() {
+        stays = if is_shown { at >= 0.0 && at <= LANE + 2.0 } else { !f.live[i].pane.is_pressed() && at >= 3.0 && at <= LANE - 2.0 }
+    }
+    if stays { f.lane = .Some(pane) } else if is_shown { f.lane = .None }
+}
+
+priv fn Frame.has_handle<E>(f: Frame<E>, pane: u64) -> bool {
+    let .Some(p) = f.tabs.shown_panes() else { return false }
+    p.has(pane) && f.settings.pane_move_handle.is_shown(p.is_split() && !p.maximized)
+}
+
+/// Returns whether the keyboard goes back to the terminal. While a pane is held, its handle needs it
+/// for Escape.
+fn Frame.on_handle<E>(mut f: Frame<E>, move i: ui.InputEvent) -> bool {
+    let (x, y) = (i.rect.x + i.x, i.rect.y + i.y)
+    let .Some(c) = f.carry else {
+        let .Some(pane) = f.lane else { return false }
+        let .Some(a) = f.area_of(pane) else { return false }
+        let l = layout(f)
+        let home = bx.splits.Area { x: l.left + a.x, y: l.header + a.y, ..a }
+        match i.kind {
+            .Down { button: .Left, .. } => f.carry = .Some(Carry { pane, home, from: (x, y), now: (x, y) })
+            .Move | .Leave => {
+                f.over = if i.kind is .Move { .Handle } else { .Other }
+                f.hover_lane(pane, if home.contains(x, y) { .Some(y - home.y) } else { .None })
+            }
+            _ => {}
+        }
+        return false
+    }
+    match i.kind {
+        .Move => {
+            f.carry_to(x, y)
+            return false
+        }
+        .Up { .. } => {
+            f.end_carry()
+            if c.moves { f.drop_pane(c) }
+        }
+        .Key { key: .Escape, .. } | .Cancel => f.end_carry()
+        _ => return false
+    }
+    true
+}
+
+fn Frame.end_carry<E>(mut f: Frame<E>) {
+    if f.carry is .None { return }
+    f.carry = .None
+    f.lane = .None
+    f.over = .Other
+}
+
+priv fn Frame.drop_pane<E>(mut f: Frame<E>, c: Carry) {
+    match c.drop {
+        .Some(.Beside { pane, side }) => { let _ = f.move_pane(c.pane, pane, side) }
+        .Some(.Tab(id)) => if f.tabs.position(id) is .Some(at) { let _ = f.move_pane(c.pane, f.tabs.items[at].panes.active, .Right) }
+        .None => {}
+    }
+}
+
+fn Frame.carry_to<E>(mut f: Frame<E>, x: f32, y: f32) {
+    let .Some(c) = f.carry else { return }
+    let moves = c.moves || (x - c.from.0).abs() >= SLACK || (y - c.from.1).abs() >= SLACK
+    let over: Option<u64> = if moves { f.tab_at(x, y) } else { .None }
+    let waits: Option<(u64, u64)> = .None
+    if over is .Some(id) && f.tabs.active_id() != .Some(id) {
+        waits = .Some((id, f.now + SHOW_TAB_AFTER))
+        if c.waits is .Some(w) && w.0 == id { waits = c.waits }
+    }
+    f.carry = .Some(Carry { now: (x, y), moves, waits, drop: if moves { f.drop_at(c.pane, over, x, y) } else { .None }, ..c })
+}
+
+/// Shows the tab that a pane was held over long enough. Returns whether it did.
+fn Frame.show_waiting_tab<E>(mut f: Frame<E>) -> bool {
+    let .Some(c) = f.carry else { return false }
+    let .Some((id, due)) = c.waits else { return false }
+    if due > f.now { return false }
+    f.carry = .Some(Carry { waits: .None, ..c })
+    let .Some(at) = f.tabs.position(id) else { return false }
+    let _ = f.tabs.select(at)
+    f.arrange()
+    f.reveal()
+    f.carry_to(c.now.0, c.now.1)
+    true
+}
+
+/// The tab at a point in the window.
+priv fn Frame.tab_at<E>(f: Frame<E>, x: f32, y: f32) -> Option<u64> {
+    let l = layout(f)
+    if y < 0.0 || y >= l.header || x < l.strip || x >= l.strip + l.shown { return .None }
+    for i in 0..f.tabs.items.len() {
+        let left = f.tab_left(l, i)
+        if x >= left && x < left + l.tab { return .Some(f.tabs.items[i].id) }
+    }
+    .None
+}
+
+priv fn Frame.drop_at<E>(f: Frame<E>, pane: u64, over: Option<u64>, x: f32, y: f32) -> Option<Drop> {
+    if over is .Some(id) {
+        let at = f.tabs.position(id)?
+        return if f.tabs.items[at].panes.has(pane) { .None } else { .Some(.Tab(id)) }
+    }
+    let l = layout(f)
+    let (px, py) = (x - l.left, y - l.header)
+    for (id, a) in f.tabs.shown_panes()?.layout(l.width, l.body).0 {
+        if id != pane && a.contains(px, py) { return .Some(.Beside { pane: id, side: a.side_at(px, py) }) }
+    }
+    .None
+}
+
+/// Returns whether the keyboard goes back to the terminal.
+fn Frame.on_line<E>(mut f: Frame<E>, id: u64, move i: ui.InputEvent) -> bool {
+    let .Some(p) = f.tabs.shown_panes() else { return false }
+    let l = layout(f)
+    for line in p.layout(l.width, l.body).1 {
+        if line.id != id { continue }
+        let at = if line.upright { i.rect.x + i.x } else { i.rect.y + i.y }
+        let to: Option<f32> = .None
+        match i.kind {
+            .Down { button: .Left, clicks } => {
+                f.grip = .Some(Grip { line, from: at })
+                if clicks == 2 {
+                    f.grip = .Some(Grip { line: bx.splits.Divider { ratio: 0.5, ..line }, from: at })
+                    to = .Some(0.5)
+                }
+            }
+            .Move => {
+                f.over = .Line(line.upright)
+                if f.grip is .Some(g) { to = .Some(g.line.ratio + (at - g.from) / g.line.extent) }
+            }
+            .Cancel => {
+                if f.grip is .Some(g) { to = .Some(g.line.ratio) }
+                f.grip = .None
+            }
+            .Up { .. } => f.grip = .None
+            .Leave => f.over = .Other
+            _ => {}
+        }
+        if to is .Some(ratio) {
+            let _ = f.tabs.items[f.tabs.active].panes.set_ratio(id, ratio)
+            f.arrange()
+        }
+        return i.kind is .Up { .. } | .Cancel
+    }
+    false
+}
+
+/// For prepared screens: a pane in the user's hand, at a point in the window.
+pub fn Frame.hold_pane<E>(mut f: Frame<E>, pane: u64, x: f32, y: f32) {
+    let .Some(a) = f.area_of(pane) else { return }
+    let l = layout(f)
+    let home = bx.splits.Area { x: l.left + a.x, y: l.header + a.y, ..a }
+    f.lane = .Some(pane)
+    f.carry = .Some(Carry { pane, home, from: (home.x, home.y), now: (home.x, home.y) })
+    f.carry_to(x, y)
+}
+
+/// For prepared screens: shows the handle of a pane.
+pub fn Frame.show_handle<E>(mut f: Frame<E>, pane: u64) { f.lane = .Some(pane) }

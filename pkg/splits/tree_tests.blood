@@ -1,0 +1,140 @@
+namespace bx.splits
+
+priv const W: f32 = 1001.0
+priv const H: f32 = 601.0
+
+priv fn area(t: Tree, pane: u64) -> Area {
+    for (id, a) in t.layout(W, H).0 { if id == pane { return a } }
+    Area { x: -1.0, y: -1.0, w: 0.0, h: 0.0 }
+}
+
+/// 1 on the left, 2 on the right above 3.
+priv fn three() -> Tree {
+    let t = Tree.new(1)
+    let _ = t.split(1, .Right, 2)
+    let _ = t.split(2, .Down, 3)
+    t
+}
+
+test "panes split on all four sides and get the keyboard" {
+    for (side, order) in [(Side.Left, [2u64, 1]), (.Right, [1, 2]), (.Up, [2, 1]), (.Down, [1, 2])] {
+        let t = Tree.new(1)
+        assert t.split(1, side, 2) && t.active == 2
+        assert t.panes() == order.to_vec()
+        let (_, lines) = t.layout(W, H)
+        assert lines.len() == 1 && lines[0].upright == (side is .Left | .Right)
+        assert !t.split(9, side, 3) && !t.split(1, side, 2)
+    }
+}
+
+test "the areas fill the room without gaps" {
+    let t = three()
+    assert area(t, 1) == Area { x: 0.0, y: 0.0, w: 500.0, h: 601.0 }
+    assert area(t, 2) == Area { x: 501.0, y: 0.0, w: 500.0, h: 300.0 }
+    assert area(t, 3) == Area { x: 501.0, y: 301.0, w: 500.0, h: 300.0 }
+}
+
+test "a line keeps its place within limits, and all can go to the middle" {
+    let t = three()
+    let split = t.layout(W, H).1[0].id
+    assert t.set_ratio(split, 0.25) && area(t, 1).w == 250.0
+    assert t.set_ratio(split, 0.0) && area(t, 1).w == 120.0
+    assert t.set_ratio(split, 5.0) && area(t, 1).w == 880.0
+    assert !t.set_ratio(99, 0.5)
+    t.equalize()
+    assert area(t, 1).w == 500.0
+}
+
+test "the keyboard goes to the closest pane on a side" {
+    let t = three()
+    let _ = t.focus(1)
+    assert t.focus_side(.Right, W, H) && t.active == 2
+    assert t.focus_side(.Down, W, H) && t.active == 3
+    assert !t.focus_side(.Down, W, H) && t.active == 3
+    assert t.focus_side(.Left, W, H) && t.active == 1
+    assert !t.focus_side(.Left, W, H) && !t.focus(9)
+}
+
+test "swapped panes change places, and the active one keeps the keyboard" {
+    let t = three()
+    let split = t.layout(W, H).1[0].id
+    let _ = t.set_ratio(split, 0.25)
+    let _ = t.focus(1)
+    assert t.swap_side(.Right, W, H)
+    assert t.panes() == [2, 1, 3] && t.active == 1 && area(t, 2).w == 250.0
+    assert !t.swap(1, 1) && !t.swap(1, 9)
+}
+
+test "a pane that goes leaves its room to its neighbor" {
+    let t = three()
+    assert t.remove(3) && t.panes() == [1, 2] && t.active == 1
+    assert area(t, 2).h == 601.0
+    assert !t.remove(9)
+    assert t.remove(1) && t.panes() == [2] && t.active == 2
+    assert !t.remove(2) && t.panes() == [2]
+}
+
+test "a pane moves beside another one, and none gets lost" {
+    let t = three()
+    assert t.move_beside(3, 1, .Up)
+    assert t.panes() == [3, 1, 2] && t.active == 3
+    assert area(t, 3) == Area { x: 0.0, y: 0.0, w: 500.0, h: 300.0 }
+    assert !t.move_beside(3, 3, .Up) && !t.move_beside(3, 9, .Up) && !t.move_beside(9, 3, .Up)
+    assert t.panes() == [3, 1, 2]
+}
+
+test "a maximized pane covers the others until something changes" {
+    let lone = Tree.new(1)
+    assert !lone.toggle_maximize()
+    let t = three()
+    assert t.toggle_maximize()
+    let (panes, lines) = t.layout(W, H)
+    assert panes.len() == 1 && panes[0].0 == 3 && panes[0].1.w == W && lines.is_empty()
+    assert !t.focus_side(.Left, W, H) && !t.swap_side(.Left, W, H) && t.areas(W, H).len() == 3
+    assert t.split(3, .Right, 4) && !t.maximized
+    let _ = t.toggle_maximize()
+    for id in [4u64, 3, 2] { let _ = t.remove(id) }
+    assert !t.maximized && t.panes() == [1]
+}
+
+test "a drop goes to the closest side" {
+    let a = Area { x: 100.0, y: 50.0, w: 400.0, h: 200.0 }
+    assert a.side_at(110.0, 150.0) == .Left && a.side_at(490.0, 150.0) == .Right
+    assert a.side_at(300.0, 60.0) == .Up && a.side_at(300.0, 240.0) == .Down
+    assert a.half(.Right) == Area { x: 300.0, y: 50.0, w: 200.0, h: 200.0 }
+    assert a.half(.Down) == Area { x: 100.0, y: 150.0, w: 400.0, h: 100.0 }
+    assert a.contains(100.0, 50.0) && !a.contains(500.0, 50.0)
+}
+
+test "many random changes never lose or double a pane" {
+    let t = Tree.new(1)
+    let next: u64 = 2
+    let seed: u64 = 7
+    for _ in 0..400 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let panes = t.panes()
+        let one = panes[(seed / 16) % panes.len()]
+        let two = panes[(seed / 4096) % panes.len()]
+        let side = [Side.Left, .Right, .Up, .Down][(seed / 256) % 4]
+        let count = panes.len()
+        match (seed / 65536) % 4 {
+            0 => if count < 12 {
+                assert t.split(one, side, next) && t.panes().len() == count + 1
+                next += 1
+            }
+            1 => assert t.remove(one) == (count > 1)
+            2 => {
+                let _ = t.swap(one, two)
+                assert t.panes().len() == count
+            }
+            _ => {
+                assert t.move_beside(one, two, side) == (one != two)
+                assert t.panes().len() == count
+            }
+        }
+        let after = t.panes()
+        after.sort()
+        for i in 1..after.len() { assert after[i - 1] < after[i] }
+        assert t.has(t.active)
+    }
+}

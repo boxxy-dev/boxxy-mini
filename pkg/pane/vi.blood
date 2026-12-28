@@ -1,0 +1,307 @@
+/// Vi mode in the terminal: its cursor, what is marked, and the sign that shows it.
+namespace bx.pane
+
+struct Vi {
+    keys: bx.vi.Keys = bx.vi.Keys.new()
+    at: bx.vi.Place = bx.vi.Place { row: 0, col: 0 }
+    /// The state of the history when `at` was right: the rows it has lost, and its size.
+    lost: u64 = 0
+    rows: u64 = 0
+    cols: u64 = 0
+    /// The key that ended Vi mode. The program must not hear that it is let go.
+    ended_by: Option<ui.KeyIn> = .None
+    /// The search bar asks for a text to go to, forward or back.
+    asks: Option<bool> = .None
+}
+
+priv const SIGN_HEIGHT: f32 = 26.0
+/// Stands for letters made of several signs.
+priv const SOME_LETTER: u32 = 0xfffd
+
+priv fn screen_of(t: vt.Terminal) -> view vt.Screen { if t.is_alt_screen() { t.alt } else { t.primary } }
+
+/// Rows count from the start of the history. All of it has to be unpacked.
+@derive(Copy)
+priv struct History { t: view vt.Terminal }
+
+impl bx.vi.Grid for History {
+    fn rows(g: Self) -> u64 { g.t.total_rows() }
+    fn cols(g: Self) -> u64 { g.t.cols() }
+
+    fn cell(g: Self, row: u64, col: u64) -> bx.vi.Cell {
+        let c = raw_cell(g.t, row, col)
+        let sign: u32 = match c.content() { .Scalar(s) => s, .Grapheme(_) => SOME_LETTER, _ => 0 }
+        bx.vi.Cell { sign: if sign == 0 { ' ' } else { sign }, width: match c.width() { .Wide => .Wide, .WideTail => .Tail, .WideHead => .Gap, _ => .One } }
+    }
+
+    fn wraps(g: Self, row: u64) -> bool { screen_of(g.t).row_meta(row).is_wrapped() }
+
+    fn has_prompt(g: Self, row: u64) -> bool {
+        for col in 0..g.t.cols() { if raw_cell(g.t, row, col).semantic() is .Prompt { return true } }
+        false
+    }
+}
+
+priv fn raw_cell(t: vt.Terminal, row: u64, col: u64) -> vt.Cell {
+    let s = screen_of(t)
+    if row >= s.pages.total_rows || col >= s.cols { return vt.Cell.empty() }
+    let at = s.pages.locate(row)
+    vt.Cell.from_raw(std.buf.get<u64>(s.pages.pages[at.page_id.to_u64()].cells, at.cell_off + col))
+}
+
+priv fn point(p: bx.vi.Place) -> vt.AbsPoint { vt.AbsPoint { abs_row: p.row, col: p.col } }
+priv fn place(p: vt.AbsPoint) -> bx.vi.Place { bx.vi.Place { row: p.abs_row, col: p.col } }
+priv fn kind_of(s: bx.vi.Shape) -> vt.SelectionKind { match s { .Letters => .Char, .Lines => .Line, .Block => .Block } }
+
+pub fn Pane.is_vi(p: Pane) -> bool { p.vi.keys.active }
+
+/// Starts Vi mode at the cursor of the program, or ends it.
+pub fn Pane.toggle_vi(mut p: Pane) {
+    if p.vi.keys.active {
+        p.end_vi()
+        return
+    }
+    p.pointer.forget()
+    p.deselect()
+    p.vi.keys.start()
+    p.vi.ended_by = .None
+    let c = p.state.term.cursor()
+    let past = p.state.term.scrollback_len()
+    let is_away = !p.state.term.is_alt_screen() && c.row + p.state.term.viewport_offset() >= p.state.term.rows()
+    p.vi.at = if is_away { bx.vi.Place { row: p.top(), col: 0 } } else { bx.vi.Place { row: past + c.row, col: std.num.min(c.col, p.state.term.cols() - 1) } }
+    p.note_history()
+    p.refresh()
+}
+
+/// Ends Vi mode, and goes back to where the program writes.
+fn Pane.end_vi(mut p: Pane) {
+    if !p.vi.keys.active { return }
+    p.close_vi()
+    p.deselect()
+    p.to_bottom()
+    p.refresh()
+}
+
+priv fn Pane.close_vi(mut p: Pane) {
+    p.vi.keys.quit()
+    p.vi.asks = .None
+    if !p.search.open { p.search = Search {} }
+}
+
+priv fn Pane.note_history(mut p: Pane) {
+    p.vi.lost = screen_of(p.state.term).evicted_rows
+    p.vi.rows = p.state.term.total_rows()
+    p.vi.cols = p.state.term.cols()
+}
+
+/// Keeps the cursor at its text after output and after a new size.
+fn Pane.follow_vi(mut p: Pane) {
+    if !p.vi.keys.active { return }
+    let rows = p.state.term.total_rows()
+    let cols = p.state.term.cols()
+    let at = p.vi.at
+    // Lines that break elsewhere move everything above the last one.
+    let row = if cols == p.vi.cols { at.row.saturating_sub(screen_of(p.state.term).evicted_rows.saturating_sub(p.vi.lost)) } else { rows.saturating_sub(p.vi.rows.saturating_sub(at.row)) }
+    p.vi.at = bx.vi.Place { row: std.num.min(row, rows - 1), col: std.num.min(at.col, cols - 1) }
+    p.note_history()
+    if p.vi.keys.marking is .Some(_) && p.state.term.selection() is .None { p.vi.keys.marking = .None }
+    p.show_vi()
+}
+
+/// Shows the cursor of Vi mode in place of the one of the program.
+fn Pane.show_vi(mut p: Pane) {
+    if !p.vi.keys.active { return }
+    let at = p.vi.at
+    let top = p.top()
+    let col = if at.col > 0 && raw_cell(p.state.term, at.row, at.col).width() is .WideTail { at.col - 1 } else { at.col }
+    let next: vt.CursorSnapshot = if at.row < top || at.row >= top + p.state.term.rows() { .ScrolledAway } else { .Visible { row: at.row - top, col, shape: p.state.term.cursor().shape, blink: false } }
+    if p.state.snap.cursor == next { return }
+    p.state.snap.cursor = next
+    p.state.dirty = true
+}
+
+priv fn Pane.reveal(mut p: Pane, row: u64, now: u64) {
+    let (top, rows) = (p.top(), p.state.term.rows())
+    if row < top { p.scroll(.Delta((top - row).to_i64()), now) }
+    if row >= top + rows { p.scroll(.Delta(-((row + 1 - top - rows).to_i64())), now) }
+}
+
+/// Moves the cursor, and the end of what is marked with it.
+priv fn Pane.move_vi(mut p: Pane, to: bx.vi.Place, now: u64) {
+    p.vi.at = to
+    p.reveal(to.row, now)
+    if p.vi.keys.marking is .Some(shape) && p.state.term.selection() is .Some(s) {
+        p.state.term.set_selection(vt.Selection { anchor: s.anchor, focus: point(to), kind: kind_of(shape) })
+    }
+    p.refresh()
+}
+
+/// Puts the cursor at a cell of the screen.
+fn Pane.go_vi(mut p: Pane, s: Spot) {
+    p.vi.at = bx.vi.Place { row: p.top() + s.row, col: s.col }
+    p.refresh()
+}
+
+/// Up by lines, or down below zero, with the cursor.
+priv fn Pane.scroll_vi(mut p: Pane, lines: i64, now: u64) {
+    p.scroll(.Delta(lines), now)
+    p.move_vi(bx.vi.scrolled(History { t: p.state.term }, p.vi.at, lines), now)
+}
+
+priv fn letter_key(k: ui.KeyIn) -> bx.vi.Key {
+    match k {
+        .Char { ch } => .Char(ch), .Space => .Char(' ')
+        .Left => .Left, .Right => .Right, .Up => .Up, .Down => .Down, .Home => .Home, .End => .End
+        .PageUp => .PageUp, .PageDown => .PageDown, .Enter => .Enter, .Escape => .Escape, .Backspace => .Backspace
+        _ => .Other
+    }
+}
+
+/// The same key, whether or not Shift is still held.
+priv fn is_same_key(a: ui.KeyIn, b: ui.KeyIn) -> bool {
+    if a is .Char { ch: x } && b is .Char { ch: y } { return x == y || (x < 128 && y < 128 && std.text.is_ascii_alpha(x.to_u8()) && (x ^ y) == 32) }
+    a == b
+}
+
+/// Takes a key in Vi mode, and the one that ended it. False if the program gets it.
+fn Pane.on_vi_key(mut p: Pane, k: ui.KeyIn, m: vt.KeyMods, is_up: bool, now: u64) -> bool {
+    if is_up {
+        if p.vi.ended_by is .Some(e) && is_same_key(e, k) {
+            p.vi.ended_by = .None
+            return true
+        }
+        return p.vi.keys.active
+    }
+    p.vi.ended_by = .None
+    if !p.vi.keys.active { return false }
+    p.follow_vi()
+    let action = p.vi.keys.press(letter_key(k), m.ctrl, m.alt || m.super_key)
+    if action is .Some(a) { p.do_vi(a, now) }
+    if !p.vi.keys.active { p.vi.ended_by = .Some(k) }
+    p.state.dirty = true
+    true
+}
+
+/// Takes typed text in Vi mode. Several letters at once, as input methods write them, are no command.
+fn Pane.on_vi_text(mut p: Pane, text: str, now: u64) -> bool {
+    if !p.vi.keys.active { return false }
+    let first: Option<u32> = .None
+    let n: u64 = 0
+    for c in text.chars() {
+        if first is .None { first = .Some(c) }
+        n += 1
+    }
+    if first is .Some(ch) && (n == 1 || p.vi.keys.takes_letter()) { let _ = p.on_vi_key(.Char { ch }, vt.KeyMods {}, false, now) }
+    true
+}
+
+priv fn Pane.do_vi(mut p: Pane, a: bx.vi.Action, now: u64) {
+    p.state.term.decompress_all_scrollback()
+    let at = p.vi.at
+    let last = p.state.term.total_rows() - 1
+    let screen = bx.vi.Screen { top: p.top(), rows: p.state.term.rows() }
+    match a {
+        .Quit => {
+            // The keys have ended already.
+            p.vi.keys.active = true
+            p.end_vi()
+        }
+        .Move { motion, count } => p.move_vi(bx.vi.go(History { t: p.state.term }, screen, at, motion, count), now)
+        .Scroll(lines) => p.scroll_vi(lines, now)
+        .Page { times, half } => {
+            let lines = screen.rows.to_i64() * times / if half { 2 } else { 1 }
+            p.scroll_vi(if lines == 0 { if times > 0 { 1 } else { -1 } } else { lines }, now)
+        }
+        .Top => p.move_vi(bx.vi.Place { row: 0, col: 0 }, now)
+        .Bottom => p.move_vi(bx.vi.Place { row: last, col: 0 }, now)
+        .Line(n) => p.move_vi(bx.vi.Place { row: std.num.min(n.saturating_sub(1), last), col: 0 }, now)
+        .Align(to) => {
+            let top = bx.vi.aligned(History { t: p.state.term }, screen, at, to)
+            p.scroll(.Delta(screen.top.to_i64() - top.to_i64()), now)
+        }
+        .Find { sign, forward, till, count } => if bx.vi.find(History { t: p.state.term }, at, sign, forward, till, count) is .Some(to) { p.move_vi(to, now) }
+        .Prompt { forward, count } => if !p.state.term.is_alt_screen() && bx.vi.prompt(History { t: p.state.term }, at, forward, count) is .Some(to) { p.move_vi(to, now) }
+        .Mark(shape) => {
+            let from = if p.state.term.selection() is .Some(s) { s.anchor } else { point(at) }
+            if p.vi.keys.marking is .None { p.state.term.clear_selection() } else { p.state.term.set_selection(vt.Selection { anchor: from, focus: point(at), kind: kind_of(shape) }) }
+            p.refresh()
+        }
+        .Swap => if p.state.term.selection() is .Some(s) {
+            p.state.term.set_selection(vt.Selection { anchor: s.focus, focus: s.anchor, kind: s.kind })
+            p.move_vi(place(s.anchor), now)
+        }
+        .Unmark => p.deselect()
+        .Yank => p.yank(p.state.term.selected_text())
+        .YankLine => {
+            p.state.term.set_selection(vt.Selection { anchor: point(at), focus: point(at), kind: .Line })
+            let text = p.state.term.selected_text()
+            while text.ends_with("\n") { text = text[0..text.len() - 1].clone() }
+            p.yank(text)
+        }
+        .Search { forward } => {
+            p.open_search()
+            p.search.input = bx.kit.Input {}
+            p.search.prepare()
+            p.vi.asks = .Some(forward)
+        }
+        .Again { forward } => { let _ = p.find_vi(!forward, p.vi_start(!forward), now) }
+        .Word { forward } => p.find_word(forward, now)
+        .Open => {
+            p.show_vi()
+            if at.row >= screen.top && p.links.find(p.state, at.row - screen.top, at.col, true) is .Some(link) { p.tasks.push(.Open(move link)) }
+        }
+    }
+}
+
+/// Copies a text, and ends Vi mode.
+priv fn Pane.yank(mut p: Pane, text: str) {
+    p.vi.keys.active = true
+    p.end_vi()
+    p.yanked = .None
+    if !text.trim().is_empty() { p.tasks.push(.Copy(text.clone())) }
+}
+
+/// Goes to the next text that is searched for, from a place on. False if there is none.
+fn Pane.find_vi(mut p: Pane, back: bool, start: u64, now: u64) -> bool {
+    let .Some(hit) = p.look_up(back, .Some(start)) else { return false }
+    p.move_vi(place(hit.first), now)
+    true
+}
+
+/// Where the search of Vi mode begins.
+fn Pane.vi_start(p: Pane, back: bool) -> u64 { order_of(point(p.vi.at)) + if back { 0 } else { 1 } }
+
+priv fn Pane.find_word(mut p: Pane, forward: bool, now: u64) {
+    let .Some((a, b)) = bx.vi.word_at(History { t: p.state.term }, p.vi.at) else { return }
+    let word = ""
+    let to = b
+    for row in a.row..to.row + 1 {
+        let from = if row == a.row { a.col } else { 0 }
+        let end = if row == to.row { to.col + 1 } else { p.state.term.cols() }
+        for col in from..end {
+            let c = raw_cell(p.state.term, row, col)
+            if c.width() is .WideTail | .WideHead { continue }
+            // Of letters made of several signs any would do.
+            if c.content() is .Scalar(s) && s != 0 { word.push(std.text.from_scalar(s)) } else { return }
+        }
+    }
+    p.search = Search { open: p.search.open, match_case: true, ..Search {} }
+    p.search.rule = (try regex.Matcher.compile(bx.vi.pattern_of(word), regex.CompileOptions { budget: .Runtime })).ok()
+    let _ = p.find_vi(!forward, if forward { order_of(point(b)) + 1 } else { order_of(point(a)) }, now)
+}
+
+/// Shows the mode and the typed keys in the corner.
+fn Pane.draw_vi<Msg>(p: Pane, k: bx.kit.Kit, mut v: ui.View<Msg>) {
+    let t = k.tokens
+    let text = p.vi.keys.label()
+    let color = if p.vi.keys.marking is .Some(_) { t.warning.fill } else { t.accent }
+    let width = std.f32.clamp(text.len().to_f32() * 8.0 + 24.0, 96.0, 196.0)
+    let (x, y) = (std.f32.max(p.width - width - 14.0, 8.0), std.f32.max(p.height - 36.0, 8.0))
+    let edge = color.alpha(0.5)
+    let look = bx.kit.shaded(bx.kit.edged(ui.Style { radius: 8.0, ..fill(t.popover.alpha(0.92)) }, 1.0, bx.theme.Edge { top: edge, bottom: edge }), t.shadow_control)
+    over(mut v, "vi", x, y) { mut v =>
+        v.row("sign", ui.Box { align: .Center, justify: .Center, style: v.style(look), ..ui.Box.fixed(width, SIGN_HEIGHT) }) { mut v =>
+            v.text("text", text, v.style(ui.Style { color: .Some(bx.kit.paint(color)), font: k.mono(bx.theme.Text { size: bx.theme.BASE_SIZE * 0.82, weight: 700 }) }))
+        }
+    }
+}

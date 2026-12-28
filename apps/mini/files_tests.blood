@@ -1,0 +1,96 @@
+namespace bx.mini
+
+priv fn at(dir: str) -> bx.core.Place { bx.core.Place { slug: .Some("dev"), ephemeral: false, sync: false, app_id: "t", config_dir: "$dir/config", stable_dir: "$dir/stable", runtime_dir: "$dir/run", ignored_dir: .None } }
+
+priv const LOOK: str = "name = \"Mine\"\nmode = \"dark\"\n[colors]\nwindow_bg = \"#101010\"\nwindow_fg = \"#ffffff\"\naccent = \"#ff0000\"\nsecondary = \"#00ff00\"\nhighlight = \"#0000ff\"\n"
+
+test "themes are read from their folder, and removing one leaves what a link leads to" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        let td = std.r#test.TempDir.with_prefix("mini_themes")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        write_themes_guide(dir)
+        assert std.sys.Fs.exists("$dir/themes/README.md")? && read_themes(dir).is_empty()
+        std.sys.Fs.make_dir_all("$dir/themes/mine")?
+        std.sys.write_text("$dir/themes/mine/manifest.toml", "schema_version = 2\n")?
+        std.sys.write_text("$dir/themes/mine/THEME.toml", LOOK)?
+        std.sys.write_text("$dir/themes/old.toml", "[meta]\nname = \"Old\"\n${LOOK[LOOK.len() - 125..]}")?
+        assert read_themes(dir).any({ t => t.id == "mine" && t.name == "Mine" })
+        std.sys.Fs.make_dir_all("$dir/elsewhere")?
+        std.sys.write_text("$dir/elsewhere/keep.txt", "x")?
+        std.sys.Fs.symlink("$dir/elsewhere", "$dir/themes/linked")?
+        remove_theme(dir, "mine")?
+        remove_theme(dir, "linked")?
+        assert !std.sys.Fs.exists("$dir/themes/mine")? && std.sys.Fs.exists("$dir/elsewhere/keep.txt")? && std.sys.Fs.exists("$dir/themes/README.md")?
+    }
+}
+
+test "a background image is copied, and only copies are deleted" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.with_prefix("mini_picture")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let own: Option<str> = .Some(dir.clone())
+        std.sys.write_text("$dir/mine.PNG", "x")?
+        std.sys.write_text("$dir/mine.txt", "x")?
+        assert keep_picture(own, "$dir/mine.txt") is .None
+        let copy = keep_picture(own, "$dir/mine.PNG") ?? ""
+        assert copy.starts_with("$dir/backgrounds/bg_") && copy.ends_with(".png") && std.sys.Fs.read_text(copy)? == "x"
+        drop_picture(own, "$dir/mine.PNG")
+        drop_picture(own, "$dir/backgrounds/../mine.PNG")
+        drop_picture(own, copy)
+        assert std.sys.Fs.exists("$dir/mine.PNG")? && !std.sys.Fs.exists(copy)?
+    }
+}
+
+test "a reset leaves files that aren't the program's" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("mini_reset")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        std.sys.write_text("$dir/settings.json", "{}")?
+        std.sys.write_text("$dir/notes.txt", "x")?
+        std.sys.Fs.make_dir_all("$dir/themes/mine")?
+        delete_own_files(dir)?
+        assert !std.sys.Fs.exists("$dir/settings.json")? && !std.sys.Fs.exists("$dir/themes")? && std.sys.Fs.exists("$dir/notes.txt")?
+    }
+}
+
+test "the entry in the file manager follows its setting" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        let td = std.r#test.TempDir.with_prefix("mini_menu")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let place = at(td.path())
+        let file = "${place.config_dir}/$FILE_IN_DATA"
+        sync_files_menu(place, false)
+        sync_files_menu(place, true)
+        assert std.sys.Fs.read_text(file)? == EXTENSION
+        sync_files_menu(place, false)
+        assert !std.sys.Fs.exists(file)?
+    }
+}
+
+test "changes are saved, and those of others arrive without losing what isn't saved" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        let td = std.r#test.TempDir.with_prefix("mini_memory")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let place = at(td.path())
+        std.sys.Fs.make_dir_all(place.config_dir)?
+        let one = read_memory(place, bx.desktop.Settings {})
+        let two = read_memory(place, bx.desktop.Settings {})
+        one.settings.padding = 20
+        one.settings.app_theme_id = "boxxy-light"
+        one.save()
+        two.settings.opacity = 0.5
+        let shelf: Option<Shelf> = .None
+        two.refresh(mut shelf)
+        assert two.is_new
+        assert two.settings.padding == 20 && two.settings.opacity == 0.5 && two.theme().id == "boxxy-light"
+        two.save()
+        two.is_new = false
+        two.refresh(mut shelf)
+        assert !two.is_new
+        one.refresh(mut shelf)
+        assert one.is_new && one.settings.opacity == 0.5
+    }
+}

@@ -1,0 +1,66 @@
+/// Where the parts of the window are. The view draws by it, and dragged tabs find their place with it.
+namespace bx.shell
+
+priv const HEADER: f32 = 44.0
+priv const PAD: f32 = 8.0
+priv const GAP: f32 = 6.0
+priv const HEADER_BUTTON: f32 = 40.0
+/// Keeps a part of the header bar free, to move the window by.
+priv const SPACER: f32 = 30.0
+/// How wide a letter of the badge can be, whose place is needed before it is drawn.
+priv const BADGE_LETTER: f32 = 6.5
+priv const SIDEBAR_MIN: f32 = 200.0
+priv const SIDEBAR_MAX: f32 = 800.0
+priv const SIDEBAR_STEP: f32 = 10.0
+priv const HANDLE: f32 = 4.0
+/// What a docked sidebar leaves to the terminal.
+priv const CONTENT_MIN: f32 = 320.0
+
+@derive(Copy, std.Eq, std.Show)
+struct Layout {
+    /// Also known while the sidebar is closed. Its line is not a part of it.
+    sidebar: f32
+    /// The widest that the sidebar can get.
+    sidebar_most: f32
+    /// Where the terminal and the header bar above it start.
+    left: f32
+    width: f32
+    /// The header bar with its line. 0 if it is hidden.
+    header: f32
+    body: f32
+    /// Where the tabs start, and the room for them and the button that adds one.
+    strip: f32
+    room: f32
+    /// How much of the tabs shows at once.
+    shown: f32
+    tab: f32
+    gap: f32
+}
+
+fn fit_sidebar(width: f32, most: f32) -> f32 { std.num.clamp<f32>(std.num.min<f32>(width, most), SIDEBAR_MIN, SIDEBAR_MAX) }
+
+priv fn buttons_width(count: u64) -> f32 { if count == 0 { 0.0 } else { count.to_f32() * (HEADER_BUTTON + GAP) } }
+
+fn badge_width(badge: str) -> f32 { if badge.is_empty() { 0.0 } else { badge.len().to_f32() * BADGE_LETTER + 24.0 } }
+
+/// Where everything ends up, also while the sidebar still slides.
+fn layout<E>(f: Frame<E>) -> Layout { layout_at(f, if f.sidebar.open { 1.0 } else { 0.0 }) }
+
+/// The same with only a part of the sidebar in the window, 0 to 1.
+fn layout_at<E>(f: Frame<E>, open: f32) -> Layout {
+    let t = f.kit.tokens
+    let most = f.width - t.chrome_border - CONTENT_MIN
+    let sidebar = fit_sidebar(f.sidebar.width, most)
+    let left = std.f32.round((sidebar + t.chrome_border) * open * f.scale) / f.scale
+    let width = std.num.max<f32>(f.width - left, 120.0)
+    let header = if f.settings.hide_headerbar { 0.0 } else { HEADER + t.chrome_border }
+    let (leading, trailing): (u64, u64) = if f.draws_buttons() { (f.buttons.leading.len(), f.buttons.trailing.len()) } else { (0, 0) }
+    let before = PAD + buttons_width(leading) + HEADER_BUTTON + GAP + SPACER + GAP
+    let after = PAD + buttons_width(trailing) + HEADER_BUTTON + GAP + badge_width(f.badge) + 2.0 * GAP
+    let room = std.num.max<f32>(width - before - after, 160.0)
+    let count = f.places()
+    Layout {
+        sidebar, sidebar_most: most, left, width, header, body: std.num.max<f32>(f.height - header, 1.0)
+        strip: left + before, room, shown: strip_width(room, count, t.tab_gap), tab: tab_width(room, count, t.tab_gap), gap: t.tab_gap
+    }
+}

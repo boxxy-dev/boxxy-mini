@@ -1,0 +1,119 @@
+/// The card with the picture that a link leads to.
+namespace bx.pane
+
+@derive(Copy)
+struct Picture { image: ui.ImageId, width: f32, height: f32 }
+
+struct Preview {
+    /// The address in the link.
+    address: str
+    video: bool
+    /// Stays until the next click. Others go when the pointer leaves the link.
+    pinned: bool
+    x: f32
+    y: f32
+    picture: Option<Picture> = .None
+    /// Whether loading it was tried.
+    tried: bool = false
+}
+
+/// The largest picture and file that a preview takes on.
+priv const MAX_PIXELS: u64 = 40_000_000
+priv const MAX_FILE: u64 = 32_000_000
+/// Sharp at the largest size of a preview, also with two pixels per point.
+const MAX_SIDE: u64 = 1200
+priv const MIN_CARD: f32 = 90.0
+priv const IMAGES: [str; 7] = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg"]
+priv const VIDEOS: [str; 5] = ["mp4", "webm", "mkv", "avi", "mov"]
+
+/// Whether an address leads to a picture, or to a video when `.Some(true)`.
+priv fn media(address: str) -> Option<bool> {
+    let end = address.len()
+    for sign in ["?", "#"] { if (try std.text.find(address, sign)).ok() is .Some(at) { end = std.num.min(end, at) } }
+    let name = address[0..end].clone()
+    let dot = (try std.text.rfind(name, ".")).ok()?
+    let kind = std.text.lower(name[dot + 1..end])
+    for k in IMAGES { if k == kind { return .Some(false) } }
+    for k in VIDEOS { if k == kind { return .Some(true) } }
+    .None
+}
+
+/// The size at which a picture fits, never larger than it is.
+priv fn fit_size(w: f32, h: f32, most_w: f32, most_h: f32) -> (f32, f32) {
+    let by = std.f32.min(std.f32.min(most_w / std.f32.max(w, 1.0), most_h / std.f32.max(h, 1.0)), 1.0)
+    (std.f32.max(w * by, 1.0), std.f32.max(h * by, 1.0))
+}
+
+fn Pane.show_preview(mut p: Pane, link: Link, x: f32, y: f32, pinned: bool) -> bool {
+    let address = local(link.text)
+    let .Some(video) = media(address) else { return false }
+    if p.preview is .Some(v) && v.address == address {
+        if pinned { p.preview = .Some(Preview { address, video, pinned, x: v.x, y: v.y, picture: v.picture, tried: v.tried }) }
+        return true
+    }
+    p.hide_preview(true)
+    p.preview = .Some(Preview { address, video, pinned, x, y, tried: video })
+    p.state.dirty = true
+    true
+}
+
+/// Removes the preview, or only one that isn't pinned.
+fn Pane.hide_preview(mut p: Pane, pinned: bool) {
+    let .Some(old) = p.preview else { return }
+    if old.pinned && !pinned { return }
+    if old.picture is .Some(pic) { p.dropped.push(pic.image) }
+    p.preview = .None
+    p.state.dirty = true
+}
+
+fn Pane.click_preview(mut p: Pane, s: Spot, x: f32, y: f32) {
+    if p.options.settings.image_preview_trigger is .Click && p.links.find(p.state, s.row, s.col, false) is .Some(link) {
+        if p.show_preview(link, x, y, true) { return }
+    }
+    p.hide_preview(true)
+}
+
+fn Pane.hover_preview(mut p: Pane, x: f32, y: f32) {
+    if !(p.options.settings.image_preview_trigger is .Hover) { return }
+    if p.hover is .Some(link) && link.written {
+        let link = link.clone()
+        if p.show_preview(link, x, y, false) { return }
+    }
+    p.hide_preview(false)
+}
+
+/// Pixels, and the size of the picture before it was made smaller.
+struct Loaded { pixels: Vec<u8>, w: u64, h: u64, width: f32, height: f32 }
+
+/// Reads a picture and makes a much larger one smaller than twice `most` on its longer side.
+fn load(path: str, most: u64) -> Option<Loaded> needs { std.sys.Fs } {
+    let found = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()?
+    if !(found.kind is .File) || found.len > MAX_FILE { return .None }
+    let bytes = (try std.sys.Fs.read(path)).ok()?
+    if std.text.lower(path).ends_with(".svg") {
+        let s = (try svg.render(bytes.view_of(), MAX_SIDE, MAX_SIDE)).ok()?
+        return .Some(Loaded { w: MAX_SIDE, h: MAX_SIDE, width: MAX_SIDE.to_f32(), height: MAX_SIDE.to_f32(), pixels: move s.pixels })
+    }
+    let i = (try image.decode(bytes.view_of(), image.Caps { max_pixels: MAX_PIXELS })).ok()?
+    let (width, height) = (i.w.to_f32(), i.h.to_f32())
+    let small = shrink(move i, most)
+    .Some(Loaded { w: small.w.to_u64(), h: small.h.to_u64(), width, height, pixels: move small.pixels })
+}
+
+/// Halves a picture until it is close to the size that is needed.
+priv fn shrink(move i: image.Image, most: u64) -> image.Image {
+    let (w, h, px) = (i.w.to_u64(), i.h.to_u64(), move i.pixels)
+    while std.num.max(w, h) > most * 2 && w > 1 && h > 1 {
+        let (nw, nh) = (w / 2, h / 2)
+        let out = Vec.with_capacity<u8>(nw * nh * 4)
+        for y in 0..nh { for x in 0..nw { for c in 0..4 {
+            let at = (y * 2 * w + x * 2) * 4 + c
+            let sum = px[at].to_u32() + px[at + 4].to_u32() + px[at + w * 4].to_u32() + px[at + w * 4 + 4].to_u32()
+            out.push(((sum + 2) / 4).to_u8())
+        } } }
+        px = move out
+        w = nw
+        h = nh
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move px }
+}

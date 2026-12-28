@@ -1,0 +1,13 @@
+Package {
+    name: "bx.store"
+    caps: []
+    test_caps: [.Clock, .Env, .Fs, .Process, .Scheduler]
+    deps: [
+        Dep { name: "bx.core", caps: [] }
+        Dep { name: "bx.fetch", caps: [], allow_ffi: true }
+        Dep { name: "bx.theme", caps: [] }
+        Dep { name: "tar", source: .Blood, caps: [] }
+    ]
+    // No native code of its own. The C library reads the archives.
+    ffi: Ffi {}
+}

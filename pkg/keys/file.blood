@@ -1,0 +1,135 @@
+/// `keybindings.toml`, which lists only what the user changed.
+namespace bx.keys
+
+pub const FILE: str = "keybindings.toml"
+
+priv const HEADER: str = "# Custom Keybindings
+# Share or edit this file freely! Only customized shortcuts need to be listed;
+# omitted actions automatically inherit the built-in defaults.
+#
+# Syntax examples:
+#   new-tab = \"Ctrl+T\"                                  # Single shortcut
+#   toggle-sidebar = [\"Ctrl+Shift+J\", \"F9\"]             # Multiple shortcuts
+#   copy = [\"Ctrl+Shift+C\", \"performable:Ctrl+C\"]       # Smart copy when text is selected
+#   swap-up = \"none\"                                    # Disable a default shortcut
+
+[bindings]
+"
+
+/// Reads the file. If it is missing or broken, the defaults apply, and `warnings` tells what is wrong.
+pub fn load(path: str, move specs: Vec<Spec>) -> Keymap needs { std.sys.Fs } {
+    let stamp = bx.core.stamp(path)
+    let k = try { read(bx.core.read(path)? ?? "", move specs) } catch {
+        std.sys.IoError { kind, .. } => unreadable(move specs, "Failed to read file: $kind")
+        std.Malformed { .. } => unreadable(move specs, "The file is not UTF-8")
+    }
+    k.stamp = stamp
+    k
+}
+
+priv fn unreadable(move specs: Vec<Spec>, message: str) -> Keymap {
+    Keymap { warnings: [Warning { key: FILE.clone(), message: message.clone() }], ..keymap(move specs, []) }
+}
+
+/// Whether someone else changed the file since it was read or saved.
+pub fn Keymap.is_outdated(k: Keymap, path: str) -> bool needs { std.sys.Fs } { bx.core.stamp(path) != k.stamp }
+
+pub fn Keymap.save(mut k: Keymap, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    bx.core.save(path, k.toml())?
+    k.stamp = bx.core.stamp(path)
+}
+
+/// Reads the text of the file. One bad line doesn't spoil the others.
+pub fn read(text: str, move specs: Vec<Spec>) -> Keymap {
+    let warnings: Vec<Warning> = []
+    let unknown: Vec<Unknown> = []
+    let overrides: Vec<Override> = []
+    let doc = try { toml.parse(text)? } catch {
+        toml.Error { line, msg, .. } => {
+            warnings.push(Warning { key: FILE.clone(), message: "TOML syntax error in line $line: $msg" })
+            toml.Value.Table { entries: [] }
+        }
+    }
+    // Without `[bindings]`, they may stand at the top.
+    let table = doc.get_table("bindings") ?? doc
+    if table is toml.Value.Table { entries } {
+        for e in entries {
+            if e.key == "vi" { continue }
+            let texts = texts_of(e.value)
+            if find_action(e.key, specs) is .Some(action) {
+                let .Some(list) = texts else {
+                    warnings.push(Warning { key: e.key.clone(), message: "expected a shortcut string or array of strings" })
+                    continue
+                }
+                if read_chords(e.key, list, mut warnings) is .Some(chords) {
+                    overrides.retain { o => o.action != action }
+                    overrides.push(Override { action, chords })
+                }
+            } else {
+                warnings.push(Warning { key: e.key.clone(), message: "unknown shortcut action '${e.key.trim()}'" })
+                if texts is .Some(chords) { unknown.push(Unknown { key: e.key.clone(), chords: chords.clone() }) }
+            }
+        }
+    }
+    let k = keymap(move specs, overrides)
+    k.warnings = warnings
+    k.unknown = unknown
+    k
+}
+
+priv fn texts_of(value: toml.Value) -> Option<Vec<str>> {
+    if value is toml.Value.Str(s) { return .Some([s.clone()]) }
+    let toml.Value.Array { items } = value else { return .None }
+    let out: Vec<str> = []
+    for item in items {
+        let toml.Value.Str(s) = item else { return .None }
+        out.push(s.clone())
+    }
+    .Some(out)
+}
+
+/// The action with this name in `keybindings.toml`.
+pub fn find_action(id: str, specs: [Spec]) -> Option<Action> {
+    let id = std.text.ascii_lower_str(id.trim())
+    for s in specs { if s.id == id { return .Some(s.action) } }
+    for s in specs { if s.other_ids != "" && has_word(s.other_ids, id) { return .Some(s.action) } }
+    .None
+}
+
+/// None if nothing in the list can be used, so that the default stays.
+priv fn read_chords(key: str, texts: [str], mut warnings: Vec<Warning>) -> Option<Vec<Chord>> {
+    let out: Vec<Chord> = []
+    let named = false
+    for text in texts {
+        if means_none(text) { continue }
+        named = true
+        try {
+            let c = parse(text)?
+            if !out.any({ o => o.same_keys(c) }) { out.push(c) }
+        } catch {
+            Error { reason } => warnings.push(Warning { key: key.clone(), message: if texts.len() == 1 { reason } else { "'$text': $reason" } })
+        }
+    }
+    if named && out.is_empty() { .None } else { .Some(out) }
+}
+
+priv fn means_none(text: str) -> bool {
+    match std.text.ascii_lower_str(text.trim()) { "" | "none" | "disabled" | "unbind" | "unbound" | "never" => true, _ => false }
+}
+
+/// The text to save.
+pub fn Keymap.toml(k: Keymap) -> str {
+    let out = HEADER.clone()
+    for s in k.specs {
+        for o in k.overrides { if o.action == s.action { push_line(mut out, s.id, [c.text() for c in o.chords]) } }
+    }
+    for u in k.unknown { push_line(mut out, u.key, u.chords) }
+    out
+}
+
+priv fn push_line(mut out: str, key: str, chords: [str]) {
+    let quoted: Vec<str> = [toml.format_toml_string(c) for c in chords]
+    let value = match quoted.len() { 0 => "\"none\"", 1 => quoted[0].clone(), _ => "[${std.text.join(quoted, ", ")}]" }
+    let name = if toml.is_valid_bare_key(key) { key.clone() } else { toml.format_toml_string(key) }
+    out.push("$name = $value\n")
+}

@@ -1,0 +1,123 @@
+/// The page with the terminal's color palettes. The search field keeps the keyboard, and the arrow
+/// keys go through the palettes, which the terminal shows at once.
+namespace bx.colors_ui
+
+@derive(std.Eq, std.Show)
+pub enum Ask {
+    /// Show the terminal with this palette. The arrow keys pass many, so nothing is saved yet.
+    Preview(str)
+    /// Show and save it.
+    Choose(str)
+}
+
+pub struct Colors {
+    pub asks: Vec<Ask> = []
+    search: bx.kit.Input = bx.kit.Input {}
+    /// The palettes that the search finds.
+    found: Vec<u64> = []
+    /// The one that the terminal has. None for the theme's own colors.
+    active: Option<u64> = .None
+    /// Whether it still has to be saved.
+    unsaved: bool = false
+    /// Whether the page was opened to choose one, and so wants the keyboard.
+    wanted: bool = false
+}
+
+pub enum Event {
+    Search(bx.kit.FieldEvent)
+    ClearSearch
+    /// Moves over that many palettes, as far as there are any.
+    Step(i64)
+    Pick { palette: u64, field: ui.Id }
+    /// Escape, which clears the search first, and Enter.
+    Escape
+    Leave
+}
+
+/// How many palettes Page Up and Page Down pass.
+const PAGE: i64 = 10
+
+pub fn Colors.new() -> Colors { Colors { found: bx.palettes.search("") } }
+
+/// Takes the palette of the settings, by its name.
+pub fn Colors.set_active(mut c: Colors, name: str) {
+    if c.unsaved { return }
+    c.active = .None
+    let .Some(p) = bx.palettes.find(name) else { return }
+    for i in 0..bx.palettes.COUNT { if bx.palettes.name_at(i) == p.name { c.active = .Some(i) } }
+}
+
+/// The page opens to choose a palette, so it gets the keyboard.
+pub fn Colors.open(mut c: Colors) { c.wanted = true }
+
+/// What in the page has the keyboard, or wants it.
+pub fn Colors.keys(c: Colors, scope: ui.Id) -> Option<ui.Id> { if c.wanted || c.search.focused { .Some(field_id(scope)) } else { .None } }
+
+/// For prepared screens and tests.
+pub fn Colors.set_search(mut c: Colors, text: str) {
+    c.search.text.set(text)
+    c.found = bx.palettes.search(text)
+}
+
+/// Returns whether the terminal gets the keyboard back.
+pub fn Colors.update<Msg>(mut c: Colors, move e: Event, mut cmds: ui.Cmds<Msg>) -> bool {
+    match move e {
+        .Search(change) => {
+            match change {
+                .Focus(on) => {
+                    c.wanted = false
+                    if !on { c.save() }
+                }
+                .First => c.go(0)
+                .Last => if !c.found.is_empty() { c.go(c.found.len() - 1) }
+                .KeyUp(key) => if key is .Up | .Down | .PageUp | .PageDown | .Home | .End { c.save() }
+                _ => {}
+            }
+            let before = c.search.text.value.clone()
+            c.search.update(move change, mut cmds)
+            if c.search.text.value != before { c.found = bx.palettes.search(c.search.text.value) }
+        }
+        .ClearSearch => c.set_search("")
+        .Step(by) => c.step(by)
+        .Pick { palette, field } => {
+            c.active = .Some(palette)
+            c.unsaved = true
+            c.save()
+            cmds.focus(field)
+        }
+        .Escape => {
+            if c.search.text.value.is_empty() { return c.leave() }
+            c.set_search("")
+        }
+        .Leave => return c.leave()
+    }
+    false
+}
+
+priv fn Colors.leave(mut c: Colors) -> bool {
+    c.save()
+    c.wanted = false
+    c.search.focused = false
+    true
+}
+
+/// Goes on from the active palette, or from outside of the list when the search hides that.
+priv fn Colors.step(mut c: Colors, by: i64) {
+    if c.found.is_empty() { return }
+    let last = c.found.len().to_i64() - 1
+    let to: i64 = if by > 0 { 0 } else { last }
+    for i in 0..c.found.len() { if c.active == .Some(c.found[i]) { to = i.to_i64() + by } }
+    c.go(std.num.clamp<i64>(to, 0, last).to_u64())
+}
+
+priv fn Colors.go(mut c: Colors, place: u64) {
+    if place >= c.found.len() || c.active == .Some(c.found[place]) { return }
+    c.active = .Some(c.found[place])
+    c.unsaved = true
+    c.asks.push(.Preview(bx.palettes.name_at(c.found[place])))
+}
+
+priv fn Colors.save(mut c: Colors) {
+    if c.unsaved && c.active is .Some(i) { c.asks.push(.Choose(bx.palettes.name_at(i))) }
+    c.unsaved = false
+}

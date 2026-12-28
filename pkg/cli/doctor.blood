@@ -1,0 +1,151 @@
+/// `+doctor`: whether everything that the user can change is in order. It only reads.
+namespace bx.cli
+
+@derive(Copy, std.Eq, std.Json, std.Show)
+@std.Json(rename_all: "lowercase")
+enum Level { Ok, Warn, Fail }
+
+@derive(std.Json, std.Show)
+struct Check { id: str, label: str, level: Level, summary: str, details: Vec<str> = [] }
+
+@derive(std.Json)
+struct Report { version: str, instance: str, app_id: str, config_dir: str, checks: Vec<Check>, ok: bool }
+
+fn examine(about: About, place: bx.core.Place, themes: [bx.theme.Entry]) -> Report needs { std.sys.Env, std.sys.Fs } {
+    let instance = match place.slug { .None => "installed", .Some(s) => if place.ephemeral { "ephemeral ($s)" } else { "dev ($s)" } }
+    let checks: Vec<Check> = [
+        check_folder(place)
+        check_settings(place.config_dir)
+        check_keys(place.config_dir)
+        check_themes(place.config_dir, themes)
+        check_bookmarks(place.config_dir)
+        check_shell(about)
+        check_desktop()
+    ]
+    let ok = !checks.any({ c => c.level == .Fail })
+    Report { version: about.full_version(), instance, app_id: place.app_id.clone(), config_dir: place.config_dir.clone(), checks, ok }
+}
+
+priv fn kind_at(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let found = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()?
+    .Some(found.kind)
+}
+
+fn check_folder(place: bx.core.Place) -> Check needs { std.sys.Fs } {
+    let c = Check { id: "paths", label: "Settings Folder", level: .Ok, summary: place.config_dir.clone() }
+    if place.ignored_dir is .Some(dir) {
+        c.level = .Warn
+        c.details.push("'$dir' was ignored, because it is not an absolute path")
+    }
+    match kind_at(place.config_dir) {
+        .Some(.Dir) => {}
+        .Some(_) => {
+            c.level = .Fail
+            c.summary = "${place.config_dir} is not a folder"
+        }
+        .None => c.summary.push(" (will be created on the first start)")
+    }
+    c
+}
+
+fn check_settings(dir: str) -> Check needs { std.sys.Fs } {
+    let c = Check { id: "settings", label: "Settings", level: .Ok, summary: "Using the defaults (no ${bx.settings.FILE})" }
+    let path = std.path.join(dir, bx.settings.FILE)
+    if kind_at(path) is .None { return c }
+    let s = bx.settings.open<bx.settings.Settings>(path)
+    if s.problem is .Some(why) { return Check { level: .Fail, summary: "$path can't be read, so the defaults are used", details: [why], ..c } }
+    c.summary = "Theme '${s.now.app_theme_id}', palette '${s.now.palette}'"
+    if !s.refused.is_empty() {
+        c.level = .Warn
+        c.summary = "Some values in $path can't be used and have their default"
+        c.details = [k.clone() for k in s.refused]
+    }
+    c
+}
+
+fn check_keys(dir: str) -> Check needs { std.sys.Fs } {
+    let c = Check { id: "keybindings", label: "Shortcuts", level: .Ok, summary: "Using the defaults (no ${bx.keys.FILE})" }
+    let path = std.path.join(dir, bx.keys.FILE)
+    if kind_at(path) is .None { return c }
+    let k = bx.keys.load(path, bx.keys.actions())
+    if k.warnings.is_empty() { return Check { summary: "${count(k.overrides.len(), "shortcut")} changed", ..c } }
+    Check { level: .Warn, summary: "${count(k.warnings.len(), "problem")} in $path", details: ["${w.key}: ${w.message}" for w in k.warnings], ..c }
+}
+
+fn check_themes(dir: str, entries: [bx.theme.Entry]) -> Check {
+    let c = Check { id: "themes", label: "Themes", level: .Ok, summary: "None installed" }
+    let reports = bx.theme.check(entries)
+    let good: u64 = 0
+    for r in reports {
+        if r.error is .Some(e) { c.details.push(e.clone()) } else { good += 1 }
+    }
+    let broken = c.details.len()
+    for r in reports { for w in r.warnings { c.details.push(w.clone()) } }
+    if reports.is_empty() { return c }
+    c.summary = "${count(good, "theme")} installed"
+    if broken > 0 { c.summary.push(", ${count(broken, "theme")} can't be used") }
+    c.level = if broken > 0 { .Fail } else if !c.details.is_empty() { .Warn } else { .Ok }
+    c
+}
+
+fn check_bookmarks(dir: str) -> Check needs { std.sys.Fs } {
+    let c = Check { id: "bookmarks", label: "Bookmarks", level: .Ok, summary: "None yet" }
+    let folder = std.path.join(dir, "bookmarks")
+    if kind_at(folder) is .None { return c }
+    let l = bx.bookmarks.open(folder)
+    if l.problem is .Some(why) { return Check { level: .Fail, summary: "The list can't be read", details: [why], ..c } }
+    if l.items.is_empty() { return c }
+    c.summary = count(l.items.len(), "bookmark")
+    for b in l.items { if b.script is .None { c.details.push("The script of '${b.name}' is gone: ${b.filename}") } }
+    if !c.details.is_empty() { c.level = .Warn }
+    c
+}
+
+fn check_shell(about: About) -> Check needs { std.sys.Env, std.sys.Fs } {
+    let path = bx.launch.user_shell()
+    let name = std.path.file_name_in(.Posix, path) ?? path.clone()
+    let c = Check { id: "shell", label: "Shell", level: .Ok, summary: "$path, with integration" }
+    let is_off = bx.core.parse_bool(std.sys.Env.var("${about.env}_SHELL_INTEGRATION") ?? "") == .Some(false)
+    if kind_at(path) is .None { return Check { level: .Fail, summary: "$path doesn't exist", ..c } }
+    if is_off { return Check { summary: "$path, without integration because of ${about.env}_SHELL_INTEGRATION", ..c } }
+    if !["bash", "zsh", "fish", "nu"].any({ s => s == name }) {
+        return Check { level: .Warn, summary: "$path has no integration, so folders, commands and their end can't be noticed", details: ["These have one: bash, zsh, fish, nu"], ..c }
+    }
+    c
+}
+
+fn check_desktop() -> Check needs { std.sys.Env, std.sys.Fs } {
+    let c = Check { id: "desktop", label: "Desktop", level: .Ok, summary: "" }
+    let name = std.sys.Env.var_non_empty("XDG_CURRENT_DESKTOP") ?? "Unknown desktop"
+    if std.sys.Env.var_non_empty("WAYLAND_DISPLAY") is .Some(_) { c.summary = "$name on Wayland" }
+    else if std.sys.Env.var_non_empty("DISPLAY") is .Some(_) { c.summary = "$name on X11" }
+    else { return Check { level: .Warn, summary: "No desktop is running here, so no window can open", ..c } }
+    let missing = !is_program("xdg-open")
+    if missing {
+        c.level = .Warn
+        c.details.push("xdg-open is missing, so links can't be opened. It usually comes with xdg-utils")
+    }
+    if std.sys.Env.var_non_empty("DBUS_SESSION_BUS_ADDRESS") is .None && kind_at(std.path.join(std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/", "bus")) is .None {
+        c.level = .Warn
+        c.details.push("There is no session bus, so dark mode, notifications and the file picker don't work")
+    }
+    c
+}
+
+priv fn is_program(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") { if dir.starts_with("/") && kind_at(std.path.join(dir, name)) == .Some(.File) { return true } }
+    false
+}
+
+priv fn count(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
+
+fn report_text(about: About, r: Report, i: Ink) -> str {
+    let out = "${i.bold("${about.name} Doctor")} ${i.dim("(${r.version})")}  ${i.cyan("[instance: ${r.instance}]")}\n  ${i.dim("App ID:")} ${r.app_id}\n\n"
+    for c in r.checks {
+        let badge = match c.level { .Ok => i.green("[OK]  "), .Warn => i.yellow("[WARN]"), .Fail => i.red("[FAIL]") }
+        out.push("  $badge ${i.bold(pad(c.label, 16))} ${c.summary}\n")
+        for d in c.details { out.push("         ${i.dim("• $d")}\n") }
+    }
+    out.push("\n${if r.ok { i.green("Everything important is in order.") } else { i.red("Something is broken. See above.") }}\n")
+    out
+}

@@ -1,0 +1,110 @@
+/// Everything a shortcut can do, with its default shortcuts.
+namespace bx.keys
+
+/// `Extra` is for the actions of an extension, which brings its own `Spec`s.
+@derive(Copy, std.Eq, std.Show)
+pub enum Action {
+    NewWindow, CommandPalette, ToggleSidebar, ToggleHeader, Preferences, Store, Bookmarks, Colors
+    Copy, Paste, SelectAll, Search, ToggleViMode, PrevPrompt, NextPrompt, CopyLastOutput, OpenScrollback, ClearScrollback, ResetTerminal, OpenInFiles, ZoomIn, ZoomOut, ResetZoom
+    SplitDown, SplitRight, ClosePane, ToggleMaximize, EqualizeSplits, FocusUp, FocusDown, FocusLeft, FocusRight, SwapUp, SwapDown, SwapLeft, SwapRight
+    NewTab, CloseTab, NextTab, PrevTab, TabOverview
+    /// From 1 to 10.
+    SwitchTab(u8)
+    Extra(u8)
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Category { General, Terminal, SplitPanes, Tabs }
+
+pub fn Category.title(c: Category) -> str {
+    match c { .General => "General", .Terminal => "Terminal", .SplitPanes => "Split Panes", .Tabs => "Tabs" }
+}
+
+/// Where the keyboard has to be for a shortcut to work, from the widest to the narrowest.
+@derive(Copy, std.Eq, std.Ord, std.Show)
+pub enum Scope {
+    /// Anywhere in the window, but not in dialogs.
+    Window
+    /// In a pane, including its search bar.
+    Pane
+    /// In the terminal itself, so that keys such as Ctrl+C still work in text fields.
+    Terminal
+}
+
+pub struct Spec {
+    pub action: Action
+    /// Its name in `keybindings.toml`.
+    pub id: str
+    pub category: Category
+    pub scope: Scope
+    pub title: str
+    /// The default shortcuts, with spaces between them.
+    pub defaults: str = ""
+    /// Keys on other keyboards and number pads that do the same while the defaults are in use. The
+    /// user doesn't see them.
+    pub hidden: str = ""
+    /// More words to find it by, with commas between them.
+    pub keywords: str = ""
+    /// Older and friendlier names that `keybindings.toml` may use.
+    pub other_ids: str = ""
+    /// Whether it may leave its keys to the terminal while there is nothing to do (`performable:`).
+    pub conditional: bool = false
+}
+
+pub const ACTIONS: [Spec; 51] = [
+    // General
+    Spec { action: .NewWindow, id: "new-window", category: .General, scope: .Window, title: "New Window", defaults: "Ctrl+Shift+N", keywords: "window, spawn" }
+    Spec { action: .CommandPalette, id: "command-palette", category: .General, scope: .Window, title: "Command Palette", defaults: "Ctrl+Shift+P", keywords: "commands, launcher, actions" }
+    Spec { action: .ToggleSidebar, id: "toggle-sidebar", category: .General, scope: .Window, title: "Toggle Sidebar", defaults: "Ctrl+Shift+J", keywords: "panel, drawer" }
+    Spec { action: .ToggleHeader, id: "toggle-headerbar", category: .General, scope: .Window, title: "Toggle Header Bar", keywords: "chromeless, chrome-less, chromeless mode, hide headerbar, hide header bar, minimal, titlebar, tabs, zen, terminal only", other_ids: "hide-headerbar headerbar chromeless chromeless-mode" }
+    Spec { action: .Preferences, id: "preferences", category: .General, scope: .Window, title: "Preferences", defaults: "Ctrl+,", keywords: "settings, options, config" }
+    Spec { action: .Store, id: "boxxy-store", category: .General, scope: .Window, title: "Boxxy Store", keywords: "store, marketplace, themes, community, download", other_ids: "store marketplace" }
+    Spec { action: .Bookmarks, id: "bookmarks", category: .General, scope: .Window, title: "Bookmarks", keywords: "scripts, snippets" }
+    Spec { action: .Colors, id: "terminal-colors", category: .General, scope: .Window, title: "Terminal Colors", keywords: "palette, ansi, color scheme" }
+    // Terminal
+    Spec { action: .Copy, id: "copy", category: .Terminal, scope: .Terminal, title: "Copy", defaults: "Ctrl+Shift+C", hidden: "<Control>Insert <Control>KP_Insert Copy", keywords: "clipboard, yank, selection", conditional: true }
+    Spec { action: .Paste, id: "paste", category: .Terminal, scope: .Terminal, title: "Paste", defaults: "Ctrl+Shift+V", hidden: "Paste", keywords: "clipboard, insert", conditional: true }
+    Spec { action: .SelectAll, id: "select-all", category: .Terminal, scope: .Terminal, title: "Select All", defaults: "Ctrl+Shift+A", keywords: "selection, buffer" }
+    Spec { action: .Search, id: "search", category: .Terminal, scope: .Terminal, title: "Search", defaults: "Ctrl+Shift+F", keywords: "find, regex, scrollback" }
+    Spec { action: .ToggleViMode, id: "toggle-vi-mode", category: .Terminal, scope: .Terminal, title: "Toggle Vi Mode", defaults: "Ctrl+Shift+Space", keywords: "vi, vim, copy mode, scrollback, visual, navigate", other_ids: "vi-mode vim-mode copy-mode" }
+    Spec { action: .PrevPrompt, id: "prev-prompt", category: .Terminal, scope: .Terminal, title: "Jump to Previous Command Block", defaults: "Ctrl+Shift+PageUp Ctrl+Shift+Up", hidden: "<Control><Shift>KP_Page_Up <Control><Shift>KP_Up", keywords: "osc 133, semantic prompt, block, previous, scroll", other_ids: "previous-prompt" }
+    Spec { action: .NextPrompt, id: "next-prompt", category: .Terminal, scope: .Terminal, title: "Jump to Next Command Block", defaults: "Ctrl+Shift+PageDown Ctrl+Shift+Down", hidden: "<Control><Shift>KP_Page_Down <Control><Shift>KP_Down", keywords: "osc 133, semantic prompt, block, next, scroll" }
+    Spec { action: .CopyLastOutput, id: "copy-last-output", category: .Terminal, scope: .Terminal, title: "Copy Last Command Output", keywords: "osc 133, output, clipboard, block" }
+    Spec { action: .OpenScrollback, id: "open-scrollback", category: .Terminal, scope: .Terminal, title: "Open Scrollback in Editor", defaults: "Ctrl+Alt+Shift+J", keywords: "buffer, history, editor, export" }
+    Spec { action: .ClearScrollback, id: "clear-scrollback", category: .Terminal, scope: .Terminal, title: "Clear Scrollback", keywords: "clear, history" }
+    Spec { action: .ResetTerminal, id: "reset-terminal", category: .Terminal, scope: .Terminal, title: "Reset Terminal", keywords: "reset, ris, stty" }
+    Spec { action: .OpenInFiles, id: "open-in-files", category: .Terminal, scope: .Pane, title: "Open in Files", keywords: "file manager, folder, directory, nautilus" }
+    Spec { action: .ZoomIn, id: "zoom-in", category: .Terminal, scope: .Pane, title: "Zoom In", defaults: "Ctrl++", hidden: "<Control>equal <Control>KP_Add <Control><Shift>plus <Control><Shift>equal", keywords: "font size, increase, bigger, scale" }
+    Spec { action: .ZoomOut, id: "zoom-out", category: .Terminal, scope: .Pane, title: "Zoom Out", defaults: "Ctrl+-", hidden: "<Control>KP_Subtract <Control>underscore <Control><Shift>minus", keywords: "font size, decrease, smaller, scale" }
+    Spec { action: .ResetZoom, id: "reset-zoom", category: .Terminal, scope: .Pane, title: "Reset Zoom", defaults: "Ctrl+0", hidden: "<Control>KP_0", keywords: "font size, default, 100%, scale" }
+    // Split panes
+    Spec { action: .SplitDown, id: "split-down", category: .SplitPanes, scope: .Pane, title: "Split Down", defaults: "Ctrl+Shift+E", keywords: "split horizontal, pane, divide", other_ids: "split-horizontal" }
+    Spec { action: .SplitRight, id: "split-right", category: .SplitPanes, scope: .Pane, title: "Split Right", defaults: "Ctrl+Shift+O", keywords: "split vertical, pane, divide", other_ids: "split-vertical" }
+    Spec { action: .ClosePane, id: "close-pane", category: .SplitPanes, scope: .Pane, title: "Close Pane", defaults: "Ctrl+Shift+W", keywords: "close split, pane", other_ids: "close-split", conditional: true }
+    Spec { action: .ToggleMaximize, id: "toggle-maximize", category: .SplitPanes, scope: .Pane, title: "Toggle Maximize Pane", keywords: "zoom split, fullscreen pane, unmaximize", conditional: true }
+    Spec { action: .EqualizeSplits, id: "equalize-splits", category: .SplitPanes, scope: .Pane, title: "Equalize Splits", keywords: "balance, even, resize, pane", conditional: true }
+    Spec { action: .FocusUp, id: "focus-up", category: .SplitPanes, scope: .Pane, title: "Focus Up", defaults: "Ctrl+Alt+Up", keywords: "navigate, pane" }
+    Spec { action: .FocusDown, id: "focus-down", category: .SplitPanes, scope: .Pane, title: "Focus Down", defaults: "Ctrl+Alt+Down", keywords: "navigate, pane" }
+    Spec { action: .FocusLeft, id: "focus-left", category: .SplitPanes, scope: .Pane, title: "Focus Left", defaults: "Ctrl+Alt+Left", keywords: "navigate, pane" }
+    Spec { action: .FocusRight, id: "focus-right", category: .SplitPanes, scope: .Pane, title: "Focus Right", defaults: "Ctrl+Alt+Right", keywords: "navigate, pane" }
+    Spec { action: .SwapUp, id: "swap-up", category: .SplitPanes, scope: .Pane, title: "Swap Up", defaults: "Ctrl+Shift+Up", keywords: "move pane, rearrange" }
+    Spec { action: .SwapDown, id: "swap-down", category: .SplitPanes, scope: .Pane, title: "Swap Down", defaults: "Ctrl+Shift+Down", keywords: "move pane, rearrange" }
+    Spec { action: .SwapLeft, id: "swap-left", category: .SplitPanes, scope: .Pane, title: "Swap Left", defaults: "Ctrl+Shift+Left", keywords: "move pane, rearrange" }
+    Spec { action: .SwapRight, id: "swap-right", category: .SplitPanes, scope: .Pane, title: "Swap Right", defaults: "Ctrl+Shift+Right", keywords: "move pane, rearrange" }
+    // Tabs
+    Spec { action: .NewTab, id: "new-tab", category: .Tabs, scope: .Window, title: "New Tab", defaults: "Ctrl+Shift+T", keywords: "tab, open" }
+    Spec { action: .CloseTab, id: "close-tab", category: .Tabs, scope: .Window, title: "Close Tab", defaults: "Ctrl+Shift+Q", keywords: "tab, close" }
+    Spec { action: .NextTab, id: "next-tab", category: .Tabs, scope: .Window, title: "Next Tab", defaults: "Ctrl+Tab Ctrl+PageDown", hidden: "<Control>KP_Page_Down", keywords: "switch tab, cycle" }
+    Spec { action: .PrevTab, id: "prev-tab", category: .Tabs, scope: .Window, title: "Previous Tab", defaults: "Ctrl+Shift+Tab Ctrl+PageUp", hidden: "<Control>KP_Page_Up", keywords: "switch tab, cycle", other_ids: "previous-tab" }
+    Spec { action: .TabOverview, id: "tab-overview", category: .Tabs, scope: .Window, title: "Tab Overview", defaults: "Ctrl+Shift+G", keywords: "overview, grid, all tabs, expose, switcher", other_ids: "tabs-overview overview" }
+    Spec { action: .SwitchTab(1), id: "tab-1", category: .Tabs, scope: .Window, title: "Switch to Tab 1", defaults: "Alt+1", hidden: "<Alt>KP_1", keywords: "goto tab, first tab" }
+    Spec { action: .SwitchTab(2), id: "tab-2", category: .Tabs, scope: .Window, title: "Switch to Tab 2", defaults: "Alt+2", hidden: "<Alt>KP_2", keywords: "goto tab" }
+    Spec { action: .SwitchTab(3), id: "tab-3", category: .Tabs, scope: .Window, title: "Switch to Tab 3", defaults: "Alt+3", hidden: "<Alt>KP_3", keywords: "goto tab" }
+    Spec { action: .SwitchTab(4), id: "tab-4", category: .Tabs, scope: .Window, title: "Switch to Tab 4", defaults: "Alt+4", hidden: "<Alt>KP_4", keywords: "goto tab" }
+    Spec { action: .SwitchTab(5), id: "tab-5", category: .Tabs, scope: .Window, title: "Switch to Tab 5", defaults: "Alt+5", hidden: "<Alt>KP_5", keywords: "goto tab" }
+    Spec { action: .SwitchTab(6), id: "tab-6", category: .Tabs, scope: .Window, title: "Switch to Tab 6", defaults: "Alt+6", hidden: "<Alt>KP_6", keywords: "goto tab" }
+    Spec { action: .SwitchTab(7), id: "tab-7", category: .Tabs, scope: .Window, title: "Switch to Tab 7", defaults: "Alt+7", hidden: "<Alt>KP_7", keywords: "goto tab" }
+    Spec { action: .SwitchTab(8), id: "tab-8", category: .Tabs, scope: .Window, title: "Switch to Tab 8", defaults: "Alt+8", hidden: "<Alt>KP_8", keywords: "goto tab" }
+    Spec { action: .SwitchTab(9), id: "tab-9", category: .Tabs, scope: .Window, title: "Switch to Tab 9", defaults: "Alt+9", hidden: "<Alt>KP_9", keywords: "goto tab" }
+    Spec { action: .SwitchTab(10), id: "tab-10", category: .Tabs, scope: .Window, title: "Switch to Tab 10", defaults: "Alt+0", hidden: "<Alt>KP_0", keywords: "goto tab" }
+]

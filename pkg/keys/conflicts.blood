@@ -1,0 +1,124 @@
+/// What shortcuts take away from each other, from the terminal and from the desktop.
+namespace bx.keys
+
+/// A chord of an action. `loser_to` is the action that gets the keys instead.
+@derive(Copy, std.Eq, std.Show)
+pub struct Status { pub chord: Chord, pub loser_to: Option<Action> }
+
+/// Something that no longer happens because of a shortcut.
+@derive(std.Eq, std.Show)
+pub enum Cost {
+    /// Another action loses these keys. `has_other` tells whether it still has some.
+    Action { chord: Chord, action: Action, has_other: bool }
+    /// The terminal no longer gets a key it uses for `what`. `could_share` tells whether
+    /// `performable:` would leave the key to the terminal some of the time.
+    Terminal { chord: Chord, what: str, could_share: bool }
+}
+
+/// Whether each chord of an action works.
+pub fn Keymap.statuses(k: Keymap, action: Action) -> Vec<Status> {
+    [Status { chord: c, loser_to: k.winner(action, c) } for c in k.chords_for(action)]
+}
+
+/// The first action in a wider scope, or earlier in the same one, that lists the same keys.
+fn Keymap.winner(k: Keymap, action: Action, chord: Chord) -> Option<Action> {
+    // Entries are in this order already.
+    for e in k.entries {
+        if e.action == action { return .None }
+        if e.chord.same_keys(chord) { return .Some(e.action) }
+    }
+    .None
+}
+
+/// Everything that the shortcuts of an action take away.
+pub fn Keymap.costs(k: Keymap, action: Action) -> Vec<Cost> {
+    let out: Vec<Cost> = []
+    let could_share = false
+    for s in k.specs {
+        if s.action == action {
+            could_share = s.conditional
+            continue
+        }
+        let statuses = k.statuses(s.action)
+        let has_other = statuses.any({ st => st.loser_to is .None })
+        for st in statuses { if st.loser_to == .Some(action) { out.push(.Action { chord: st.chord, action: s.action, has_other }) } }
+    }
+    for st in k.statuses(action) {
+        if st.loser_to is .Some(_) || st.chord.performable { continue }
+        if terminal_use(action, st.chord) is .Some(what) { out.push(.Terminal { chord: st.chord, what, could_share }) }
+    }
+    out
+}
+
+/// Why a chord can't be a shortcut at all. Without Ctrl, Alt or Super only function and media keys
+/// are free: the others type, or move, scroll and select in the terminal.
+pub fn Chord.refusal(c: Chord) -> Option<str> {
+    if c.is_command() { return .None }
+    match c.key {
+        .F(_) | .Copy | .Paste | .Cut | .Undo | .Redo | .Menu | .Print | .Pause | .ScrollLock => .None
+        .PageUp | .PageDown | .Home | .End | .Up | .Down | .Left | .Right =>
+            .Some("The terminal needs this key to move, scroll and select. Add Ctrl, Alt or Super.")
+        _ => .Some("This key is needed for typing. Add Ctrl, Alt or Super.")
+    }
+}
+
+/// Whether desktops usually keep a chord for themselves, so that it may never reach the window.
+pub fn Chord.is_usually_taken_by_desktop(c: Chord) -> bool {
+    if c.mods.logo { return true }
+    if !c.mods.alt { return false }
+    if c.mods.ctrl { return c.key == .Delete || (c.key is .F(n) && n <= 12) }
+    c.key is .Tab | .Escape | .Space || c.key == .F(2) || c.key == .F(4)
+}
+
+priv struct Use { key: u8, what: str }
+
+/// What Ctrl with a letter does in a shell.
+priv const CTRL_USES: [Use; 28] = [
+    Use { key: 'c', what: "Terminal Interrupt Signal (SIGINT / ^C)" }
+    Use { key: 'd', what: "Terminal End-of-File (EOF / ^D)" }
+    Use { key: 'z', what: "Terminal Suspend Signal (SIGTSTP / ^Z)" }
+    Use { key: '\\', what: "Terminal Quit Signal (SIGQUIT / ^\\)" }
+    Use { key: 's', what: "Terminal Pause Output (^S)" }
+    Use { key: 'q', what: "Terminal Resume Output (^Q)" }
+    Use { key: 'l', what: "Shell Clear Screen (^L)" }
+    Use { key: 'r', what: "Shell Reverse History Search (^R)" }
+    Use { key: 'w', what: "Shell Delete Previous Word (^W)" }
+    Use { key: 'u', what: "Shell Clear Line (^U)" }
+    Use { key: 'k', what: "Shell Delete to End of Line (^K)" }
+    Use { key: 'y', what: "Shell Paste Deleted Text (^Y)" }
+    Use { key: 'a', what: "Shell Beginning of Line (^A)" }
+    Use { key: 'e', what: "Shell End of Line (^E)" }
+    Use { key: 'b', what: "Shell Move Back (^B)" }
+    Use { key: 'f', what: "Shell Move Forward (^F)" }
+    Use { key: 'p', what: "Shell Previous Command (^P)" }
+    Use { key: 'n', what: "Shell Next Command (^N)" }
+    Use { key: 't', what: "Shell Swap Characters (^T)" }
+    Use { key: 'h', what: "Terminal Backspace (^H)" }
+    Use { key: 'i', what: "Terminal Tab (^I)" }
+    Use { key: 'j', what: "Terminal Enter (^J / ^M)" }
+    Use { key: 'm', what: "Terminal Enter (^J / ^M)" }
+    Use { key: '[', what: "Terminal Escape (^[)" }
+    Use { key: 'g', what: "Shell and Editor Control Key" }
+    Use { key: 'o', what: "Shell and Editor Control Key" }
+    Use { key: 'v', what: "Shell and Editor Control Key" }
+    Use { key: 'x', what: "Shell and Editor Control Key" }
+]
+
+/// What a chord does in the terminal when `owner` doesn't take it.
+pub fn terminal_use(owner: Action, c: Chord) -> Option<str> {
+    if c.is_bare_function_key() { return .Some("Terminal TUI Function Key (htop, mc)") }
+    if c.mods == CTRL {
+        let .Char(ch) = c.key else { return .None }
+        for u in CTRL_USES { if u.key.to_u32() == ch { return .Some(u.what.clone()) } }
+        return .None
+    }
+    let paging = c.key is .PageUp | .PageDown
+    if c.mods == SHIFT {
+        if paging || c.key is .Home | .End { return .Some("Terminal Scrollback Navigation") }
+        if c.key is .Up | .Down | .Left | .Right { return .Some("Terminal Selection Adjustment") }
+    }
+    if c.mods == CTRL_SHIFT && paging && !(owner is .PrevPrompt | .NextPrompt) {
+        return .Some("Terminal Command Block Jump (OSC 133)")
+    }
+    .None
+}

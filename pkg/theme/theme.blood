@@ -1,0 +1,197 @@
+/// App themes: their colors as they are after filling in what a theme leaves out.
+namespace bx.theme
+
+/// How a theme draws its controls, apart from its colors.
+@derive(Copy, std.Eq, std.Show)
+pub enum Style {
+    /// Ink outlines, hard offset shadows and accent-colored hovers.
+    Tactile
+    /// Hairlines, blurred shadows and quiet hovers.
+    Soft
+    /// See-through controls and popups with a lit edge, on the quiet colors of Soft.
+    Glass
+}
+
+pub fn Style.parse(name: str) -> Option<Style> {
+    match name.trim() {
+        "tactile" => .Some(.Tactile)
+        "soft" => .Some(.Soft)
+        "glass" => .Some(.Glass)
+        _ => .None
+    }
+}
+
+/// The name that `Style.parse` reads.
+pub fn Style.name(s: Style) -> str {
+    match s { .Tactile => "tactile", .Soft => "soft", .Glass => "glass" }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Colors {
+    pub window: Rgb
+    pub window_text: Rgb
+    pub sidebar: Rgb
+    pub sidebar_text: Rgb
+    pub card: Rgb
+    pub card_text: Rgb
+    pub header: Rgb
+    pub header_text: Rgb
+    pub popover: Rgb
+    pub popover_text: Rgb
+    pub accent: Rgb
+    pub accent_text: Rgb
+    pub secondary: Rgb
+    pub secondary_text: Rgb
+    pub highlight: Rgb
+    pub highlight_text: Rgb
+    pub ink: Rgb
+    pub shadow: Rgb
+}
+
+/// These colors with another accent, and text that is readable on it.
+pub fn Colors.with_accent(c: Colors, accent: Rgb) -> Colors { Colors { accent, accent_text: accent.text_on(), ..c } }
+
+/// The status colors a theme brings along. Boxxy's own stand in for `None`.
+@derive(Copy, std.Eq, std.Show)
+pub struct Status {
+    pub danger: Option<Rgb> = .None
+    pub warning: Option<Rgb> = .None
+    pub success: Option<Rgb> = .None
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Origin {
+    Official
+    /// A folder with `manifest.toml` and `THEME.toml` (Themes v2).
+    Package
+    /// A single file from before there were packages.
+    Legacy
+}
+
+@derive(std.Eq, std.Show)
+pub struct Theme {
+    /// What the settings call it, such as `boxxy-dark`.
+    pub id: str
+    pub name: str
+    pub dark: bool
+    pub style: Style = .Tactile
+    pub colors: Colors
+    pub status: Status = Status {}
+    pub origin: Origin = .Official
+    pub author: str = ""
+    pub description: str = ""
+    pub tags: Vec<str> = []
+    pub version: Option<str> = .None
+    pub license: Option<str> = .None
+    pub homepage: Option<str> = .None
+    pub uuid: Option<str> = .None
+    /// The terminal palette that goes well with it.
+    pub palette: Option<str> = .None
+    /// The id of the same theme in the other mode, for `follow system`.
+    pub partner: Option<str> = .None
+}
+
+pub struct Accent { pub name: str, pub color: Rgb }
+
+/// The accents offered in Preferences.
+pub const ACCENTS: [Accent; 6] = [
+    Accent { name: "Peanut Green", color: Rgb { r: 0x7e, g: 0xc8, b: 0x68 } }
+    Accent { name: "Boxxy Cyan", color: Rgb { r: 0x00, g: 0xac, b: 0xc1 } }
+    Accent { name: "Ember Coral", color: Rgb { r: 0xe8, g: 0x7a, b: 0x64 } }
+    Accent { name: "Aurora Violet", color: Rgb { r: 0xa7, g: 0x8b, b: 0xfa } }
+    Accent { name: "Bubblegum Pink", color: Rgb { r: 0xff, g: 0x7e, b: 0xb6 } }
+    Accent { name: "Solar Amber", color: Rgb { r: 0xf5, g: 0x9e, b: 0x0b } }
+]
+
+pub const DARK_ID: str = "boxxy-dark"
+pub const LIGHT_ID: str = "boxxy-light"
+
+pub fn boxxy_dark() -> Theme {
+    let text = Rgb.from_u32(0xf2f4f2)
+    Theme {
+        id: DARK_ID.clone()
+        name: "Boxxy Dark"
+        dark: true
+        colors: Colors {
+            window: Rgb.from_u32(0x1d1d20), window_text: text
+            sidebar: Rgb.from_u32(0x2e2e32), sidebar_text: text
+            card: Rgb.from_u32(0x26262a), card_text: text
+            header: Rgb.from_u32(0x1d1d20), header_text: text
+            popover: Rgb.from_u32(0x2e2e32), popover_text: text
+            accent: Rgb.from_u32(0x7ec868), accent_text: Rgb.from_u32(0x0d140a)
+            secondary: Rgb.from_u32(0x7dc4e4), secondary_text: Rgb.from_u32(0x0b1620)
+            highlight: Rgb.from_u32(0xf5b971), highlight_text: Rgb.from_u32(0x201407)
+            ink: Rgb.from_u32(0x050505), shadow: Rgb.from_u32(0x050505)
+        }
+        author: "Boxxy Team"
+        description: "Carbon dark surfaces with peanut green accents, sky cyan tags, and warm solar highlights."
+        tags: ["dark", "carbon", "default"]
+        license: .Some("MIT")
+    }
+}
+
+pub fn boxxy_light() -> Theme {
+    let white = PAPER
+    Theme {
+        id: LIGHT_ID.clone()
+        name: "Boxxy Light"
+        dark: false
+        colors: Colors {
+            window: Rgb.from_u32(0xecfafb), window_text: INK
+            sidebar: white, sidebar_text: INK
+            card: white, card_text: INK
+            header: white, header_text: INK
+            popover: white, popover_text: INK
+            accent: Rgb.from_u32(0x00acc1), accent_text: Rgb.from_u32(0x0d1117)
+            secondary: Rgb.from_u32(0xa594f9), secondary_text: INK
+            highlight: Rgb.from_u32(0xff9f43), highlight_text: INK
+            ink: INK, shadow: INK
+        }
+        author: "Boxxy Team"
+        description: "Crisp comic-book ink outlines on warm mint paper with cyan, iris lavender, and tangerine."
+        tags: ["light", "playful", "clean"]
+        license: .Some("MIT")
+    }
+}
+
+/// Whether an id belongs to one of the official themes, which no other theme may take.
+pub fn is_official(id: str) -> bool {
+    let id = id.trim()
+    std.text.eq_ignore_ascii_case(id, DARK_ID) || std.text.eq_ignore_ascii_case(id, LIGHT_ID)
+}
+
+/// Finds a theme by its id or name. `boxxy-dark` stands in for one that doesn't exist.
+pub fn find(id: str, installed: [Theme]) -> Theme {
+    let id = id.trim()
+    for t in [boxxy_dark(), boxxy_light()] { if t.is_called(id) { return t.clone() } }
+    for t in installed { if t.is_called(id) { return t.clone() } }
+    boxxy_dark()
+}
+
+priv fn Theme.is_called(t: Theme, id: str) -> bool {
+    std.text.eq_ignore_ascii_case(t.id, id) || std.text.eq_ignore_ascii_case(t.name, id)
+}
+
+/// The dark and the light theme that `follow system` switches between: the chosen one and its
+/// partner if both are installed. None stands for the official two.
+pub fn system_pair(id: str, installed: [Theme]) -> Option<(Theme, Theme)> {
+    let theme = by_id(id.trim(), installed)?
+    let partner = by_id(theme.partner.clone()?, installed)?
+    if theme.dark == partner.dark { return .None }
+    .Some(if theme.dark { (theme, partner) } else { (partner, theme) })
+}
+
+priv fn by_id(id: str, installed: [Theme]) -> Option<Theme> {
+    for t in installed { if std.text.eq_ignore_ascii_case(t.id, id) { return .Some(t.clone()) } }
+    .None
+}
+
+/// The theme to show for what the settings say. `accent` replaces the theme's own if it is a color.
+pub fn effective(id: str, follow_system: bool, system_dark: bool, accent: str, installed: [Theme]) -> Theme {
+    let theme = if !follow_system { find(id, installed) }
+        else if system_pair(id, installed) is .Some(pair) { if system_dark { pair.0.clone() } else { pair.1.clone() } }
+        else if system_dark { boxxy_dark() }
+        else { boxxy_light() }
+    if Rgb.parse(accent) is .Some(color) { theme.colors = theme.colors.with_accent(color) }
+    theme
+}

@@ -1,0 +1,278 @@
+namespace bx.bookmarks_ui
+
+priv const PLAIN: ui.Mods = ui.Mods {}
+
+priv fn item(id: str, name: str, file: str, move script: Option<str>) -> bx.bookmarks.Bookmark { bx.bookmarks.Bookmark { id: id.clone(), name: name.clone(), filename: file.clone(), script } }
+
+priv fn some() -> Vec<bx.bookmarks.Bookmark> {
+    [
+        item("a", "Deploy", "deploy.sh", .Some("./deploy {{{env}}} {{{tag}}} {{{env}}}"))
+        item("b", "Audit", "audit.py", .Some("print('ok')"))
+        item("c", "Lost", "lost.sh", .None)
+    ]
+}
+
+/// The page beside what opens over it, as in the window.
+priv struct Rig { w: ui.Scene<Event>, b: Bookmarks, shell: ui.FakeShell = ui.FakeShell {}, now: u64 = 0 }
+
+priv fn root() -> ui.Id { ui.key("root") }
+
+priv fn draw(b: Bookmarks, mut v: ui.View<Event>) {
+    let k = bx.kit.Kit { tokens: bx.theme.boxxy_dark().tokens() }
+    v.stack("root", ui.Box { h: .Fill }) { mut v =>
+        v.col("side", ui.Box { w: .Fixed(400.0), h: .Fill }) { mut v => b.page(k, 400.0, mut v) }
+        b.draw_over(k, Look { palette: "Dracula" }, root().child("side"), mut v)
+    }
+}
+
+priv fn hear(mut b: Bookmarks, move e: Event, move cmds: ui.Cmds<Event>) -> ui.Cmds<Event> {
+    let before = b.over(root())
+    let _ = b.update(move e, mut cmds)
+    // As the window does it.
+    if b.over(root()) is .Some(id) && before != .Some(id) { cmds.focus(id) }
+    cmds
+}
+
+priv fn Rig.new() -> Rig {
+    let r = Rig { w: ui.Scene.open<Event>(1024, 1200.0, 800.0), b: Bookmarks {} }
+    r.b.set_items(some())
+    r.step()
+    r
+}
+
+priv fn Rig.step(mut r: Rig) {
+    r.w.invalidate()
+    let _ = r.w.step_with(r.b, mut r.shell, ui.OutlineText {}, draw)
+}
+
+priv fn Rig.send(mut r: Rig, ev: ui.Input) {
+    r.w.input_with(mut r.b, ev, draw, hear)
+    r.step()
+}
+
+priv fn Rig.click(mut r: Rig, x: f32, y: f32) {
+    r.send(.Move { x, y })
+    r.send(.Down { x, y })
+    r.send(.Up { x, y })
+}
+
+priv fn Rig.asks(mut r: Rig) -> Vec<Ask> { std.mem.replace(mut r.b.asks, []) }
+
+/// Lets half a second pass, so that whatever opens comes to rest.
+priv fn Rig.wait(mut r: Rig) {
+    for _ in 0..30 {
+        r.now += 16_666_667
+        r.send(.Tick { now_ns: r.now })
+    }
+}
+
+/// The middle of a row.
+priv fn row_y(place: u64) -> f32 { 40.0 + place.to_f32() * 42.0 + 20.0 }
+
+test "a click asks for the script" {
+    let r = Rig.new()
+    r.click(150.0, row_y(1))
+    assert r.asks() == [.Fetch { id: "b", use: .Run }]
+    assert r.b.over(root()) is .None
+}
+
+test "the search looks into names, files and scripts" {
+    let b = Bookmarks {}
+    b.set_items(some())
+    for (text, found) in [("DEPLOY", [0u64].to_vec()), (".sh", [0, 2]), ("print", [1]), ("zzz", []), (" ", [0, 1, 2])] {
+        b.set_search(text)
+        assert b.found == found
+    }
+}
+
+priv fn Bookmarks.set_new_name(mut b: Bookmarks, text: str) {
+    let .Some(m) = b.menu else { return }
+    b.menu = .Some(Menu { id: m.id.clone(), renaming: true, name: bx.kit.Input.of(text) })
+}
+
+test "the menu renames a bookmark" {
+    let r = Rig.new()
+    r.click(372.0, row_y(0))
+    assert r.b.menu is .Some(m) && m.id == "a" && !m.renaming
+    r.b.toggle_rename()
+    let field = r.b.over(root()) ?? ui.Id.none()
+    assert r.b.menu is .Some(m) && m.name.text.selected() == "Deploy"
+    let cmds = ui.Cmds.new<Event>()
+    r.b.set_new_name("  Ship it ")
+    assert r.b.update(.SaveName, mut cmds) && r.b.over(root()) is .None && field != ui.Id.none()
+    assert r.asks() == [.Rename { id: "a", name: "Ship it" }]
+    // The same name or none changes nothing.
+    for name in ["", "Deploy"] {
+        let _ = r.b.update(.OpenMenu("a"), mut cmds)
+        r.b.toggle_rename()
+        r.b.set_new_name(name)
+        let _ = r.b.update(.SaveName, mut cmds)
+    }
+    assert r.asks() == []
+}
+
+test "a bookmark is deleted only after a yes, and what is open for one that is gone closes" {
+    let b = Bookmarks {}
+    b.set_items(some())
+    let cmds = ui.Cmds.new<Event>()
+    let _ = b.update(.AskDelete("a"), mut cmds)
+    let _ = b.update(.Delete(false), mut cmds)
+    assert b.asks == [] && b.over(root()) is .None
+    let _ = b.update(.AskDelete("a"), mut cmds)
+    let _ = b.update(.Delete(true), mut cmds)
+    assert b.asks == [.Delete("a")]
+    let _ = b.update(.OpenMenu("b"), mut cmds)
+    let _ = b.update(.AskDelete("b"), mut cmds)
+    b.set_items([some()[0].clone()])
+    assert b.over(root()) is .None
+}
+
+test "a drag puts a bookmark between the others" {
+    let r = Rig.new()
+    r.send(.Move { x: 24.0, y: row_y(0) })
+    r.send(.Down { x: 24.0, y: row_y(0) })
+    r.send(.Move { x: 24.0, y: row_y(2) })
+    assert r.b.drag is .Some(d) && d.to == .Some(2)
+    r.send(.Up { x: 24.0, y: row_y(2) })
+    assert r.asks() == [.Place { id: "a", to: 2 }] && r.b.drag is .None
+    assert target(0, 3, 10.0, 20.0, 376.0) == .Some(0) && target(1, 3, 10.0, -20.0, 376.0) == .Some(0)
+    assert target(0, 3, -30.0, 20.0, 376.0) is .None && target(0, 3, 400.0, 20.0, 376.0) is .None
+    assert target(0, 3, 10.0, 160.0, 376.0) == .Some(2) && target(0, 3, 10.0, 300.0, 376.0) is .None
+}
+
+test "the form fills the script in and runs it" {
+    let r = Rig.new()
+    r.b.offer(some()[0])
+    r.step()
+    assert r.b.form.variables == ["env", "tag"]
+    r.b.set_value(0, "prod {{{tag}}}")
+    assert r.b.form.code.text() == "./deploy prod {{{tag}}} {{{tag}}} prod {{{tag}}}"
+    let cmds = ui.Cmds.new<Event>()
+    assert r.b.update(.Form(.Run), mut cmds) && r.b.over(root()) is .None
+    assert r.asks() == [.Run { filename: "deploy.sh", script: "./deploy prod {{{tag}}}  prod {{{tag}}}" }]
+    // Twice at once runs it once.
+    let _ = r.b.update(.Form(.Run), mut cmds)
+    assert r.asks() == []
+}
+
+test "the editor saves, asks before it loses something, and shows why saving failed" {
+    let b = Bookmarks {}
+    b.set_items(some())
+    let cmds = ui.Cmds.new<Event>()
+    b.edit()
+    let _ = b.update(.Editor(.Save), mut cmds)
+    assert b.asks == [] && !b.keeps_window()
+    b.set_name(" backup.py ")
+    assert b.editor.language == .Python
+    let _ = b.update(.Editor(.Insert(ui.Id.none())), mut cmds)
+    assert b.editor.code.selected() == "variable" && b.editor.variables == ["variable"]
+    let _ = b.update(.Editor(.Close), mut cmds)
+    assert b.editor.asking && b.over(root()) == .Some(ui.Id.none())
+    let _ = b.update(.Editor(.Keep), mut cmds)
+    assert b.keeps_window()
+    let _ = b.update(.Editor(.Keep), mut cmds)
+    let _ = b.update(.Editor(.Save), mut cmds)
+    assert b.asks == [.Save { id: .None, name: "backup.py", script: "{{{variable}}}" }]
+    b.saved("", .Some("The disk is full"))
+    assert b.editor.open && b.editor.error == .Some("The disk is full")
+    b.saved("new")
+    assert b.over(root()) is .None && !b.keeps_window()
+    b.edit(.Some(some()[1].clone()))
+    let _ = b.update(.Editor(.Close), mut cmds)
+    assert !b.editor.open
+}
+
+test "typing reaches the editor's script" {
+    let r = Rig.new()
+    r.click(372.0, row_y(1))
+    let cmds = ui.Cmds.new<Event>()
+    let _ = r.b.update(.Fetch { id: "b", use: .Edit }, mut cmds)
+    r.b.edit(.Some(some()[1].clone()))
+    r.wait()
+    // On the first line of the script.
+    r.click(700.0, 200.0)
+    assert r.b.editor.code.focused
+    r.send(.Key { key: .Enter, mods: PLAIN })
+    assert r.b.editor.code.lines.len() == 2
+    r.send(.Key { key: .Escape, mods: PLAIN })
+    assert r.b.editor.asking
+    r.wait()
+    r.click(646.0, 432.0)
+    r.wait()
+    assert !r.b.editor.asking && r.b.editor.code.focused
+}
+
+test "a script has the palette's colors, with its variables on top" {
+    let c = colors_of("Dracula", bx.theme.boxxy_dark().tokens())
+    let runs = c.runs(.Bash, ["# note", "echo \"hi {{{who}}}\" for"])
+    assert runs[0][runs[0].len() - 1] == bx.kit.CodeRun { end: 6, color: c.comment }
+    let line = runs[1].clone()
+    assert color_at(line, 6) == c.words && color_at(line, 12) == c.variable && color_at(line, 18) == c.words
+}
+
+priv fn color_at(runs: [bx.kit.CodeRun], byte: u64) -> bx.theme.Color {
+    for r in runs { if r.end > byte { return r.color } }
+    bx.theme.TRANSPARENT
+}
+
+test "comments stay readable in every palette" {
+    let t = bx.theme.boxxy_dark().tokens()
+    for i in 0..bx.palettes.COUNT {
+        let c = colors_of(bx.palettes.name_at(i), t)
+        let shown = c.back.mix(bx.theme.Color { a: 1.0, ..c.comment }, c.comment.a)
+        // Some palettes have little contrast even for their text.
+        assert bx.theme.contrast(shown, c.back) >= std.num.min<f32>(bx.theme.contrast(c.text, c.back), 1.5) * 0.8
+    }
+}
+
+test "what gets the keyboard first is really there" {
+    let r = Rig.new()
+    r.b.offer(some()[0])
+    r.see_first()
+    r.b.form.open = false
+    r.b.edit()
+    r.see_first()
+    r.b.edit(.Some(some()[0].clone()))
+    r.see_first()
+    r.b.editor.open = false
+    let cmds = ui.Cmds.new<Event>()
+    let _ = r.b.update(.OpenMenu("a"), mut cmds)
+    r.b.toggle_rename()
+    r.see_first()
+}
+
+priv fn Rig.see_first(mut r: Rig) {
+    r.wait()
+    assert r.w.rect_of(r.b.over(root()) ?? ui.Id.none()) is .Some(_)
+}
+
+test "a new bookmark can be typed at once" {
+    let r = Rig.new()
+    r.click(200.0, 775.0)
+    assert r.b.editor.open
+    r.wait()
+    assert r.b.editor.name.focused
+}
+
+test "commands of a shell script stand out, wherever they are" {
+    assert commands_in("    ssh me@web-1 -p 22") == "<ssh>"
+    assert commands_in("set -e") == "<set>"
+    assert commands_in("A=1 make all | tee log && echo done") == "<make><tee><echo>"
+    assert commands_in("for x in a b; do rm x; done") == "<rm>"
+    assert commands_in("if test -f x; then ls; fi") == "<test><ls>"
+    assert commands_in("# echo no") == ""
+}
+
+priv fn commands_in(line: str) -> str {
+    let c = colors_of("Adwaita Dark", bx.theme.boxxy_dark().tokens())
+    // Unlike the texts, which have the same color.
+    c.function = bx.theme.Rgb.from_u32(1).color()
+    let runs = c.runs(.Bash, [line.clone()])
+    let out = ""
+    let from: u64 = 0
+    for r in runs[0] {
+        if r.color == c.function { out = "$out<${line[from..r.end]}>" }
+        from = r.end
+    }
+    out
+}

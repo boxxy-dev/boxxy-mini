@@ -1,0 +1,92 @@
+namespace bx.colors_ui
+
+priv struct Rig { w: ui.Scene<Event>, c: Colors, shell: ui.FakeShell = ui.FakeShell {} }
+
+priv fn draw(c: Colors, mut v: ui.View<Event>) { v.col("root", ui.Box { h: .Fill }) { mut v => c.page(bx.kit.Kit { tokens: bx.theme.boxxy_dark().tokens() }, mut v) } }
+
+priv fn hear(mut c: Colors, move e: Event, move cmds: ui.Cmds<Event>) -> ui.Cmds<Event> {
+    let before = c.keys(ui.key("root"))
+    let _ = c.update(move e, mut cmds)
+    if before is .Some(_) && c.keys(ui.key("root")) is .None { cmds.focus(ui.Id.none()) }
+    cmds
+}
+
+priv fn Rig.new() -> Rig {
+    let r = Rig { w: ui.Scene.open<Event>(65536, 400.0, 800.0), c: Colors.new() }
+    r.c.set_active("0x96f")
+    let _ = r.w.step_with(r.c, mut r.shell, ui.OutlineText {}, draw)
+    // Into the search field.
+    r.click(100.0, 16.0)
+    r
+}
+
+priv fn Rig.send(mut r: Rig, ev: ui.Input) {
+    r.w.input_with(mut r.c, ev, draw, hear)
+    r.w.invalidate()
+    let _ = r.w.step_with(r.c, mut r.shell, ui.OutlineText {}, draw)
+}
+
+priv fn Rig.key(mut r: Rig, key: ui.KeyIn) { r.send(.Key { key, mods: ui.Mods {} }) }
+
+priv fn Rig.click(mut r: Rig, x: f32, y: f32) {
+    r.send(.Move { x, y })
+    r.send(.Down { x, y })
+    r.send(.Up { x, y })
+}
+
+priv fn Rig.asks(mut r: Rig) -> Vec<Ask> { std.mem.replace(mut r.c.asks, []) }
+
+test "the arrow keys show palettes, and saving waits until they are let go" {
+    let r = Rig.new()
+    assert r.c.keys(ui.key("root")) is .Some(_)
+    r.key(.Down)
+    r.key(.Down)
+    assert r.asks() == [.Preview("12-bit Rainbow"), .Preview("13th Floor")]
+    // Scenes have no event for this.
+    let cmds = ui.Cmds.new<Event>()
+    let _ = r.c.update(.Search(.KeyUp(.Down)), mut cmds)
+    assert r.asks() == [.Choose("13th Floor")]
+    r.key(.Home)
+    r.key(.Up)
+    assert r.asks() == [.Preview("0x96f")]
+    r.key(.PageDown)
+    assert r.asks() == [.Preview(bx.palettes.name_at(10))]
+    r.key(.End)
+    r.key(.Escape)
+    let last = bx.palettes.name_at(bx.palettes.COUNT - 1)
+    assert r.asks() == [.Preview(last.clone()), .Choose(last)] && r.c.keys(ui.key("root")) is .None
+}
+
+test "a click chooses, and the page keeps the keyboard" {
+    let r = Rig.new()
+    r.click(100.0, 40.0 + 2.0 + 46.0 + 18.0)
+    assert r.asks() == [.Choose("12-bit Rainbow")] && r.c.keys(ui.key("root")) is .Some(_)
+    r.key(.Down)
+    assert r.asks() == [.Preview("13th Floor")]
+}
+
+test "the search starts from its first or last result" {
+    let c = Colors.new()
+    c.set_active("0x96f")
+    c.set_search("dracula")
+    let cmds = ui.Cmds.new<Event>()
+    let _ = c.update(.Step(1), mut cmds)
+    assert c.active == .Some(c.found[0])
+    let _ = c.update(.Step(1), mut cmds)
+    assert c.active == .Some(c.found[1])
+    // Escape clears the search first.
+    assert !c.update(.Escape, mut cmds) && c.found.len() == bx.palettes.COUNT
+    assert c.update(.Escape, mut cmds)
+    c.set_search("no such palette")
+    let _ = c.update(.Step(1), mut cmds)
+    assert c.found == [] && c.active is .Some(_)
+    c.set_active("System")
+    assert c.active is .None
+}
+
+test "the page asks for the keyboard when it opens to choose" {
+    let c = Colors.new()
+    assert c.keys(ui.key("root")) is .None
+    c.open()
+    assert c.keys(ui.key("root")) is .Some(_)
+}

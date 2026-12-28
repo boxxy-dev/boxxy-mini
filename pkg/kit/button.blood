@@ -1,0 +1,164 @@
+/// Buttons and rows of linked ones.
+namespace bx.kit
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Tone {
+    Plain
+    /// What the user most likely wants.
+    Suggested
+    Secondary
+    Highlight
+    Destructive
+    /// No fill until it is pointed at.
+    Flat
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ButtonSize {
+    Standard
+    /// In rows of lists.
+    Compact
+    /// Wide and rounder, for the main step of a dialog.
+    Call
+    /// Only an icon, in header bars.
+    Header
+    /// Only an icon.
+    Icon
+    /// An icon above a small label.
+    Switcher
+}
+
+pub struct Button {
+    pub label: str = ""
+    pub icon: Option<bx.icons.Icon> = .None
+    pub icon_color: Option<bx.theme.Color> = .None
+    pub tone: Tone = .Plain
+    pub size: ButtonSize = .Standard
+    pub width: ui.Sizing = .Hug
+    pub selected: bool = false
+    pub disabled: bool = false
+    /// Without a shadow, for buttons inside of others.
+    pub flush: bool = false
+    /// The text color of the header bar it is in, where some styles only show the icon.
+    pub in_header: Option<bx.theme.Color> = .None
+    /// What screen readers say, if not the label.
+    pub name: str = ""
+}
+
+@derive(Copy)
+struct Paint { fill: bx.theme.Color, text: bx.theme.Color, hover: bx.theme.Color, press: bx.theme.Color }
+
+priv const SEGMENT: f32 = 30.0
+
+fn toned(t: bx.theme.Tokens, fill: bx.theme.Color, text: bx.theme.Color) -> Paint {
+    Paint { fill, text, hover: t.hover_on(fill, text), press: t.press_on(fill, text) }
+}
+
+priv fn solid(t: bx.theme.Tokens, fill: bx.theme.Color, text: bx.theme.Color) -> Paint {
+    let (hover, press) = t.solid_hover_press(fill, text)
+    Paint { fill, text, hover, press }
+}
+
+fn Tone.paint(tone: Tone, t: bx.theme.Tokens, selected: bool) -> Paint {
+    if selected && tone != .Flat { return solid(t, t.accent, t.accent_text) }
+    match tone {
+        .Plain => toned(t, t.control, t.card_text)
+        .Suggested => toned(t, t.accent, t.accent_text)
+        .Secondary => Paint { press: t.secondary, ..toned(t, t.secondary, t.secondary_text) }
+        .Highlight => Paint { press: t.highlight, ..toned(t, t.highlight, t.highlight_text) }
+        .Destructive => solid(t, t.danger.fill, t.danger.on)
+        .Flat => Paint { fill: bx.theme.TRANSPARENT, text: t.card_text, hover: t.hover, press: t.press }
+    }
+}
+
+priv fn ButtonSize.icon(s: ButtonSize) -> f32 { match s { .Compact | .Icon => 14.0, _ => 16.0 } }
+
+/// Its box: width, lowest height and the space around the content.
+priv fn ButtonSize.frame(s: ButtonSize, width: ui.Sizing) -> ui.Box {
+    match s {
+        .Standard => ui.Box { w: width, min_h: 34.0, pad: ui.Insets.xy(12.0, 5.0) }
+        .Compact => ui.Box { w: width, min_h: 24.0, pad: ui.Insets.xy(8.0, 2.0) }
+        .Call => ui.Box { w: width, min_w: 72.0, min_h: 34.0, pad: ui.Insets.xy(22.0, 6.0) }
+        .Header => ui.Box.fixed(40.0, 32.0)
+        .Icon => ui.Box.fixed(28.0, 28.0)
+        .Switcher => ui.Box { w: width, min_h: 48.0, pad: ui.Insets.xy(4.0, 5.0), gap: 2.0 }
+    }
+}
+
+/// Fills of a control, instantly changing, with a focus ring of its shape.
+fn control(p: Paint, disabled: bool, id: ui.Id) -> ui.Style {
+    let style = ui.Style { bg: .Some(paint(p.fill)), focus_ring_only: true, focus_for: id }
+    if disabled { return ui.Style { opacity: DISABLED, ..style } }
+    ui.Style { hover_bg: .Some(paint(p.hover)), pressed_bg: .Some(paint(p.press)), ..style }
+}
+
+pub fn Kit.button<Msg>(k: Kit, mut v: ui.View<Msg>, key: str, b: Button, move msg: Msg) {
+    let t = k.tokens
+    let p = b.tone.paint(t, b.selected)
+    let flat = b.tone == .Flat
+    if b.in_header is .Some(text) && t.bare_header_buttons() && b.tone == .Plain && !b.selected {
+        let (hover, press) = bx.theme.bare_hover_press(text)
+        p = Paint { fill: bx.theme.TRANSPARENT, text, hover, press }
+        flat = true
+    }
+    let style = ui.Style { radius: if b.size == .Call { t.radius.lg } else { t.radius.md }, ..control(p, b.disabled, v.scope_id().child(key)) }
+    if !flat {
+        style = edged(style, t.border, t.control_edge())
+        let press = if b.disabled { 0.0 } else { t.press_shift }
+        if !b.flush { style = shaded(style, if b.size == .Call { t.shadow_card } else { t.shadow_control }, press) }
+    }
+    let frame = ui.Box { gap: 6.0, align: .Center, justify: .Center, style: v.style(style), ..b.size.frame(b.width) }
+    let text = if b.size == .Switcher { bx.theme.Text { size: bx.theme.BASE_SIZE * 0.75, weight: 700 } } else { bx.theme.HEADING }
+    let g = if b.size == .Switcher { v.open_col(key, ui.Box { gap: 2.0, ..frame }) } else { v.open_row(key, frame) }
+    if b.icon is .Some(icon) { k.icon(mut v, "icon", bx.icons.Want { icon, size: b.size.icon() }, b.icon_color ?? p.text) }
+    if !b.label.is_empty() { k.text(mut v, "label", b.label, text, p.text) }
+    v.end(move g)
+    finish(mut v, if b.name.is_empty() { b.label } else { b.name }, b.disabled, move msg)
+}
+
+/// Makes the box that was just closed a control, or says that it can't be used.
+fn finish<Msg>(mut v: ui.View<Msg>, name: str, disabled: bool, move msg: Msg) {
+    v.on_click(move msg)
+    v.describe_click_label(name)
+    if disabled { v.describe(ui.DISABLED, "") }
+}
+
+/// One part of a linked strip.
+pub struct Segment {
+    pub label: str = ""
+    pub icon: Option<bx.icons.Icon> = .None
+    pub selected: bool = false
+    pub disabled: bool = false
+    pub name: str = ""
+}
+
+pub struct Strip {
+    pub parts: Vec<Segment>
+    /// Whether the parts share the width of the container.
+    pub fill: bool = false
+}
+
+/// Buttons in one frame, such as choices of which one is on. `pick` gets the number of the part.
+pub fn Kit.strip<Msg>(k: Kit, mut v: ui.View<Msg>, key: str, s: Strip, pick: |u64| -> Msg) {
+    let t = k.tokens
+    let frame = shaded(ui.Style {
+        radius: t.radius.md, bg: .Some(paint(t.control)), border: .Some(paint(t.control_border)), border_w: t.border, clip_children: true
+    }, t.shadow_control)
+    let w: ui.Sizing = if s.fill { .Fill } else { .Hug }
+    v.row(key, ui.Box { w, pad: ui.Insets.all(t.border), style: v.style(frame) }) { mut v =>
+        for i in 0..s.parts.len() {
+            if i > 0 { bar(mut v, "line${i}", .Fixed(t.border), .Fixed(SEGMENT), t.ink) }
+            let part = s.parts[i]
+            let p = if part.selected { toned(t, t.accent, t.accent_text) } else { toned(t, t.control, t.card_text) }
+            let look = control(Paint { fill: if part.selected { p.fill } else { bx.theme.TRANSPARENT }, ..p }, part.disabled, v.id_at("part", i))
+            v.row_at("part", i, ui.Box { w, h: .Fixed(SEGMENT), gap: 5.0, align: .Center, justify: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(look) }) { mut v =>
+                if part.icon is .Some(icon) { k.icon(mut v, "icon", bx.icons.Want { icon, size: STRIP_ICON }, p.text) }
+                if !part.label.is_empty() { k.text(mut v, "label", part.label, bx.theme.HEADING, p.text) }
+            }
+            finish(mut v, if part.name.is_empty() { part.label } else { part.name }, part.disabled, pick(i))
+        }
+    }
+}
+
+/// The size of icons in strips.
+pub const STRIP_ICON: f32 = 15.0

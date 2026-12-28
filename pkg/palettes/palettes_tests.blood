@@ -1,0 +1,24 @@
+namespace bx.palettes.tests
+
+priv fn names(query: str) -> Vec<str> { [bx.palettes.name_at(i) for i in bx.palettes.search(query)] }
+
+test "all palettes are there, sorted by file name" {
+    assert bx.palettes.COUNT == 889
+    assert bx.palettes.name_at(0) == "0x96f" && bx.palettes.name_at(5) == "5150 Mode"
+}
+
+test "a palette is found by its name in any spelling" {
+    let .Some(dracula) = bx.palettes.find("Dracula") else { assert false; return }
+    assert dracula.background == 0x282a36 && dracula.foreground == 0xf8f8f2 && dracula.cursor == 0xf8f8f2
+    assert dracula.colors[1] == 0xff5555 && dracula.colors[8] == 0x6272a4 && dracula.colors[15] == 0xffffff
+    assert bx.palettes.find(" dracula ") is .Some(p) && p.name == "Dracula"
+    assert bx.palettes.find("adventure-time") is .Some(p) && p.name == "Adventure Time"
+    for name in ["", "  ", "System", "none", "no such palette"] { assert bx.palettes.find(name) is .None }
+}
+
+test "the search ignores case and takes words in any order" {
+    assert bx.palettes.search("   ").len() == bx.palettes.COUNT
+    assert names("dRaCuLa").contains("Dracula")
+    for query in ["adventure time", "adventure-time", "time adventure"] { assert names(query).contains("Adventure Time") }
+    assert names("definitely nonexistent 999") == []
+}

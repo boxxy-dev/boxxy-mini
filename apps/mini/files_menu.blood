@@ -1,0 +1,90 @@
+/// The entry in the right-click menu of GNOME's file manager.
+namespace bx.mini
+
+priv const FILE_IN_DATA: str = "nautilus-python/extensions/open_with_boxxy_mini.py"
+
+priv const EXTENSION: str = "# Written by Boxxy Mini. Turn it off in Preferences > Desktop Integrations.
+
+import os
+import shutil
+from pathlib import Path
+
+import gi
+
+gi.require_version(\"Nautilus\", \"4.1\")
+from gi.repository import Gdk, Gio, GObject, Nautilus
+
+# Selecting many folders by mistake must not open as many windows.
+MOST = 10
+
+
+def program():
+    found = shutil.which(\"boxxy-mini\")
+    if found:
+        return found
+    own = Path.home() / \".local\" / \"bin\" / \"boxxy-mini\"
+    return str(own) if os.access(own, os.X_OK) else None
+
+
+# Lets the new window come to the front, which Wayland otherwise refuses.
+def token():
+    try:
+        return Gdk.Display.get_default().get_app_launch_context().get_startup_notify_id(None, None)
+    except (AttributeError, TypeError):
+        return None
+
+
+def open_folders(_item, folders):
+    command = program()
+    if command is None:
+        return
+    for folder in folders:
+        launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE)
+        allowed = token()
+        if allowed:
+            launcher.setenv(\"XDG_ACTIVATION_TOKEN\", allowed, True)
+        launcher.spawnv([command, \"--new-window\", \"--working-directory\", folder])
+
+
+def folders_of(files):
+    folders = []
+    for file in files:
+        if file is None:
+            continue
+        place = file.get_location() if file.is_directory() else file.get_parent_location()
+        path = place.get_path() if place else None
+        if path and path not in folders:
+            folders.append(path)
+    return folders if len(folders) <= MOST else []
+
+
+def items(name, files):
+    folders = folders_of(files)
+    if not folders:
+        return []
+    item = Nautilus.MenuItem(name=name, label=\"Open With Boxxy Mini\")
+    item.connect(\"activate\", open_folders, folders)
+    return [item]
+
+
+class BoxxyMiniMenuProvider(GObject.GObject, Nautilus.MenuProvider):
+    def get_file_items(self, files):
+        return items(\"BoxxyMini::open_selected\", files)
+
+    def get_background_items(self, file):
+        return items(\"BoxxyMini::open_folder\", [file])
+"
+
+/// Adds or removes the entry. Separate instances leave the desktop alone and write to their own folder.
+priv fn sync_files_menu(place: bx.core.Place, on: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let data = place.config_dir.clone()
+    if place.config_dir == place.stable_dir {
+        let set = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? ""
+        let home = std.sys.Env.var_non_empty("HOME") ?? return
+        data = if set.starts_with("/") { set } else { std.path.join(home, ".local/share") }
+    }
+    let path = std.path.join(data, FILE_IN_DATA)
+    if on { put(path, EXTENSION) } else if (try std.sys.Fs.exists(path)).ok() == .Some(true) {
+        try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { path: at, kind } => say("cannot delete $at: $kind") }
+    }
+}

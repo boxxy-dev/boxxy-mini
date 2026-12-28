@@ -1,0 +1,255 @@
+/// Which name a tab shows, from what is known about its terminal.
+namespace bx.procs
+
+@derive(std.Default)
+pub struct Tab {
+    /// Chosen by the user.
+    pub custom: Option<str> = .None
+    pub folder: Option<str> = .None
+    /// Set by the program in the terminal.
+    pub title: Option<str> = .None
+    /// The program in the foreground.
+    pub program: Option<str> = .None
+    pub full_screen: bool = false
+}
+
+@derive(std.Eq, std.Show)
+pub struct Name {
+    pub title: str
+    pub tooltip: str
+    /// None while the shell waits for a command.
+    pub program: Option<str>
+    pub kind: Kind
+}
+
+/// What a title set by a program or a shell says.
+@derive(std.Default, std.Eq, std.Show)
+pub struct Said {
+    /// The computer, if it is not this one.
+    pub host: Option<str> = .None
+    pub program: Option<str> = .None
+    pub path: Option<str> = .None
+}
+
+priv const UNNAMED: str = "Terminal"
+/// Options of `ssh` that are followed by a value.
+priv const SSH_VALUES: str = " -p -i -l -F -o -J -L -R -D -W -b -c -E -m -O -Q -S -w "
+
+/// A name on the way. `beside` tells it apart from others with the same title.
+priv struct Draft { name: Name, beside: Option<str> = .None, is_custom: bool = false }
+
+/// Names all tabs of a window at once, because equal names get the folder added. Without `smart`
+/// they show the title that the program sets. `host` is the name of this computer.
+pub fn name_tabs(tabs: Vec<Tab>, smart: bool, home: str, host: str) -> Vec<Name> {
+    let drafts = [draft(t, smart, home, host) for t in tabs]
+    let out: Vec<Name> = []
+    for d in drafts {
+        let name = d.name.clone()
+        if smart && !d.is_custom && name.title != UNNAMED && d.beside is .Some(beside) {
+            let is_shared = false
+            for o in drafts { if !o.is_custom && o.name.title == d.name.title && o.beside != d.beside { is_shared = true } }
+            if is_shared && beside != name.title { name.title = "${name.title} · $beside" }
+        }
+        out.push(name)
+    }
+    out
+}
+
+priv fn draft(t: Tab, smart: bool, home: str, host: str) -> Draft {
+    let folder: Option<str> = .None
+    if filled(t.folder) is .Some(path) { folder = .Some(expand(path, home)) }
+    let title = filled(t.title)
+    let program: Option<str> = .None
+    if program_name(t.program ?? "") is .Some(name) { if !is_shell(name) && !is_prompt_helper(name) { program = .Some(name) } }
+    let said = read_title(title ?? "", host, is_ssh(program ?? ""))
+    let runs = either(program, said.program)
+    let kind: Kind = if said.host is .Some(_) { .Remote } else if runs is .Some(name) { kind_of(name, t.full_screen) } else { .Idle }
+    let name = Name { title: UNNAMED.clone(), tooltip: UNNAMED.clone(), program: runs.clone(), kind }
+
+    if filled(t.custom) is .Some(custom) {
+        name.tooltip = first(folder, first(if smart { title.clone() } else { .None }, custom))
+        name.title = custom.clone()
+        return Draft { name, is_custom: true }
+    }
+    if !smart {
+        name.title = first(folder, UNNAMED)
+        if title is .Some(own) && own != UNNAMED { name.title = own.clone() }
+        name.tooltip = first(folder, name.title)
+        return Draft { name }
+    }
+    if said.host is .Some(there) {
+        name.title = there.clone()
+        name.tooltip = there.clone()
+        if either(said.path, filled(t.folder)) is .Some(path) {
+            if folder_names(expand(path, home)) is .Some(names) { name.title = "$there · ${names.0}" }
+            name.tooltip = "$there:$path"
+        }
+        return Draft { name }
+    }
+    let path = folder.clone()
+    if path is .None && said.path is .Some(p) { path = .Some(expand(p, home)) }
+    let names = folder_names(path ?? "")
+    if runs is .Some(command) {
+        name.title = command.clone()
+        name.tooltip = first(path, first(title, command))
+        return Draft { name, beside: if names is .Some(n) { .Some(n.0.clone()) } else { .None } }
+    }
+    let .Some(found) = names else { return Draft { name } }
+    let (own, around) = found
+    name.tooltip = first(path, own)
+    name.title = own
+    Draft { name, beside: around }
+}
+
+/// Reads titles such as `me@server: ~/src`, `nvim ~/notes`, `ssh server` and `a.txt (~/src) - VIM`.
+/// With `is_remote`, a computer in it is another one whatever its name.
+pub fn read_title(title: str, host: str, is_remote: bool) -> Said {
+    let s = title.trim()
+    if says_nothing(s) { return Said {} }
+    s = without_shell(s)
+    if s.is_empty() || is_shell(s) { return Said {} }
+    let said = Said {}
+    let is_ssh = is_remote
+    if s.starts_with("[ssh]") || s.starts_with("[SSH]") {
+        is_ssh = true
+        s = s[5..].trim()
+    }
+    if split_host(s) is .Some(parts) {
+        if is_ssh || !is_this_host(parts.0, host) { said.host = .Some(parts.0) }
+        s = parts.1
+    }
+    if s.is_empty() || is_shell(s) { return said }
+    if is_path(s) { return Said { path: .Some(s), ..said } }
+    for editor in [(" - NVIM", "nvim"), (" - VIM", "vim")] {
+        if !s.ends_with(editor.0) { continue }
+        let head = s[..s.len() - editor.0.len()].trim()
+        said.program = .Some(editor.1.clone())
+        if last_index(head, "(") is .Some(open) && cut(head[open + 1..], ")") is .Some(inside) {
+            if is_path(inside.0) { said.path = .Some(inside.0) }
+        }
+        return said
+    }
+    for sep in [" - ", " — ", " – ", ": "] {
+        let .Some(sides) = cut(s, sep) else { continue }
+        if is_path(sides.1) { return with_command(said, sides.0, .Some(sides.1)) }
+        if is_path(sides.0) { return with_command(said, sides.1, .Some(sides.0)) }
+    }
+    for mark in [" ~/", " /"] {
+        let at = s.find(mark) ?? continue
+        let command = s[..at].trim()
+        if !command.is_empty() { return with_command(said, command, .Some(s[at + 1..].trim())) }
+    }
+    if s.ends_with(" ~") { return with_command(said, s[..s.len() - 2].trim(), .Some("~")) }
+    with_command(said, s, .None)
+}
+
+priv fn says_nothing(s: str) -> bool { s.is_empty() || std.text.lower(s) == "terminal" || is_shell(s) }
+
+/// Drops the shell from `~/src - fish` and `fish: ~/src`.
+priv fn without_shell(s: str) -> str {
+    for sep in [" - ", " — ", " – ", " | "] {
+        let at = last_index(s, sep) ?? continue
+        if is_shell(s[at + sep.len()..].trim()) { return start_without_shell(s[..at].trim()) }
+    }
+    start_without_shell(s)
+}
+
+priv fn start_without_shell(s: str) -> str {
+    for sep in [": ", " - ", " — ", " – "] { if cut(s, sep) is .Some(sides) { if is_shell(sides.0) { return sides.1 } } }
+    if cut(s, " ") is .Some(sides) { if is_shell(sides.0) && is_path(sides.1) { return sides.1 } }
+    s.clone()
+}
+
+/// `user@host:path`, or `host:path`.
+priv fn split_host(s: str) -> Option<(str, str)> {
+    let (left, right) = cut(s, ":")?
+    if left.is_empty() || left.contains(" ") || left.contains("/") { return .None }
+    if last_index(left, "@") is .Some(at) {
+        let host = left[at + 1..].clone()
+        return if at > 0 && is_host_name(host) { .Some((host, right)) } else { .None }
+    }
+    if is_host_name(left) && !is_shell(left) && is_path(right) { .Some((left, right)) } else { .None }
+}
+
+priv fn with_command(said: Said, command: str, path: Option<str>) -> Said {
+    let (host, program) = read_command(words(command))
+    Said { host: either(said.host, host), program, path: path.clone() }
+}
+
+/// The computer that a command connects to, or else its program.
+priv fn read_command(all: Vec<str>) -> (Option<str>, Option<str>) {
+    if all.is_empty() { return (.None, .None) }
+    let .Some(name) = program_name(all[0]) else { return (.None, .None) }
+    if name == "sudo" || name == "doas" || name == "env" {
+        for i in 1..all.len() { if !all[i].starts_with("-") && !all[i].contains("=") { return read_command(all.slice(i, all.len())) } }
+    }
+    if is_ssh(name) {
+        if ssh_host(all) is .Some(host) { return (.Some(host), .None) }
+        return (.None, .Some(name))
+    }
+    (.None, if is_shell(name) || is_prompt_helper(name) { .None } else { .Some(name) })
+}
+
+priv fn ssh_host(all: Vec<str>) -> Option<str> {
+    let i: u64 = 1
+    while i < all.len() {
+        if all[i].starts_with("-") {
+            i += if SSH_VALUES.contains(" ${all[i]} ") { 2 } else { 1 }
+            continue
+        }
+        let target = all[i].clone()
+        if last_index(target, "@") is .Some(at) { target = target[at + 1..].clone() }
+        let host = target.split(":")[0].clone()
+        if is_host_name(host) { return .Some(host) }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_host_name(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = std.text.ascii_lower(s.byte(i))
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '_') { return false }
+    }
+    !s.is_empty()
+}
+
+priv fn is_this_host(name: str, host: str) -> bool {
+    let n = std.text.lower(name)
+    if n == "localhost" || n == "localhost.localdomain" || n == "127.0.0.1" || n == "::1" { return true }
+    let own = std.text.lower(host.trim())
+    !own.is_empty() && n.split(".")[0] == own.split(".")[0]
+}
+
+priv fn is_path(s: str) -> bool { s == "~" || s.starts_with("~/") || s.starts_with("/") }
+
+priv fn expand(path: str, home: str) -> str {
+    let base = home.trim()
+    while base.ends_with("/") { base = base[..base.len() - 1].clone() }
+    if base.is_empty() || (path != "~" && !path.starts_with("~/")) { path.clone() } else { "$base${path[1..]}" }
+}
+
+/// The name of a folder, and of the one around it.
+priv fn folder_names(path: str) -> Option<(str, Option<str>)> {
+    if path.is_empty() { return .None }
+    if path == "~" { return .Some(("~", .None)) }
+    let parts = [p.clone() for p in path.split("/") if !p.is_empty()]
+    let n = parts.len()
+    if n == 0 { return .Some(("/", .None)) }
+    .Some((parts[n - 1].clone(), if n > 1 && parts[n - 2] != "~" { .Some(parts[n - 2].clone()) } else { .None }))
+}
+
+priv fn either(a: Option<str>, b: Option<str>) -> Option<str> { if a is .Some(_) { a.clone() } else { b.clone() } }
+
+priv fn first(a: Option<str>, b: str) -> str { if a is .Some(text) { text.clone() } else { b.clone() } }
+
+priv fn filled(text: Option<str>) -> Option<str> {
+    let s = (text ?? "").trim()
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+/// Both sides of the first `sep`.
+priv fn cut(s: str, sep: str) -> Option<(str, str)> {
+    let at = s.find(sep) ?? return .None
+    .Some((s[..at].trim(), s[at + sep.len()..].trim()))
+}

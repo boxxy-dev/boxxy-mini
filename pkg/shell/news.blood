@@ -1,0 +1,53 @@
+/// Messages from programs in the terminals (`OSC 9`, `99` and `777`) that the user would miss.
+namespace bx.shell
+
+/// How many were told lately, so that a program can't bury the desktop in them.
+@derive(Copy)
+struct News { since: u64 = 0, count: u32 = 0 }
+
+priv const MOST_NEWS: u32 = 5
+priv const NEWS_TIME: u64 = 10_000_000_000
+priv const TITLE_LENGTH: u64 = 120
+priv const TEXT_LENGTH: u64 = 500
+
+/// Whether the user looks at this pane now.
+priv fn Frame.is_seen<E>(f: Frame<E>, pane: u64) -> bool { f.focused && !f.overview.open && f.panes_in(.Tab(f.tabs.active_id() ?? 0)).contains(pane) }
+
+/// Asks the app to pass on a message, unless the user sees the pane anyway.
+fn Frame.report<E>(mut f: Frame<E>, pane: u64, title: str, text: str) {
+    if f.is_seen(pane) { return }
+    let head = tidy(title, TITLE_LENGTH)
+    let body = tidy(text, TEXT_LENGTH)
+    if head.is_empty() && body.is_empty() { return }
+    if f.news.count == 0 || f.now >= f.news.since + NEWS_TIME { f.news = News { since: f.now } }
+    if f.news.count >= MOST_NEWS { return }
+    f.news.count += 1
+    if head.is_empty() && f.tabs.tab_with(pane) is .Some(at) { head = f.names()[at].title.clone() }
+    f.asks.push(.Notify { pane, title: head, text: body })
+}
+
+/// Text from a program, without what could do anything but show.
+priv fn tidy(text: str, most: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n >= most {
+            out.push("…")
+            break
+        }
+        n += 1
+        out.push(if c < 32 || (c >= 127 && c < 160) { " " } else { std.text.from_scalar(c) })
+    }
+    out.trim()
+}
+
+/// Shows the tab with this pane, such as after a click on its message. False if it is gone.
+pub fn Frame.show_pane<E>(mut f: Frame<E>, pane: u64) -> bool {
+    let .Some(at) = f.tabs.tab_with(pane) else { return false }
+    if f.overview.open { f.close_overview() }
+    let _ = f.tabs.select(at)
+    let _ = f.tabs.items[at].panes.focus(pane)
+    f.arrange()
+    f.reveal()
+    true
+}

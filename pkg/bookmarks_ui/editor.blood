@@ -1,0 +1,108 @@
+/// The editor for a bookmark: its name, its script, and the variables that the script asks for.
+namespace bx.bookmarks_ui
+
+struct Editor {
+    open: bool = false
+    /// None for a new bookmark.
+    id: Option<str> = .None
+    filename: str = ""
+    name: bx.kit.Input = bx.kit.Input {}
+    code: bx.kit.Code = bx.kit.Code.of("")
+    /// Both as they are saved.
+    old_name: str = ""
+    old_script: str = ""
+    language: bx.bookmarks.Language = .Bash
+    variables: Vec<str> = []
+    /// Whether the name gets the keyboard first, or else the script.
+    starts_at_name: bool = true
+    /// Whether to throw the changes away is asked.
+    asking: bool = false
+    /// Why it could not be saved.
+    error: Option<str> = .None
+    /// How much larger the text is than in the terminal, in points.
+    zoom: i32 = 0
+}
+
+pub enum EditorEvent {
+    Name(bx.kit.FieldEvent)
+    Script(bx.kit.CodeEvent)
+    /// Puts a variable at the caret. The script has this id.
+    Insert(ui.Id)
+    /// Asks first when there are changes.
+    Close
+    Keep
+    Discard
+    Save
+    /// None for the usual size.
+    Zoom(Option<i32>)
+}
+
+priv const VARIABLE: str = "{{{variable}}}"
+priv const MOST_ZOOM: i32 = 60
+
+fn Editor.of(item: Option<bx.bookmarks.Bookmark>) -> Editor {
+    let e = Editor { open: true }
+    if item is .Some(i) {
+        e.id = .Some(i.id.clone())
+        e.filename = i.filename.clone()
+        e.name = bx.kit.Input.of(i.name)
+        e.code = bx.kit.Code.of(i.script ?? "")
+        e.old_name = i.name.clone()
+        e.starts_at_name = i.name.trim().is_empty()
+    }
+    e.old_script = e.code.text()
+    e.refresh()
+    e
+}
+
+fn Editor.refresh(mut e: Editor) {
+    let script = e.code.text()
+    e.language = bx.bookmarks.detect(bx.bookmarks.keep_extension(e.name.text.value, e.filename), script)
+    e.variables = bx.bookmarks.names(script)
+}
+
+fn Editor.is_changed(e: Editor) -> bool { e.name.text.value != e.old_name || e.code.text() != e.old_script }
+
+fn Editor.can_save(e: Editor) -> bool { !e.name.text.value.trim().is_empty() }
+
+fn Bookmarks.on_editor<Msg>(mut b: Bookmarks, move event: EditorEvent, mut cmds: ui.Cmds<Msg>) -> bool {
+    match move event {
+        .Name(change) => {
+            let before = b.editor.name.text.value.clone()
+            b.editor.name.update(move change, mut cmds)
+            if b.editor.name.text.value != before {
+                b.editor.error = .None
+                b.editor.refresh()
+            }
+        }
+        .Script(change) => if b.editor.code.update(move change, mut cmds) {
+            b.editor.error = .None
+            b.editor.refresh()
+        }
+        .Insert(field) => {
+            let (from, _) = b.editor.code.range()
+            b.editor.code.insert(VARIABLE)
+            // The name is selected, so that typing replaces it.
+            b.editor.code.select(bx.kit.Spot { line: from.line, at: from.at + 3 }, bx.kit.Spot { line: from.line, at: from.at + VARIABLE.len() - 3 })
+            b.editor.refresh()
+            cmds.focus(field)
+        }
+        .Close => if b.editor.is_changed() { b.editor.asking = true } else { b.editor.open = false }
+        .Keep => b.editor.asking = false
+        .Discard => {
+            b.editor.asking = false
+            b.editor.open = false
+        }
+        .Save => if b.editor.can_save() { b.asks.push(.Save { id: b.editor.id.clone(), name: b.editor.name.text.value.trim().clone(), script: b.editor.code.text() }) }
+        .Zoom(by) => b.editor.zoom = if by is .Some(n) { std.num.clamp<i32>(b.editor.zoom + n, 0 - MOST_ZOOM, MOST_ZOOM) } else { 0 }
+    }
+    false
+}
+
+/// Copies and pastes for the script. Returns whether that changed anything. Call it after each turn of
+/// the window's loop.
+pub fn Bookmarks.work(mut b: Bookmarks, mut w: ui.Window) -> bool needs { ui.WindowHost } {
+    if !b.editor.open || !b.editor.code.work(mut w) { return false }
+    b.editor.refresh()
+    true
+}

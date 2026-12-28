@@ -1,0 +1,147 @@
+/// What every widget is drawn with, and the small steps they share: colors, text, icons, shadows
+/// and surfaces.
+namespace bx.kit
+
+/// The font slots of the window, see `ui.app.Runner.font`.
+@derive(Copy, std.Eq, std.Show)
+pub struct Fonts { pub regular: u8 = ui.FACE_REGULAR, pub bold: u8 = ui.FACE_BOLD, pub mono: u8 = ui.FACE_MONO }
+
+pub struct Kit {
+    pub tokens: bx.theme.Tokens
+    pub fonts: Fonts = Fonts {}
+    /// Needs the icons of `wants` and those that the app hands to widgets.
+    pub icons: bx.icons.Sheet = bx.icons.Sheet.new()
+    /// How much larger than usual the user wants text.
+    pub zoom: f32 = 1.0
+}
+
+/// How much of a control shows while it can't be used.
+priv const DISABLED: f32 = 0.48
+priv const LINE_HEIGHT: f32 = 1.25
+/// The renderer spreads a shadow twice as far as its blur.
+priv const BLUR: f32 = 0.5
+
+/// A filled part without content, such as a line.
+fn bar<Msg>(mut v: ui.View<Msg>, key: str, w: ui.Sizing, h: ui.Sizing, color: bx.theme.Color) {
+    v.rect(key, ui.Box { w, h, style: v.style(ui.Style { bg: .Some(paint(color)) }) })
+}
+
+/// The icons that widgets bring along themselves.
+pub fn wants() -> Vec<bx.icons.Want> {
+    [
+        bx.icons.Want { icon: .ObjectSelect, size: CHECK }
+        bx.icons.Want { icon: .Down, size: CHEVRON }
+        bx.icons.Want { icon: .Up, size: CHEVRON }
+        bx.icons.Want { icon: .EditFind, size: 16.0 }
+        bx.icons.Want { icon: .DocumentEdit, size: 14.0 }
+        bx.icons.Want { icon: .UserTrash, size: 14.0 }
+        bx.icons.Want { icon: .WindowClose, size: 14.0 }
+        bx.icons.Want { icon: .EntryClear, size: CLEAR_ICON }
+        bx.icons.Want { icon: .EditFind, size: SEARCH_ICON }
+        bx.icons.Want { icon: .Minus, size: PRESS_ICON }
+        bx.icons.Want { icon: .Plus, size: PRESS_ICON }
+        bx.icons.Want { icon: .DialogWarning, size: 16.0 }
+    ]
+}
+
+pub fn paint(c: bx.theme.Color) -> ui.Color { ui.Color { r: c.r, g: c.g, b: c.b, a: c.a } }
+
+fn faded(c: bx.theme.Color, by: f32) -> bx.theme.Color { c.alpha(c.a * by) }
+
+pub fn Kit.font(k: Kit, t: bx.theme.Text, align: ui.TextAlign = .Left) -> ui.Font {
+    let face = if t.weight >= 600 { k.fonts.bold } else { k.fonts.regular }
+    ui.Font { line_height: k.line_of(t), trim_line_height: false, ..ui.Font.aligned(t.size * k.zoom, face, align) }
+}
+
+/// A Fontconfig pattern for a family, whose name may hold signs that mean something in one, for a font slot.
+/// `other` takes its place where it is missing.
+pub fn font_pattern(family: str, style: str, other: str = "") -> str {
+    let out = ""
+    for c in std.text.chars(family) {
+        let sign = std.text.from_scalar(c)
+        if sign == "-" || sign == ":" || sign == "\\" { out.push("\\") }
+        out.push(sign)
+    }
+    if !other.is_empty() { out.push(",$other") }
+    "${out}:$style"
+}
+
+pub fn Kit.mono(k: Kit, t: bx.theme.Text) -> ui.Font { ui.Font { face: k.fonts.mono, ..k.font(t) } }
+
+/// The height of one line.
+pub fn Kit.line_of(k: Kit, t: bx.theme.Text) -> f32 { t.size * k.zoom * LINE_HEIGHT }
+
+/// Text that wraps where its container ends.
+pub fn Kit.text<Msg>(k: Kit, mut v: ui.View<Msg>, key: str, text: str, t: bx.theme.Text, color: bx.theme.Color, align: ui.TextAlign = .Left) {
+    let style = v.style(ui.Style { color: .Some(paint(color)), font: k.font(t, align) })
+    if align is .Left { v.text(key, text, style) } else { v.text_box(key, text, .Fill, .Hug, style) }
+}
+
+/// One line that fills its container and ends in an ellipsis when it is too long.
+pub fn Kit.line<Msg>(k: Kit, mut v: ui.View<Msg>, key: str, text: str, t: bx.theme.Text, color: bx.theme.Color, align: ui.TextAlign = .Left) {
+    let style = v.style(ui.Style { color: .Some(paint(color)), font: k.font(t, align) })
+    v.text_box(key, text, .Fill, .Fixed(k.line_of(t)), style)
+}
+
+pub fn Kit.icon<Msg>(k: Kit, mut v: ui.View<Msg>, key: str, want: bx.icons.Want, color: bx.theme.Color) {
+    k.icon_styled(mut v, key, want, ui.Style { color: .Some(paint(color)) })
+}
+
+/// The same with a style, for icons that change their color with what they are in.
+pub fn Kit.icon_styled<Msg>(k: Kit, mut v: ui.View<Msg>, key: str, want: bx.icons.Want, style: ui.Style) {
+    let size = ui.Size { w: want.size, h: want.size }
+    match k.icons.find(want) {
+        .Some(p) => if p.tinted { v.image_inked(key, size, p.image, v.style(style)) } else { v.image(key, size, p.image) }
+        .None => v.spacer(key, .Fixed(size.w), .Fixed(size.h))
+    }
+}
+
+/// `style` with a shadow of the theme. A pressed control moves `press` closer to a hard one.
+pub fn shaded(style: ui.Style, s: bx.theme.Shadow, press: f32 = 0.0) -> ui.Style {
+    if s.color.a <= 0.0 { return style }
+    if s.blur <= 0.0 { return ui.Style { offset_shadow: .Some(ui.OffsetShadow { dx: s.x, dy: s.y, color: paint(s.color), press }), ..style } }
+    ui.Style { shadow_blur: s.blur * BLUR, shadow_dy: s.y, shadow_alpha: s.color.a, ..style }
+}
+
+pub fn edged(style: ui.Style, width: f32, edge: bx.theme.Edge) -> ui.Style {
+    ui.Style {
+        border_w: width, border: .Some(paint(edge.top))
+        border_end: if edge.top == edge.bottom { .None } else { .Some(paint(edge.bottom)) }
+        ..style
+    }
+}
+
+/// How a part of the window looks. Use it for its container.
+pub fn Kit.surface(k: Kit, which: bx.theme.Surface, radius: f32 = 0.0) -> ui.Style {
+    let look = k.tokens.surface(which)
+    let style = ui.Style { bg: .Some(paint(look.fill)), radius }
+    if look.outline is .Some(o) { style = edged(style, o.width, o.edge) }
+    if look.shadow is .Some(s) { style = shaded(style, s) }
+    if look.blur is .Some(b) {
+        style.overlay = true
+        style.frost = 1.0
+        style.frost_saturation = .Some(b.saturation)
+    }
+    style
+}
+
+/// The width of the outline of a surface, which its content has to stay clear of.
+pub fn Kit.outline_of(k: Kit, which: bx.theme.Surface) -> f32 {
+    match k.tokens.surface(which).outline { .Some(o) => o.width, .None => 0.0 }
+}
+
+/// The scroll bar of a `v.scroll` container.
+pub fn Kit.scroll_bar(k: Kit) -> ui.ScrollBar {
+    let s = k.tokens.scroll
+    ui.ScrollBar {
+        thumb: paint(s.thumb), thumb_hover: paint(s.thumb_hover), track_hover: paint(s.track_hover)
+        width: s.width, width_hover: s.width_hover, radius: s.radius
+    }
+}
+
+/// A container that scrolls when its content is higher than `most`.
+@inline
+pub fn Kit.scroll<Msg>(k: Kit, mut v: ui.View<Msg>, key: str, b: ui.Box, body: |mut ui.View<Msg>| -> ()) {
+    let style = v.style(ui.Style { scroll_bar: .Some(k.scroll_bar()), ..v.lookup_style(b.style) })
+    v.scroll(key, ui.Box { style, ..b }) { mut v => body(mut v) }
+}

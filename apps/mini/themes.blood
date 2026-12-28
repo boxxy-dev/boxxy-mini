@@ -1,0 +1,116 @@
+/// The folder with the user's own themes.
+namespace bx.mini
+
+priv const THEMES: str = "themes"
+/// No theme file is larger.
+priv const MAX_THEME: u64 = 262_144
+
+priv const GUIDE: str = "# Themes for Boxxy Mini
+
+Put a theme into this folder, and it shows in Preferences > Themes the next time you come back to the window. Themes for Boxxy work here too.
+
+A theme is a folder with a name such as `my-theme`:
+
+```text
+my-theme/
+  manifest.toml   its version, authors and license
+  THEME.toml      its name, mode and colors
+  custom.toml     your own changes to it, if you like
+```
+
+A single file, `my-theme.toml`, with `[meta]` and `[colors]` works too.
+
+## manifest.toml
+
+```toml
+schema_version = 2
+
+[package]
+version = \"1.0.0\"
+authors = [\"your-name\"]
+description = \"Soft pastels in baby pink, sky blue and lemon.\"
+license = \"MIT\"
+
+[pairing]
+partner_theme = \"cotton-night\"  # the same theme in the other mode, for Follow System
+```
+
+## THEME.toml
+
+```toml
+name = \"Cotton Candy\"
+mode = \"light\"        # or \"dark\"
+style = \"tactile\"     # or \"soft\" or \"glass\"
+
+[colors]
+# These five are needed.
+window_bg = \"#fff5f8\"
+window_fg = \"#1e1b24\"
+accent    = \"#ff7eb6\"  # what is selected, switched on or most important
+secondary = \"#7cc6fe\"  # tags and titles of messages
+highlight = \"#ffe066\"  # what wants attention
+
+# The others follow from them if they are left out.
+sidebar_bg   = \"#fce8ef\"
+card_bg      = \"#ffffff\"
+headerbar_bg = \"#fce8ef\"
+popover_bg   = \"#fce8ef\"
+ink_border   = \"#1e1b24\"
+shadow       = \"#1e1b24\"
+
+[status]
+danger  = \"#e01b24\"
+warning = \"#e5a50a\"
+success = \"#2ec27e\"
+```
+"
+
+priv fn themes_dir(dir: str) -> str { std.path.join(dir, THEMES) }
+
+/// Creates the folder with a text that explains it. It is written again when a new version has another.
+priv fn write_themes_guide(dir: str) needs { std.sys.Fs, std.sys.Stdio } { put(std.path.join(themes_dir(dir), "README.md"), GUIDE) }
+
+/// Writes a file of the program's own if it has other text, together with its folder.
+priv fn put(path: str, text: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if (try std.sys.Fs.read_text(path)).ok() == .Some(text.clone()) { return }
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        bx.core.save(path, std.bytes.of_str(text))?
+    } catch { std.sys.IoError { path: at, kind } => say("cannot write $at: $kind") }
+}
+
+priv fn kind_of(kind: std.sys.FileKind) -> bx.theme.Kind { match kind { .File => .File, .Dir => .Folder, .Symlink => .Link, .Other => .Other } }
+
+/// The text of a theme file, unless it is something else or too large.
+priv fn theme_text(path: str, kind: bx.theme.Kind) -> Option<str> needs { std.sys.Fs } {
+    if kind != .File || !std.text.lower(path).ends_with(".toml") { return .None }
+    let found = (try std.sys.Fs.lstat(path)).ok()?
+    if found.len > MAX_THEME { return .None }
+    (try std.sys.Fs.read_text(path)).ok()
+}
+
+priv fn theme_entries(dir: str) -> Vec<bx.theme.Entry> needs { std.sys.Fs } {
+    let all = (try std.sys.Fs.list(themes_dir(dir))).ok() ?? []
+    let out: Vec<bx.theme.Entry> = []
+    for e in all {
+        let path = std.path.join(themes_dir(dir), e.name)
+        let kind = kind_of(e.kind)
+        let files: Vec<bx.theme.File> = []
+        if kind == .Folder {
+            for f in (try std.sys.Fs.list(path)).ok() ?? [] { files.push(bx.theme.File { name: f.name.clone(), kind: kind_of(f.kind), text: theme_text(std.path.join(path, f.name), kind_of(f.kind)) }) }
+        }
+        out.push(bx.theme.Entry { name: e.name.clone(), kind, text: theme_text(path, kind), files })
+    }
+    out
+}
+
+fn read_themes(dir: str) -> Vec<bx.theme.Theme> needs { std.sys.Fs } { bx.theme.installed(theme_entries(dir)) }
+
+/// Deletes what a theme is made of. A link goes, but not what it leads to.
+fn remove_theme(dir: str, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = theme_entries(dir)
+    for name in bx.theme.entries_of(id, entries) {
+        let path = std.path.join(themes_dir(dir), name)
+        if std.sys.Fs.lstat(path)?.kind == .Dir { std.sys.Fs.remove_tree(path)? } else { std.sys.Fs.remove(path)? }
+    }
+}

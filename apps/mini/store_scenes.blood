@@ -1,0 +1,82 @@
+/// The prepared screens of the store.
+namespace bx.mini
+
+priv fn store_theme(id: str, name: str, about: str, author: str, dark: bool, colors: [u32; 5], tags: [str], partner: Option<str>, palette: str) -> bx.store.Item {
+    let c = [bx.theme.Rgb.from_u32(n) for n in colors]
+    let base = if dark { bx.theme.boxxy_dark() } else { bx.theme.boxxy_light() }
+    base.colors.window = c[0]
+    base.colors.sidebar = c[1]
+    base.colors.header = c[1]
+    base.colors.popover = c[1]
+    base.colors.accent = c[2]
+    base.colors.secondary = c[3]
+    base.colors.highlight = c[4]
+    bx.store.Item {
+        theme: bx.theme.Theme {
+            id: id.clone(), name: name.clone(), description: about.clone(), author: author.clone(), dark, version: .Some("1.1.0"), license: .Some("MIT")
+            tags: [t.clone() for t in tags], partner: partner.clone(), palette: if palette.is_empty() { .None } else { .Some(palette.clone()) }, ..base
+        }
+        sum: "c0ffee$id", size: 12_400, news: if id == "slate-ocean" { "Refined accent contrast" } else { "" }
+    }
+}
+
+priv fn sample_stock() -> bx.store_ui.Stock {
+    bx.store_ui.Stock {
+        items: [
+            store_theme("bauhaus", "Bauhaus", "Primary colors on warm paper, like a poster.", "Boxxy Community", false, [0xf7f3e8, 0xede6d3, 0xe63946, 0x1d4ed8, 0xf4b400], ["poster", "light"], .None, "Bauhaus Light")
+            store_theme("cotton-candy", "Cotton Candy", "Soft pastels in baby pink, sky blue and lemon.", "mii", false, [0xfff5f8, 0xfce8ef, 0xff7eb6, 0x7cc6fe, 0xffe066], ["pastel", "pink", "light", "cute"], .Some("cotton-night"), "Catppuccin Latte")
+            store_theme("cotton-night", "Cotton Night", "Cotton Candy after sunset.", "mii", true, [0x241c2c, 0x1c1523, 0xff7eb6, 0x7cc6fe, 0xffe066], ["pastel", "dark"], .Some("cotton-candy"), "Catppuccin Mocha")
+            store_theme("slate-ocean", "Slate Ocean", "Deep slate surfaces with an ocean blue accent.", "Boxxy Community", true, [0x1b2028, 0x151920, 0x38bdf8, 0xa78bfa, 0xfbbf24], ["slate", "ocean", "dark"], .None, "Catppuccin Mocha")
+        ]
+        states: [
+            .Missing, .Installed { local: "cotton-candy", version: "1.1.0", edited: false }
+            .Outdated { local: "cotton-night", version: "1.0.0", edited: true, colors: true, rest: true }
+            .Outdated { local: "slate-ocean", version: "1.0.0", edited: false, colors: true, rest: false }
+        ]
+        used: ["cotton-candy"], palette: "Catppuccin Mocha"
+    }
+}
+
+/// False if `p` is no part of the store.
+fn show_store_part(mut f: bx.shell.Frame<Features>, p: Part) -> bool {
+    let tab: bx.store_ui.Tab = match p {
+        .Store | .StoreInstalled | .StoreUpdate | .StoreRemove | .StoreOffline | .StoreNone | .StoreFailed | .StoreLoading => .Themes
+        .StoreUpdates | .StoreOverwrite | .StoreProgress | .StoreCurrent => .Updates
+        .StoreToast => {
+            f.toasts.push(bx.shell.Message { text: "2 asset updates available", key: "asset-updates", action: "Review" })
+            return true
+        }
+        _ => return false
+    }
+    let stock = sample_stock()
+    match p {
+        .StoreOffline => stock.notice = "Offline — showing the themes as they were last time."
+        .StoreFailed => stock = bx.store_ui.Stock { load: .Failed("The store did not answer") }
+        .StoreLoading => stock = bx.store_ui.Stock { load: .Loading }
+        .StoreCurrent => for i in 0..stock.states.len() { stock.states[i] = .Missing }
+        .StoreProgress => {
+            stock.states[0] = .Outdated { local: "bauhaus", version: "1.0.1", edited: false, colors: false, rest: true }
+            stock.jobs = [
+                bx.store_ui.Progress { slug: "bauhaus", from: "1.0.1", stage: .Done }
+                bx.store_ui.Progress { slug: "cotton-night", from: "1.0.0", stage: .Failed("The program curl is not installed") }
+                bx.store_ui.Progress { slug: "slate-ocean", from: "1.0.0", stage: .Running }
+            ]
+        }
+        _ => {}
+    }
+    f.ext.store.set_stock(stock)
+    f.ext.store.show(tab)
+    let cmds = ui.Cmds.new<()>()
+    match p {
+        .StoreInstalled => { let _ = f.ext.store.update(.Select("cotton-candy"), mut cmds) }
+        .StoreUpdate => { let _ = f.ext.store.update(.Select("slate-ocean"), mut cmds) }
+        .StoreRemove => {
+            let _ = f.ext.store.update(.Select("cotton-candy"), mut cmds)
+            let _ = f.ext.store.update(.AskRemove("cotton-candy"), mut cmds)
+        }
+        .StoreNone => f.ext.store.set_search("zzz")
+        .StoreOverwrite => { let _ = f.ext.store.update(.Install { slug: "cotton-night", apply: false }, mut cmds) }
+        _ => {}
+    }
+    true
+}

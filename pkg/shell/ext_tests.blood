@@ -1,0 +1,160 @@
+/// Who has the keyboard when an extension adds pages and popups.
+namespace bx.shell
+
+priv enum Typed { Page(bx.kit.FieldEvent), Over(bx.kit.FieldEvent), Leave, Close }
+
+/// A page and a popup with a text field each.
+priv struct Fields { page: bx.kit.Input = bx.kit.Input {}, popup: bx.kit.Input = bx.kit.Input {}, wanted: bool = false, open: bool = false }
+
+priv fn popup_field(scope: ui.Id) -> ui.Id { scope.child("popup").child("name").child("field").child("text") }
+
+impl bx.ext.Extension<Typed> for Fields {
+    fn pages(_e: Self) -> Vec<bx.ext.Page> { [bx.ext.Page { id: "one", title: "One", icon: .Settings }, bx.ext.Page { id: "two", title: "Two", icon: .Settings }] }
+
+    fn draw_page(e: Self, k: bx.kit.Kit, id: str, _width: f32, mut v: ui.View<Typed>) {
+        if id == "two" { k.search_field(mut v, "find", bx.kit.SearchField { hint: "", below: k.tokens.sidebar }, e.page, .Leave, |move m| .Page(move m)) }
+    }
+
+    fn page_keys(e: Self, id: str, scope: ui.Id) -> Option<ui.Id> { if id == "two" && (e.wanted || e.page.focused) { .Some(bx.kit.search_id(scope, "find")) } else { .None } }
+
+    fn draw_layer(_e: Self, _k: bx.kit.Kit, _pane: u64, mut _v: ui.View<Typed>) {}
+
+    fn draw_over(e: Self, k: bx.kit.Kit, mut v: ui.View<Typed>) {
+        if e.open { k.popup(mut v, "popup", bx.kit.Popup { at: ui.Float { dx: 200.0, dy: 200.0 }, width: .Fixed(300.0) }, .Close) { mut v =>
+            k.search_field(mut v, "name", bx.kit.SearchField { hint: "", below: k.tokens.popover }, e.popup, .Close, |move m| .Over(move m))
+        } }
+    }
+
+    fn over(e: Self, scope: ui.Id) -> Option<ui.Id> { if e.open { .Some(popup_field(scope)) } else { .None } }
+
+    fn wants(_e: Self) -> Vec<bx.icons.Want> { [] }
+
+    fn run(mut e: Self, a: bx.keys.Action, _keymap: bx.keys.Keymap) -> bool {
+        if a != .CommandPalette { return false }
+        e.open = true
+        true
+    }
+
+    fn update(mut e: Self, move msg: Typed, mut cmds: ui.Cmds<Typed>) -> bool {
+        match move msg {
+            .Page(m) => {
+                e.wanted = false
+                e.page.update(move m, mut cmds)
+                false
+            }
+            .Over(m) => {
+                e.popup.update(move m, mut cmds)
+                false
+            }
+            .Leave => {
+                e.wanted = false
+                e.page.focused = false
+                true
+            }
+            .Close => {
+                e.open = false
+                e.popup.focused = false
+                true
+            }
+        }
+    }
+}
+
+priv struct ExtRig { w: ui.Scene<Event<Typed>>, f: Frame<Fields>, shell: ui.FakeShell }
+
+priv fn show_ext(f: Frame<Fields>, mut v: ui.View<Event<Typed>>) { v.stack("root", ui.Box { h: .Fill }) { mut v =>
+    f.view(mut v)
+    v.key(.F { n: 24 }, ui.Mods {}, .Wake)
+} }
+
+priv fn hear_ext(mut f: Frame<Fields>, move e: Event<Typed>, move cmds: ui.Cmds<Event<Typed>>) -> ui.Cmds<Event<Typed>> {
+    f.update(move e, ui.key("root"), mut cmds)
+    cmds
+}
+
+priv fn ExtRig.new() -> ExtRig {
+    let f = Frame.new<Fields>(bx.kit.Kit { tokens: bx.theme.boxxy_dark().tokens() }, Fields {}, Start {
+        settings: bx.settings.Settings {}, keymap: bx.keys.keymap(bx.keys.actions(), []), home: "/home/me"
+    })
+    let _ = f.open_tab()
+    f.width = 1200.0
+    f.height = 800.0
+    f.focused = true
+    let r = ExtRig { w: ui.Scene.open<Event<Typed>>(1024, 1200.0, 800.0), f: move f, shell: ui.FakeShell {} }
+    r.wake()
+    r.wait()
+    r
+}
+
+priv fn ExtRig.step(mut r: ExtRig, input: ui.Input) {
+    r.w.invalidate()
+    let _ = r.w.step_with(r.f, mut r.shell, ui.OutlineText {}, show_ext)
+    r.w.input_with(mut r.f, input, show_ext, hear_ext)
+    let _ = r.w.step_with(r.f, mut r.shell, ui.OutlineText {}, show_ext)
+}
+
+/// Any event moves the keyboard to where it belongs.
+priv fn ExtRig.wake(mut r: ExtRig) { r.step(.Key { key: .F { n: 24 }, mods: ui.Mods {} }) }
+
+/// Lets time pass, and wakes the window when it asked for that.
+priv fn ExtRig.wait(mut r: ExtRig) {
+    for _ in 0..30 {
+        r.f.tick(r.f.now + 16_666_667)
+        r.step(.Tick { now_ns: r.f.now })
+        if r.f.next_wake() is .Some(at) && at <= r.f.now { r.wake() }
+    }
+}
+
+priv fn ExtRig.send(mut r: ExtRig, move m: Typed) {
+    let cmds = ui.Cmds.new<Event<Typed>>()
+    r.f.update(.Ext(move m), ui.key("root"), mut cmds)
+    // The scene can't take these, so the window has to say it again.
+    r.f.told = .Nothing
+    r.wake()
+    r.wait()
+}
+
+/// Who has the keyboard: the page, the popup and the terminal.
+priv fn ExtRig.keys(r: ExtRig) -> (bool, bool, bool) { (r.f.ext.page.focused, r.f.ext.popup.focused, r.f.live[0].pane.is_focused()) }
+
+test "a page gets the keyboard only when it wants it, and gives it back" {
+    let r = ExtRig.new()
+    assert r.keys() == (false, false, true)
+    r.f.show_page("two")
+    r.wake()
+    r.wait()
+    assert r.f.sidebar.open && r.f.page_shown<Fields, Typed>() == .Some("two") && r.keys() == (false, false, true)
+    r.f.ext.wanted = true
+    assert r.f.needs_keys<Fields, Typed>(ui.key("root"))
+    r.wake()
+    r.wait()
+    assert r.keys() == (true, false, false) && !r.f.needs_keys<Fields, Typed>(ui.key("root"))
+    r.send(.Leave)
+    assert r.keys() == (false, false, true)
+}
+
+test "a popup of the extension has the keyboard until it closes" {
+    let r = ExtRig.new()
+    assert r.f.act<Fields, Typed>(.CommandPalette) && r.f.ext.open
+    r.wake()
+    r.wait()
+    assert r.keys() == (false, true, false)
+    r.send(.Close)
+    assert r.keys() == (false, false, true)
+}
+
+test "an unknown page shows the first one" {
+    let r = ExtRig.new()
+    r.f.show_page("gone")
+    assert r.f.page_shown<Fields, Typed>() == .Some("one")
+}
+
+test "a page that slides in gets the keyboard once it is in sight" {
+    let r = ExtRig.new()
+    r.f.ext.wanted = true
+    r.f.show_page("two")
+    r.wake()
+    assert r.keys() == (false, false, false)
+    r.wait()
+    assert r.keys() == (true, false, false)
+}

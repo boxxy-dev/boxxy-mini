@@ -1,0 +1,219 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Boxxy Mini <boxxy@localhost>
+Date: Sat, 26 Dec 2026 20:22:08 +0200
+Subject: [PATCH] ui.linux: app id and snapshots without a screen
+
+---
+ pkg/ui/linux/shell_linux.c     | 32 +++++++++++++++++++++++++++++++-
+ pkg/ui/linux/shell_linux.h     |  1 +
+ pkg/ui/linux/wayland_linux.c   | 11 ++++++++++-
+ pkg/ui/linux/wayland_stubs.c   |  9 ---------
+ pkg/ui/linux_shell_tests.blood | 16 ++++++++++++++++
+ pkg/ui/window/chrome.blood     | 13 +++++++++++++
+ 6 files changed, 71 insertions(+), 11 deletions(-)
+
+diff --git a/pkg/ui/linux/shell_linux.c b/pkg/ui/linux/shell_linux.c
+index 067fc6c..8753b9f 100644
+--- a/pkg/ui/linux/shell_linux.c
++++ b/pkg/ui/linux/shell_linux.c
+@@ -882,6 +882,25 @@ static uint64_t toggle_fullscreen(LinuxShell *s) {
+     return 0;
+ }
+ 
++static _Thread_local char staged_png[1024];
++static _Thread_local uint32_t staged_frames;
++
++void blood_linux_stage_snapshot(const uint8_t *path, uint64_t len, uint64_t frames) {
++    staged_frames = 0u;
++    if (!path || len == 0u || len >= sizeof(staged_png) || memchr(path, 0, (size_t)len)) return;
++    memcpy(staged_png, path, (size_t)len);
++    staged_png[len] = 0;
++    staged_frames = frames < 1u ? 1u : (frames > 100000u ? 100000u : (uint32_t)frames);
++}
++
++static void apply_staged_snapshot(LinuxShell *s) {
++    if (staged_frames == 0u) return;
++    memcpy(s->png_buf, staged_png, sizeof(s->png_buf));
++    s->png_path = s->png_buf;
++    s->script_len = (int)staged_frames;
++    s->still = true;
++}
++
+ static bool linux_cmdline_arg_complete(const char *buf, size_t n, size_t cap, const char *arg) {
+     if (n + 1u < cap) return true;
+     if (!buf || !arg || arg < buf) return false;
+@@ -1051,6 +1070,7 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
+         s->title[n] = 0;
+     }
+     read_cmdline(s);
++    apply_staged_snapshot(s);
+     s->xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+     bool ok = false;
+     if (s->png_path || s->headless_daemon) {
+@@ -1059,7 +1079,7 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
+             s->max_frames = 0;
+         } else if (!s->custom_headless) {
+             const char *script_env = getenv("BLOOD_UI_HEADLESS_SCRIPT");
+-            if (script_env && strcmp(script_env, "1") == 0) {
++            if (s->still || (script_env && strcmp(script_env, "1") == 0)) {
+                 s->max_frames = 0;
+             } else {
+                 s->custom_headless = true;
+@@ -1108,6 +1128,11 @@ static uint64_t headless_next_event(LinuxShell *s, HostEvent *ev_buf) {
+     memset(&ev, 0, sizeof(ev));
+     ev.t_ns = 1000000000uLL + (uint64_t)s->script_step * TICK_NS;
+     int step = s->script_step++;
++    if (s->still) {
++        ev.kind = step < s->script_len ? EV_TICK : EV_QUIT;
++        ev_buf[0] = ev;
++        return 1;
++    }
+     switch (step) {
+         case 0: ev.kind = EV_MOVE; ev.a = (int32_t)(s->w_pt * 8u); ev.b = (int32_t)(s->h_pt * 8u); break;
+         case 1: ev.kind = EV_KEY; ev.a = 9; break;
+@@ -2114,6 +2139,10 @@ static void destroy_shell(LinuxShell *s, bool save_png) {
+     if (!s) return;
+     if (save_png && s->kind == UI_SURFACE_HEADLESS && s->gpu && !s->headless_daemon && s->png_path) {
+         bool ok = ui_gpu_save_png(s->gpu, s->png_path);
++        if (s->still) {
++            if (!ok) fprintf(stderr, "ui linux: cannot write %s\n", s->png_path);
++            goto saved;
++        }
+         printf("saved PNG: %s (%s)\n", s->png_path, ok ? "ok" : "FAILED");
+         printf("ui headless run (Blood + owned wgpu-native Vulkan + FreeType R8 atlas):\n");
+         printf("  last frame: %u quads, %u text runs, %u strokes, %u images, viewport %ux%u@%.0fx\n",
+@@ -2126,6 +2155,7 @@ static void destroy_shell(LinuxShell *s, bool save_png) {
+                    (unsigned long long)s->gpu_us[(s->gpu_n * 99u) / 100u], (unsigned long long)s->gpu_us[s->gpu_n - 1u]);
+         }
+     }
++saved:
+     // The renderer goes first: its swapchain presents to the surface torn down below.
+ #if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
+     pthread_mutex_lock(&g_linux_a11y_mu);
+diff --git a/pkg/ui/linux/shell_linux.h b/pkg/ui/linux/shell_linux.h
+index be54954..4b8a69a 100644
+--- a/pkg/ui/linux/shell_linux.h
++++ b/pkg/ui/linux/shell_linux.h
+@@ -123,6 +123,7 @@ typedef struct LinuxShell {
+     const char   *png_path;
+     char          png_buf[1024];
+     int           script_step;
++    bool          still; // see ui.snapshot
+     int           script_len;
+     // Finite poll limit from --frames N in silent headless mode (0 = unlimited).
+     int           max_frames;
+diff --git a/pkg/ui/linux/wayland_linux.c b/pkg/ui/linux/wayland_linux.c
+index 6c058e1..24c8c97 100644
+--- a/pkg/ui/linux/wayland_linux.c
++++ b/pkg/ui/linux/wayland_linux.c
+@@ -34,6 +34,14 @@ void blood_linux_stage_layer(const LayerRequest *request, uint64_t count) {
+ enum { CHROME_OWN_TITLEBAR = 1u, CHROME_TRANSPARENT = 2u, CHROME_BLUR = 4u };
+ static _Thread_local uint64_t staged_chrome, staged_corner;
+ 
++static _Thread_local char staged_app_id[256];
++
++void blood_linux_stage_app_id(const uint8_t *id, uint64_t len) {
++    if (len >= sizeof(staged_app_id) || (len > 0u && (!id || memchr(id, 0, (size_t)len)))) return;
++    if (len > 0u) memcpy(staged_app_id, id, (size_t)len);
++    staged_app_id[len] = 0;
++}
++
+ void blood_linux_stage_chrome(uint64_t flags, uint64_t corner_pt) {
+     staged_chrome = flags;
+     staged_corner = corner_pt;
+@@ -1676,7 +1684,8 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
+         wl_surface_set_buffer_scale(s->wl_surf, sc);
+         s->wl_buffer_scale = sc;
+     }
+-    app_id_of(s->title, reg->app_id, sizeof(reg->app_id));
++    if (staged_app_id[0]) memcpy(reg->app_id, staged_app_id, sizeof(reg->app_id));
++    else app_id_of(s->title, reg->app_id, sizeof(reg->app_id));
+     if (reg->manager) {
+         reg->request = has_staged_layer ? staged_layer : (LayerRequest){
+             .layer = s->is_overlay ? ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY : ZWLR_LAYER_SHELL_V1_LAYER_TOP,
+diff --git a/pkg/ui/linux/wayland_stubs.c b/pkg/ui/linux/wayland_stubs.c
+index 9c5cf4b..fbe0db3 100644
+--- a/pkg/ui/linux/wayland_stubs.c
++++ b/pkg/ui/linux/wayland_stubs.c
+@@ -15,7 +15,6 @@ uint64_t blood_linux_layer_active(uint64_t handle) {
+ }
+ void blood_linux_stage_app_id(const uint8_t *id, uint64_t len) { (void)id; (void)len; }
+ void blood_linux_stage_snapshot(const uint8_t *path, uint64_t len, uint64_t frames) { (void)path; (void)len; (void)frames; }
+-void blood_linux_own_chords(uint64_t on) { (void)on; }
+ void blood_linux_stage_chrome(uint64_t flags, uint64_t corner_pt) { (void)flags; (void)corner_pt; }
+ uint64_t blood_linux_chrome_request(uint64_t handle, uint64_t request) {
+     (void)handle; (void)request;
+@@ -25,12 +24,4 @@ uint64_t blood_linux_chrome_state(uint64_t handle) {
+     (void)handle;
+     return 0;
+ }
+-uint64_t blood_linux_activate(uint64_t handle, const uint8_t *token, uint64_t len) {
+-    (void)handle; (void)token; (void)len;
+-    return 0;
+-}
+-uint64_t blood_linux_drag_state(uint64_t handle) {
+-    (void)handle;
+-    return 0;
+-}
+ #endif
+diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
+index 90d4b44..c832d66 100644
+--- a/pkg/ui/linux_shell_tests.blood
++++ b/pkg/ui/linux_shell_tests.blood
+@@ -7494,6 +7494,22 @@ int main(void) {
+     assert(create_toplevel(&s, "app"));
+     uint32_t w[16];
+ 
++    // The app id is used from the next window on, and one too long or cut by a NUL changes nothing.
++    static uint8_t endless[256];
++    memset(endless, 'a', sizeof(endless));
++    blood_linux_stage_app_id((const uint8_t *)"org.example.App", 15u);
++    blood_linux_stage_app_id(endless, sizeof(endless));
++    blood_linux_stage_app_id((const uint8_t *)"a\0b", 3u);
++    assert(strcmp(staged_app_id, "org.example.App") == 0);
++
++    // A snapshot only ticks, then quits.
++    static LinuxShell shot = { .kind = UI_SURFACE_HEADLESS };
++    HostEvent ev[1];
++    blood_linux_stage_snapshot((const uint8_t *)"out.png", 7u, 2u);
++    apply_staged_snapshot(&shot);
++    assert(strcmp(shot.png_path, "out.png") == 0);
++    for (int i = 0; i < 3; i++) assert(headless_next_event(&shot, ev) == 1u && ev[0].kind == (i < 2 ? EV_TICK : EV_QUIT));
++
+     // Blur keeps off the corners, once per shape, and covers all of a maximized window.
+     sync_blur_region(&s);
+     assert(s.blur_w == 600u && s.blur_h == 400u && s.blur_r == 10u && sent(s.blur, 1u, NULL) == 1u);
+diff --git a/pkg/ui/window/chrome.blood b/pkg/ui/window/chrome.blood
+index 707cffd..d1f84d6 100644
+--- a/pkg/ui/window/chrome.blood
++++ b/pkg/ui/window/chrome.blood
+@@ -34,6 +34,8 @@ pub extern service ChromeHost {
+     priv fn stage(flags: u64, corner_pt: u64) = "blood_linux_stage_chrome"
+     priv fn request(handle: u64, request: u64) -> u64 = "blood_linux_chrome_request"
+     priv fn state(handle: u64) -> u64 = "blood_linux_chrome_state"
++    priv fn stage_app_id(id: [u8]) = "blood_linux_stage_app_id"
++    priv fn stage_snapshot(path: [u8], frames: u64) = "blood_linux_stage_snapshot"
+     priv fn blend_srgb(on: u64) = "blood_linux_blend_srgb"
+ }
+ 
+@@ -67,6 +69,17 @@ pub fn blend_in_srgb(on: bool) needs { ui.ChromeHost } {
+     ui.ChromeHost.blend_srgb(if on { 1 } else { 0 })
+ }
+ 
++/// The Wayland app id of every window this thread opens from now on, by which the desktop finds the
++/// app's name and icon: the name of its `.desktop` file. Otherwise it is made from the title.
++pub fn set_app_id(id: str) needs { ui.ChromeHost } { ui.ChromeHost.stage_app_id(id) }
++
++/// Draws the next windows this thread opens for `frames` frames without showing them or needing a
++/// screen, writes each as a PNG to `path` when it closes, and quits. Unlike `--headless-render`, it
++/// presses no keys and does not move the pointer. Linux only.
++pub fn snapshot(path: str, frames: u64) needs { ui.ChromeHost } {
++    ui.ChromeHost.stage_snapshot(path, frames)
++}
++
+ /// Lets the pointer drag the window once it travels 4 points from the current press. Call it when
+ /// the title bar is pressed: a press released in place is still an ordinary click. False when no
+ /// button is down or the system draws the title bar.
+-- 
+2.98.0
+

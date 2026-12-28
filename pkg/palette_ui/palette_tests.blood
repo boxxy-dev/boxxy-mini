@@ -1,0 +1,106 @@
+namespace bx.palette_ui
+
+priv fn sample() -> Vec<Command> {
+    let out = commands(bx.keys.keymap(bx.keys.actions(), []), [])
+    out.push(bookmark("1", "Deploy Staging", "deploy_staging.sh"))
+    out.push(bookmark("2", "Größe prüfen (all)", "size.py"))
+    out.push(bookmark("3", "restart: nginx & redis-server on every single one of the production machines", "r.sh"))
+    out
+}
+
+priv fn found(search: str) -> Vec<str> {
+    let p = Palette {}
+    p.show(sample())
+    p.set_search(search)
+    p.titles()
+}
+
+/// A search, how many commands it finds, and the first four. Written by Boxxy's own code for `sample`.
+priv const BOXXY: [(str, u64, str); 26] = [
+    ("pane", 14, "Close Pane | Swap Pane Up | Focus Pane Up | Swap Pane Left")
+    ("split", 5, "Split Down | Split Right | Equalize Splits | Close Pane")
+    ("tab", 7, "Tab Overview | New Tab | Next Tab | Close Tab")
+    ("copy", 3, "Copy | Copy Last Command Output | Toggle Vi Mode")
+    ("scroll", 6, "Clear Scrollback | Open Scrollback in Editor | Toggle Vi Mode | Search in Terminal")
+    ("win.", 50, "New Window | New Tab | Close Tab | Tab Overview")
+    ("pref.", 7, "Terminal | Themes | Desktop Integrations | Shortcuts")
+    ("bookmark.", 4, "Bookmark: Deploy Staging | Bookmark: Größe prüfen (all) | Bookmark: restart: nginx & redis-server on every single one of the production machines | Bookmarks")
+    ("toggle", 4, "Toggle Vi Mode | Toggle Sidebar | Toggle Header Bar | Toggle Maximize Pane")
+    ("sp r", 2, "Split Right | Equalize Splits")
+    ("go tab", 4, "Close Tab | Previous Tab | Jump to Next Command Block | Bookmark: restart: nginx & redis-server on every single one of the production machines")
+    ("clear", 1, "Clear Scrollback")
+    ("font", 4, "Zoom In | Zoom Out | Terminal | Reset Zoom")
+    ("focus pane", 4, "Focus Pane Up | Focus Pane Left | Focus Pane Down | Focus Pane Right")
+    ("ndow", 1, "New Window")
+    ("win.close", 2, "Close Tab | Close Pane")
+    ("term", 5, "Terminal | Terminal Colors | Reset Terminal | Search in Terminal")
+    ("a", 11, "About | Advanced | Select All | Check for Asset Updates")
+    ("tcb", 2, "Jump to Next Command Block | Jump to Previous Command Block")
+    ("folder", 1, "Open in Files")
+    ("color", 2, "Terminal Colors | Themes")
+    ("prefrences", 1, "Preferences")
+    ("swp lft", 1, "Swap Pane Left")
+    ("größe", 1, "Bookmark: Größe prüfen (all)")
+    ("reset zom", 1, "Reset Zoom")
+    ("clipboard output", 1, "Copy Last Command Output")
+]
+
+test "the order is the one of Boxxy" {
+    for (search, count, first) in BOXXY {
+        let all = found(search)
+        assert all.len() == count
+        assert std.text.join(all.slice(0, std.num.min(count, 4u64)), " | ") == first
+    }
+}
+
+test "searches list the expected command first" {
+    for (search, title) in [
+        ("copy output", "Copy Last Command Output"), ("keyboard shortcuts", "Shortcuts"), ("app themes", "Themes"), ("pref.", "Terminal")
+        ("chromeless", "Toggle Header Bar"), ("chrome-less", "Toggle Header Bar"), ("hide header", "Toggle Header Bar"), ("toggle header", "Toggle Header Bar")
+        ("bookmark.", "Bookmark: Deploy Staging"), ("preferences", "Preferences")
+    ] { assert found(search)[0] == title }
+    assert found("prefrences").contains("Preferences") && found("xyzzy").is_empty()
+}
+
+test "words are compared without punctuation" {
+    assert normal("What's New") == "whats new" && normal("Claw UI & Sounds") == "claw ui and sounds"
+    assert normal("  win.open-preferences_page  ") == "win open preferences page"
+}
+
+test "every action is listed but the palette itself and the numbers of tabs" {
+    let all = sample()
+    for s in bx.keys.ACTIONS {
+        let is_listed = all.any({ c => c.target == .Action(s.action) })
+        assert is_listed != (s.action is .CommandPalette | .SwitchTab(_))
+    }
+    let some = commands(bx.keys.keymap(bx.keys.actions(), []), [.Preferences, .NewWindow])
+    assert some[0].title == "New Tab" && !some.any({ c => c.id.starts_with("pref") || c.id == "win.preferences" })
+}
+
+test "shortcuts are those that are really set" {
+    let keymap = bx.keys.keymap(bx.keys.actions(), [bx.keys.Override { action: .NewTab, chords: [bx.keys.parse("Alt+T")?] }, bx.keys.Override { action: .CloseTab, chords: [] }])
+    let all = commands(keymap, [.NewWindow])
+    assert all[0].keycaps == ["Alt", "T"] && all[1].title == "Close Tab" && all[1].keycaps.is_empty()
+}
+
+test "a bookmark's id is safe to type" {
+    assert bookmark("x", "Deploy (staging).sh", "a.sh").id == "bookmark.deploy-staging"
+    assert bookmark("x", "日本", "back_up.py").id == "bookmark.back-up" && bookmark("x", "日本", "日本.sh").id == "bookmark.script"
+}
+
+test "keys move the mark, and choosing closes" {
+    let p = Palette {}
+    let cmds = ui.Cmds.new<()>()
+    p.show(sample())
+    let last = p.shown.len() - 1
+    for (step, at) in [(-1i64, last), (1, 0), (PAGE, 6), (PAGE, 12), (0 - PAGE, 6), (1, 7)] {
+        let _ = p.update(.Step(step), mut cmds)
+        assert p.marked == at
+    }
+    for _ in 0..20 { let _ = p.update(.Step(PAGE), mut cmds) }
+    assert p.marked == last
+    p.set_search("deploy")
+    assert p.marked == 0
+    p.replace([bookmark("9", "Deploy All", "all.sh"), bookmark("1", "Deploy Staging", "deploy_staging.sh")])
+    assert p.marked == 1 && p.update(.RunMarked, mut cmds) == .Some(.Bookmark("1")) && !p.open
+}

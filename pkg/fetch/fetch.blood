@@ -1,0 +1,208 @@
+/// Downloads and sends through `curl`.
+namespace bx.fetch
+
+/// Why something could not be fetched or unpacked.
+@derive(std.Eq, std.Show)
+pub enum Problem {
+    /// `curl` isn't installed.
+    NoCurl
+    /// Neither HTTPS nor a server on this computer.
+    BadAddress
+    /// What the server answered.
+    Status(u32)
+    TooLarge
+    /// There was no connection, or it broke off, in the words of `curl`.
+    Network(str)
+    Disk(str)
+    BadArchive(str)
+}
+
+pub struct Failed { pub why: Problem }
+
+/// Something to fetch.
+pub struct Wish {
+    pub address: str
+    /// The most bytes that it may have.
+    pub limit: u64
+    /// How long it may take.
+    pub seconds: u64 = 60
+    /// Such as `Accept: text/plain`. Other users of the computer can't see them.
+    pub headers: Vec<str> = []
+    /// What to send. Without it, the address is only asked. Nobody else can see it either, and it goes nowhere else.
+    pub body: Option<str> = .None
+    /// What the program calls itself.
+    pub agent: str = ""
+    /// How often a connection may fail.
+    pub tries: u64 = 3
+    /// Only tests have another one.
+    pub program: str = CURL
+}
+
+priv const CURL: str = "curl"
+priv const CONNECT_SECONDS: u64 = 10
+/// For a server that has gone silent.
+priv const STALL_SECONDS: u64 = 30
+priv const REDIRECTS: u64 = 5
+priv const SECOND: u64 = 1_000_000_000
+/// Servers on this computer, for tests.
+priv const LOCAL: str = "http://127.0.0.1:"
+/// What `curl` ends with.
+priv const TOO_LARGE: u8 = 63
+priv const BAD_STATUS: u8 = 22
+
+/// Where the bytes of a download go.
+priv struct Sink {
+    file: Option<str>
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    sha256: str = ""
+}
+
+/// Fetches a small text, or what the server answers to `w.body`. After a failure, it may still have got that.
+pub fn text(w: Wish) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let sink = Sink { file: .None }
+    fetch(w, mut sink)?
+    std.text.from_utf8_lossy(sink.bytes)
+}
+
+/// Fetches a file, and returns its SHA-256. After a failure, what there is of the file is worthless.
+pub fn file(w: Wish, to: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let sink = Sink { file: .Some(to.clone()) }
+    fetch(w, mut sink)?
+    sink.sha256
+}
+
+priv fn fetch(w: Wish, mut sink: Sink) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let script = script_of(w)?
+    let failures: u64 = 0
+    while true {
+        let .Some(why) = attempt(w, script, mut sink) else { return }
+        failures += 1
+        if !may_pass(why) || failures >= w.tries { fail Failed { why } }
+        std.sys.Clock.sleep(std.time.seconds(failures.to_i64()))
+    }
+}
+
+/// What went wrong with a file, for people.
+pub fn disk_text(e: std.sys.IoError) -> str { if e.path.is_empty() { "${e.kind}" } else { "${e.path}: ${e.kind}" } }
+
+fn disk(e: std.sys.IoError) -> Problem { .Disk(disk_text(e)) }
+
+/// Whether it may work a moment later.
+priv fn may_pass(why: Problem) -> bool { match why { .Network(_) => true, .Status(code) => code >= 500, _ => false } }
+
+priv fn is_plain(s: str) -> bool {
+    for c in s.chars() { if c < 32 || c == 127 || c == '"' || c == '\\' { return false } }
+    true
+}
+
+/// As `curl` reads it between quotes.
+priv fn quoted(s: str) -> str { s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r") }
+
+/// What `curl` reads from its input, because everyone can see its arguments.
+priv fn script_of(w: Wish) -> str fails { Failed } {
+    let is_local = w.address.starts_with(LOCAL)
+    if !(is_local || w.address.starts_with("https://")) || !is_plain(w.address) || w.address.contains(" ") { fail Failed { why: .BadAddress } }
+    let kind = if is_local { "=http" } else { "=https" }
+    let redirects = if w.body is .Some(_) { 0 } else { REDIRECTS }
+    let lines = [
+        "url = \"${w.address}\"", "proto = \"$kind\"", "proto-redir = \"$kind\"", "location", "max-redirs = $redirects", "globoff", "silent", "show-error", "fail"
+        "connect-timeout = $CONNECT_SECONDS", "speed-limit = 1", "speed-time = $STALL_SECONDS", "max-time = ${w.seconds}", "max-filesize = ${w.limit}"
+        "write-out = \"%{stderr}\\n%{http_code}\""
+    ].to_vec()
+    if is_plain(w.agent) && !w.agent.is_empty() { lines.push("user-agent = \"${w.agent}\"") }
+    for h in w.headers { if is_plain(h) { lines.push("header = \"$h\"") } }
+    if w.body is .Some(body) { lines.push("data-raw = \"${quoted(body)}\"") }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+/// Runs `curl` once. None if it worked.
+priv fn attempt(w: Wish, script: str, mut sink: Sink) -> Option<Problem> needs { std.sys.Process, std.sys.Fs } {
+    sink.bytes.clear()
+    let to: Option<std.os.Fd> = .None
+    if sink.file is .Some(path) {
+        let made = try std.sys.Fs.open(path, .Truncate)
+        match move made {
+            .Ok(fd) => {
+                let none = std.mem.replace(mut to, .Some(move fd))
+                if move none is .Some(f) { std.sys.Fs.close_quiet(move f) }
+            }
+            .Err(e) => {
+                if move to is .Some(f) { std.sys.Fs.close_quiet(move f) }
+                return .Some(disk(e))
+            }
+        }
+    }
+    let problem = run(w, script, mut sink, to)
+    if move to is .Some(f) { std.sys.Fs.close_quiet(move f) }
+    problem
+}
+
+priv fn run(w: Wish, script: str, mut sink: Sink, to: Option<std.os.Fd>) -> Option<Problem> needs { std.sys.Process, std.sys.Fs } {
+    // `-q` has to come first. The user's own options could switch off the checks.
+    let cmd = std.sys.command(w.program)
+    for a in ["-q", "--config", "-"] { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, (w.seconds + CONNECT_SECONDS) * SECOND)
+    let started = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
+    let child = match move started {
+        .Ok(c) => c
+        .Err(e) => return .Some(if e.kind == .NotFound { .NoCurl } else { .Network("${e.path}: ${e.kind}") })
+    }
+    // If it ended already, its exit code says why.
+    let _ = try child.write_all(script)
+    child.close_stdin()
+    let hash = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.new()
+    let size: u64 = 0
+    let problem: Option<Problem> = .None
+    while problem is .None {
+        chunk.clear()
+        match try child.read_stdout_some(mut chunk) {
+            .Err(e) => problem = .Some(.Network("${e.kind}"))
+            .Ok(n) => {
+                if n == 0 { break }
+                size += n
+                hash.update(chunk)
+                if size > w.limit { problem = .Some(.TooLarge) } else if to is .Some(fd) {
+                    if (try std.sys.Fs.write_all(fd, chunk)) is .Err(e) { problem = .Some(disk(e)) }
+                } else { sink.bytes.push_bytes(chunk) }
+            }
+        }
+    }
+    if problem is .Some(_) {
+        child.abort()
+        return problem
+    }
+    match try child.close() {
+        .Err(e) => .Some(.Network("${e.kind}"))
+        .Ok(out) => {
+            sink.sha256 = std.enc.hex_str(hash.finish())
+            verdict(out)
+        }
+    }
+}
+
+/// What the end of `curl` means.
+priv fn verdict(out: std.sys.Output) -> Option<Problem> {
+    let lines = out.stderr.trim().lines()
+    let status = if lines.is_empty() { 0 } else { std.num.parse_u32(lines[lines.len() - 1]) ?? 0 }
+    let code = if out.status is .Code { code } { code } else { 255 }
+    if code == 0 { return .None }
+    if code == TOO_LARGE { return .Some(.TooLarge) }
+    if code == BAD_STATUS && status > 0 { return .Some(.Status(status)) }
+    // As in `curl: (6) Could not resolve host`.
+    let why = if lines.len() > 1 { lines[0].clone() } else { "curl ended with ${out.status}" }
+    let end = why.find(") ") ?? 0
+    .Some(.Network(if why.starts_with("curl: (") && end > 0 { why[end + 2..].clone() } else { why }))
+}
+
+/// Reads a SHA-256, or the first one of a file that `sha256sum` wrote.
+pub fn sha256_in(text: str) -> Option<str> {
+    let word = std.text.lower(text.trim())
+    if word.len() < 64 { return .None }
+    if word.len() > 64 && word.byte(64) > ' ' { return .None }
+    for i in 0..64 {
+        let b = word.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return .None }
+    }
+    .Some(word[0..64].clone())
+}

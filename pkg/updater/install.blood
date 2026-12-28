@@ -1,0 +1,161 @@
+/// Gets a new version ready, and puts it in place. Under the folder of the program:
+///
+/// - `versions/NAME/` has a whole version, with `bin` and `share`. It is there only once all of it is. Its
+///   `date` is that of the release. Each download gets a name of its own.
+/// - `current` links to the version that starts, and `previous` to the one before.
+/// - `bin` and `share` link into `current`, so that their paths stay the same.
+/// - `update/` is where a version is made ready. What a crash leaves there is thrown away.
+///
+/// The installation script makes the same folders. Installed copies of all versions rely on them.
+namespace bx.updater
+
+priv const VERSIONS: str = "versions"
+priv const CURRENT: str = "current"
+priv const PREVIOUS: str = "previous"
+priv const DATE_FILE: str = "date"
+priv const WORK: str = "update"
+priv const LOCK: str = "update.lock"
+priv const MOST_ARCHIVE: u64 = 262_144_000
+priv const MOST_BYTES: u64 = 1_048_576_000
+priv const MOST_FILES: u64 = 10_000
+/// A slow connection may take its time.
+priv const DOWNLOAD_SECONDS: u64 = 7200
+priv const MOST_SUMS: u64 = 65_536
+priv const TRIAL_NS: u64 = 20_000_000_000
+
+/// The folder of a release, by its commit and its date, such as `abc1234-20261224T100000Z`.
+priv fn name_of(r: Release) -> str { "${letters(r.commit)}-${letters(r.date)}" }
+
+/// Only what is safe in the name of a folder.
+priv fn letters(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { out.push_byte(b) }
+    }
+    out
+}
+
+/// The date of the release that is installed, or nothing if nobody knows.
+priv fn installed_date(dir: str) -> str needs { std.sys.Fs } { (std.sys.Fs.read_text("$dir/$CURRENT/$DATE_FILE") ?? "?").trim().clone() }
+
+priv fn remember_date(dir: str, date: str) needs { std.sys.Fs } { if installed_date(dir) != date { let _ = try std.sys.write_text("$dir/$CURRENT/$DATE_FILE", date) } }
+
+/// Whether the program at `exe` was installed into `dir` in a way that can be updated.
+pub fn is_installed(dir: str, exe: str) -> bool needs { std.sys.Fs } {
+    let .Some(root) = (try std.sys.Fs.resolve(dir)).ok() else { return false }
+    let .Some(own) = (try std.sys.Fs.resolve(exe)).ok() else { return false }
+    own.starts_with("$root/$VERSIONS/")
+}
+
+/// Whether a version only has to be put in place.
+priv fn is_ready(s: Source, dir: str, r: Release) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists("$dir/$VERSIONS/${name_of(r)}/bin/${s.program}")).ok() == .Some(true) }
+
+/// Downloads a release, checks it and starts it once. The version that is installed stays as it is, and
+/// after a failure nothing of the new one is left.
+pub fn prepare(s: Source, dir: str, r: Release) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Failed } {
+    let lock = std.sys.Fs.open("$dir/$LOCK", .ReadWriteCreateNoFollow) catch { e => fail Failed { why: disk(e) } }
+    defer std.sys.Fs.close_quiet(move lock)
+    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)).is_err() { fail Failed { why: .Busy } }
+    if is_ready(s, dir, r) { return }
+    let work = "$dir/$WORK"
+    let done = try make_ready(s, dir, r, work)
+    let _ = try std.sys.Fs.remove_tree(work)
+    if done is .Err(e) { fail Failed { why: e.why.clone() } }
+}
+
+priv fn disk(e: std.sys.IoError) -> Problem { .Disk(bx.fetch.disk_text(e)) }
+
+priv fn make_ready(s: Source, dir: str, r: Release, work: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Failed } {
+    let archive = "$work/archive"
+    let new = "$work/new"
+    try {
+        if std.sys.Fs.exists(work)? { std.sys.Fs.remove_tree(work)? }
+        std.sys.Fs.make_dir_all(new)?
+        let wish = bx.fetch.Wish { address: r.address.clone(), limit: MOST_ARCHIVE, seconds: DOWNLOAD_SECONDS, agent: s.program.clone(), program: s.curl.clone() }
+        let expected = r.sha256.clone()
+        if expected.is_empty() { expected = bx.fetch.sha256_in(bx.fetch.text(bx.fetch.Wish { address: r.sums.clone(), limit: MOST_SUMS, seconds: 60, ..wish.clone() })?) ?? "" }
+        if expected.is_empty() { fail Failed { why: .NoChecksum } }
+        if bx.fetch.file(wish, archive)? != expected { fail Failed { why: .WrongChecksum } }
+        // `lib` isn't used today, but a later version may need it.
+        let shape = bx.fetch.Shape { top: s.archive.replace(".tar.gz", ""), inside: ["bin/", "lib/", "share/"], most_bytes: MOST_BYTES, most_files: MOST_FILES }
+        bx.fetch.unpack(archive, new, shape)?
+        std.sys.Fs.remove(archive)?
+        try_out(s, "$new/bin/${s.program}")?
+        fix_entries("$new/share/applications", s.program, "$dir/bin/${s.program}")?
+        std.sys.Fs.make_dir_all("$dir/$VERSIONS")?
+        clean(dir)?
+        std.sys.write_text("$new/$DATE_FILE", r.date)?
+        std.sys.Fs.rename(new, "$dir/$VERSIONS/${name_of(r)}")?
+        sync_dir("$dir/$VERSIONS")?
+    } catch {
+        std.sys.IoError { path, kind } => fail Failed { why: .Disk("$path: $kind") }
+        bx.fetch.Failed { why } => fail Failed { why: .Fetch(why) }
+        std.Malformed { .. } => fail Failed { why: .BadAnswer }
+        Failed { why } => fail Failed { why }
+    }
+}
+
+priv fn sync_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? }
+
+/// Starts a new program once, which fails if this system lacks a library or is too old for it.
+priv fn try_out(s: Source, program: str) needs { std.sys.Process } fails { Failed } {
+    let cmd = std.sys.command(program)
+    for a in s.trial_args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, TRIAL_NS)
+    let out = std.sys.Process.run_status(cmd) catch { e => fail Failed { why: .DoesNotRun("${e.kind}") } }
+    if out.timed_out { fail Failed { why: .DoesNotRun("it doesn't finish") } }
+    if out.status != (.Code { code: 0 }) {
+        let said = out.stderr.trim()
+        fail Failed { why: .DoesNotRun(if said.is_empty() { "it ended with ${out.status}" } else { said.lines()[0].clone() }) }
+    }
+}
+
+/// Lets the entries among the apps start the program by its whole path, because the `PATH` of a desktop
+/// often lacks `~/.local/bin`.
+priv fn fix_entries(folder: str, program: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(folder)? { return }
+    for e in std.sys.Fs.list(folder)? {
+        if !e.name.ends_with(".desktop") { continue }
+        let file = "$folder/${e.name}"
+        std.sys.write_text(file, std.sys.Fs.read_text(file)?.replace("\nExec=$program", "\nExec=\"$path\""))?
+    }
+}
+
+/// The version that a link names, if it has one of ours.
+priv fn linked(dir: str, link: str) -> str needs { std.sys.Fs } {
+    let to = std.sys.Fs.read_link("$dir/$link") ?? ""
+    if to.starts_with("$VERSIONS/") { to[VERSIONS.len() + 1..].clone() } else { "" }
+}
+
+/// Removes the versions that nobody can go back to.
+priv fn clean(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (current, previous) = (linked(dir, CURRENT), linked(dir, PREVIOUS))
+    if current.is_empty() { return }
+    for e in std.sys.Fs.list("$dir/$VERSIONS")? { if e.name != current && e.name != previous { std.sys.Fs.remove_tree("$dir/$VERSIONS/${e.name}")? } }
+}
+
+/// Lets a version that is ready start from now on, and keeps the one before. Whatever happens, `current`
+/// is always a whole version.
+pub fn switch_to(s: Source, dir: str, r: Release) needs { std.sys.Fs } fails { Failed } {
+    if !is_ready(s, dir, r) { fail Failed { why: .Disk("the download is gone") } }
+    let version = name_of(r)
+    let old = linked(dir, CURRENT)
+    if old == version { return }
+    try {
+        if !old.is_empty() { put_link(dir, PREVIOUS, old)? }
+        put_link(dir, CURRENT, version)?
+        sync_dir(dir)?
+    } catch { e => fail Failed { why: disk(e) } }
+}
+
+/// Replaces a link in one step.
+priv fn put_link(dir: str, link: str, version: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let new = "$dir/$link.new"
+    let _ = try std.sys.Fs.remove(new)
+    std.sys.Fs.symlink("$VERSIONS/$version", new)?
+    std.sys.Fs.rename(new, "$dir/$link")?
+}
+
+/// The program that starts now. Its path stays the same over all versions.
+pub fn program_path(s: Source, dir: str) -> str { "$dir/bin/${s.program}" }

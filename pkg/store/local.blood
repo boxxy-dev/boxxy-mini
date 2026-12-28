@@ -1,0 +1,157 @@
+/// What of the store is installed, and whether the user changed it.
+namespace bx.store
+
+/// Written next to an installed theme. The full Boxxy has the same file.
+priv const RECEIPT: str = ".store-receipt.json"
+priv const STORE_NAME: str = "boxxy-store"
+/// Larger files are not read. No package has any.
+priv const MOST_FILE: u64 = 1_048_576
+
+/// What was installed, so that changes by the user can be told from those of the store.
+@derive(std.Json, std.Default)
+priv struct Receipt {
+    source: str = ""
+    slug: str = ""
+    id: str = ""
+    installed_version: str = ""
+    installed_package_sha256: str = ""
+    installed_file_sha256: Map<str, str> = Map.new()
+    installed_at: str = ""
+}
+
+/// A theme of the store as it is on this computer. `local` is what the settings call it, which can differ
+/// from its name in the store.
+@derive(std.Eq, std.Show)
+pub enum State {
+    Missing
+    Installed { local: str, version: str, edited: bool }
+    /// `edited` also stands for a theme that came without the store, because nobody knows then.
+    Outdated { local: str, version: str, edited: bool, colors: bool, rest: bool }
+}
+
+pub fn State.local(s: State) -> Option<str> { match s { .Missing => .None, .Installed { local, .. } => .Some(local.clone()), .Outdated { local, .. } => .Some(local.clone()) } }
+pub fn State.is_installed(s: State) -> bool { !(s is .Missing) }
+pub fn State.is_outdated(s: State) -> bool { s is .Outdated { .. } }
+pub fn State.is_edited(s: State) -> bool { match s { .Missing => false, .Installed { edited, .. } => edited, .Outdated { edited, .. } => edited } }
+
+/// What an update changes, in words.
+pub fn State.changes(s: State) -> str {
+    let .Outdated { colors, rest, .. } = s else { return "" }
+    if colors { if rest { "Colors and metadata updated" } else { "Color tokens updated" } } else { "Metadata updated" }
+}
+
+/// An installed theme.
+priv struct Local { folder: str, uuid: Option<str>, version: str, files: Map<str, str>, sum: str, receipt: Option<Receipt> }
+
+fn sha256(data: [u8]) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(data)
+    std.enc.hex_str(h.finish())
+}
+
+/// Files that don't count as a part of the package: the user's own, hidden ones, and what editors leave.
+fn is_ignored(name: str) -> bool {
+    let low = std.text.lower(name)
+    if low.is_empty() || low.starts_with(".") || low.ends_with("~") { return true }
+    if ["custom.toml", "custom_avatar.png", "custom_avatar.webp", "custom_portrait.webp", "custom_portrait.png"].any({ c => c == low }) { return true }
+    [".tmp", ".swp", ".swo", ".bak"].any({ e => low.ends_with(e) })
+}
+
+/// The checksum of a whole package, as the store computes it.
+fn sum_of(files: Map<str, str>) -> str {
+    let names = files.keys()
+    names.sort()
+    let all = ""
+    for n in names { all.push("$n\0${files.get_cloned_str(n) ?? ""}\n") }
+    sha256(std.bytes.of_str(all))
+}
+
+fn read_receipt(dir: str) -> Option<Receipt> needs { std.sys.Fs } {
+    let r = (try std.json.decode<Receipt>(std.sys.Fs.read_text(std.path.join(dir, RECEIPT)) ?? "")).ok()?
+    if bx.fetch.sha256_in(r.installed_package_sha256) is .None { .None } else { .Some(r) }
+}
+
+/// The checksums of the files in the folder of a theme.
+fn files_in(dir: str) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if e.kind != .File || is_ignored(e.name) { continue }
+        let read = try std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir, e.name), MOST_FILE)
+        out.insert(e.name.clone(), match read { .Ok(b) => sha256(b), .Err(_) => "" })
+    }
+    out
+}
+
+priv fn local_in(themes: str, folder: str) -> Option<Local> needs { std.sys.Fs } {
+    let dir = std.path.join(themes, folder)
+    let receipt = read_receipt(dir)
+    let files = files_in(dir)
+    if receipt is .None && !files.contains_str(bx.theme.THEME) { return .None }
+    let texts = [bx.theme.File { name: n.clone(), text: (try std.sys.Fs.read_text(std.path.join(dir, n))).ok() } for n in [bx.theme.THEME, bx.theme.MANIFEST] if files.contains_str(n)]
+    // A theme that the user broke can still be updated.
+    let theme = (try bx.theme.parse_package(folder, texts)).ok()
+    let uuid: Option<str> = .None
+    let version: Option<str> = .None
+    if theme is .Some(t) {
+        uuid = t.uuid.clone()
+        version = t.version.clone()
+    }
+    if receipt is .Some(r) {
+        if uuid is .None { uuid = bx.theme.uuid_v4(r.id) }
+        if version is .None { version = filled(.Some(r.installed_version.clone())) }
+    }
+    .Some(Local { folder: folder.clone(), uuid, version: version ?? "1.0.0", sum: sum_of(files), files, receipt })
+}
+
+fn locals(themes: str) -> Vec<Local> needs { std.sys.Fs } {
+    let out: Vec<Local> = []
+    for e in std.sys.Fs.list(themes) ?? [] {
+        if e.kind != .Dir || e.name.starts_with(".") || bx.theme.is_official(e.name) { continue }
+        if local_in(themes, e.name) is .Some(l) { out.push(move l) }
+    }
+    out
+}
+
+/// The installed theme that belongs to an item: the one with its id, or else the one with its name.
+fn local_of(item: Item, all: [Local]) -> Option<u64> {
+    for i in 0..all.len() { if all[i].uuid is .Some(_) && all[i].uuid == item.theme.uuid { return .Some(i) } }
+    for i in 0..all.len() { if bx.theme.id_of(all[i].folder) == item.theme.id { return .Some(i) } }
+    .None
+}
+
+fn state_of(item: Item, l: Local) -> State {
+    let local = bx.theme.id_of(l.folder)
+    if l.sum == item.sum { return .Installed { local, version: l.version.clone(), edited: false } }
+    let before = l.files.clone()
+    let edited = true
+    if l.receipt is .Some(r) {
+        let sum = std.text.lower(r.installed_package_sha256.trim())
+        edited = l.sum != sum
+        if sum == item.sum { return .Installed { local, version: l.version.clone(), edited: true } }
+        if !r.installed_file_sha256.is_empty() { before = r.installed_file_sha256.clone() }
+    }
+    let changed: Vec<str> = []
+    for (name, sum) in before.entries() { if item.files.get_cloned_str(name) != .Some(sum.clone()) { changed.push(name.clone()) } }
+    for name in item.files.keys() { if !before.contains_str(name) { changed.push(name.clone()) } }
+    let colors = changed.any({ n => n == bx.theme.THEME })
+    .Outdated { local, version: l.version.clone(), edited, colors, rest: changed.len() > (if colors { 1u64 } else { 0u64 }) }
+}
+
+/// What is installed of each item. Reads the themes folder, but asks nobody.
+pub fn states(items: [Item], themes: str) -> Vec<State> needs { std.sys.Fs } {
+    let all = locals(themes)
+    let out: Vec<State> = []
+    for item in items { out.push(if local_of(item, all) is .Some(i) { state_of(item, all[i]) } else { .Missing }) }
+    out
+}
+
+/// Whether the installed theme with this id came from the store.
+pub fn is_from_store(themes: str, id: str) -> bool needs { std.sys.Fs } { locals(themes).any({ l => l.receipt is .Some(_) && bx.theme.id_of(l.folder) == id }) }
+
+/// Whether any theme came from the store. Without one there is nothing to look for.
+pub fn has_any(themes: str) -> bool needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(themes) ?? [] {
+        if e.kind == .Dir && !e.name.starts_with(".") && !bx.theme.is_official(e.name) && read_receipt(std.path.join(themes, e.name)) is .Some(_) { return true }
+    }
+    false
+}

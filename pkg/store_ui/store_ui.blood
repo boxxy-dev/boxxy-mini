@@ -1,0 +1,268 @@
+/// The store: a dialog with the themes that it has, and with the updates of the installed ones. It shows
+/// the `Stock` of the app, and leaves an `Ask` for whatever has to be done.
+namespace bx.store_ui
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Tab { Themes, Updates }
+
+/// What the app has to do.
+@derive(std.Eq, std.Show)
+pub enum Ask {
+    /// Bring the catalog up to date. `refresh` also if its checksum is the same.
+    Load { refresh: bool }
+    /// Install or update a theme. `replace_edits` tells that the user agreed to lose own changes.
+    Install { slug: str, apply: bool, replace_edits: bool }
+    /// Delete an installed theme. If it is in use, one of Boxxy's own takes its place, a dark one for `dark`.
+    Remove { slug: str, dark: bool }
+    Apply(str)
+    /// Use a theme and its partner, as the desktop is dark or light.
+    Follow(str)
+    /// Use a palette in the terminal.
+    Palette(str)
+    OpenThemes
+    OpenAddress(str)
+    /// A color, and what to say then.
+    Copy { text: str, note: str }
+    /// The user has seen the updates, so nobody has to tell about them any more.
+    Seen
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Status { All, Installed, Updates }
+
+const STATUSES: [(Status, str); 3] = [(.All, "All"), (.Installed, "Installed"), (.Updates, "Updates")]
+const MODES: [str; 3] = ["All Modes", "Dark", "Light"]
+
+/// What has to be answered first. It keeps its words while it closes.
+enum Doubt {
+    Remove(str)
+    /// The user changed some of these themes.
+    Replace(Vec<str>)
+}
+
+struct Question { open: bool = false, about: Doubt = .Remove("") }
+
+pub struct Store {
+    pub open: bool = false
+    pub asks: Vec<Ask> = []
+    pub stock: Stock = Stock {}
+    /// The name of the program.
+    pub app: str = ""
+    /// The page of the themes in the web, with a slash at its end.
+    pub web: str = ""
+    tab: Tab = .Themes
+    /// How often it was opened, so that each time starts at the top.
+    visit: u64 = 0
+    search: bx.kit.Input = bx.kit.Input {}
+    status: Status = .All
+    /// A place in `MODES`.
+    mode: u64 = 0
+    modes: bx.kit.Dropdown = closed()
+    selected: str = ""
+    /// The arrow keys went to another theme, which has to be visible.
+    follows: bool = false
+    /// Check marks that differ from the usual, by the name and checksum of the update.
+    marks: Map<str, bool> = Map.new()
+    question: Question = Question {}
+    /// The tab with the updates was open.
+    saw_updates: bool = false
+}
+
+pub enum Event {
+    /// Escape, or a press beside the dialog.
+    Leave
+    Close
+    Show(Tab)
+    Refresh
+    Search(bx.kit.FieldEvent)
+    ClearSearch
+    Status(Status)
+    Mode(bx.kit.DropdownEvent)
+    Select(str)
+    /// To the theme above or below.
+    Step(i64)
+    /// Shows a theme whatever the filters were.
+    Reveal(str)
+    Install { slug: str, apply: bool }
+    AskRemove(str)
+    Want(Ask)
+    Mark(str)
+    /// Updates all themes with a check mark.
+    UpdateMarked
+    /// Updates all that the user didn't change.
+    UpdateAll
+    Answer(bool)
+}
+
+/// Opens it with a tab, and asks for the catalog.
+pub fn Store.show(mut s: Store, tab: Tab = .Themes) {
+    s.close()
+    s.open = true
+    s.visit += 1
+    s.tab = tab
+    s.saw_updates = tab == .Updates
+    s.settle()
+    s.asks.push(.Load { refresh: false })
+}
+
+pub fn Store.close(mut s: Store) {
+    if s.open && s.saw_updates { s.asks.push(.Seen) }
+    s.open = false
+    s.saw_updates = false
+    s.search = bx.kit.Input {}
+    s.status = .All
+    s.mode = 0
+    s.modes = closed()
+    s.question.open = false
+}
+
+/// Takes over what the app knows now.
+pub fn Store.set_stock(mut s: Store, stock: Stock) {
+    s.stock = stock.clone()
+    s.settle()
+}
+
+/// Whether the user looks at the updates, so that no message has to tell about them.
+pub fn Store.shows_updates(s: Store) -> bool { s.open && s.tab == .Updates }
+
+/// None while it is closed. Otherwise what gets the keyboard first. `scope` is where it is drawn.
+pub fn Store.over(s: Store, scope: ui.Id) -> Option<ui.Id> {
+    if !s.open { return .None }
+    if s.question.open || s.tab != .Themes || s.stock.items.is_empty() { return .Some(ui.Id.none()) }
+    .Some(search_field(scope))
+}
+
+/// The places of the themes that match the search and both filters.
+fn Store.found(s: Store) -> Vec<u64> { [i for i in 0..s.stock.items.len() if s.matches(i)] }
+
+fn Store.in_mode(s: Store, i: u64, mode: u64) -> bool { mode == 0 || (mode == 1) == s.stock.items[i].theme.dark }
+
+priv fn Store.matches(s: Store, i: u64) -> bool {
+    let t = s.stock.items[i].theme
+    let state = s.stock.state(t.id)
+    let fits = match s.status { .All => true, .Installed => state.is_installed(), .Updates => state.is_outdated() }
+    if !fits || !s.in_mode(i, s.mode) { return false }
+    let mode = if t.dark { "dark" } else { "light" }
+    let text = "${t.name} ${t.id} $mode ${t.description} ${t.palette.clone() ?? ""} ${t.author} ${std.text.join(t.tags, " ")}".lower()
+    for word in s.search.text.value.lower().split_whitespace() { if !text.contains(word) { return false } }
+    true
+}
+
+/// Goes to the first match when the filters hide the selected theme. Without any, the last one stays.
+priv fn Store.settle(mut s: Store) {
+    let found = s.found()
+    if found.is_empty() || found.any({ i => s.stock.items[i].theme.id == s.selected }) { return }
+    s.selected = s.stock.items[found[0]].theme.id.clone()
+}
+
+/// Whether the button for all marked updates takes this one. Those that the user changed start without.
+fn Store.is_marked(s: Store, u: Update) -> bool { u.is_open() && (s.marks.get_cloned_str(mark_of(u.item)) ?? !u.edited) }
+
+priv fn mark_of(item: bx.store.Item) -> str { "${item.theme.id} ${item.sum}" }
+
+/// Themes that can be updated without a question.
+fn Store.plain_updates(s: Store) -> Vec<str> { [u.item.theme.id.clone() for u in s.stock.updates() if u.is_open() && !u.edited] }
+
+/// Installs or updates these, after a question if that replaces changes of the user.
+priv fn Store.install(mut s: Store, slugs: Vec<str>, apply: bool) {
+    let ready = [slug.clone() for slug in slugs if s.stock.find(slug) is .Some(_) && !s.stock.is_busy(slug)]
+    if ready.any({ slug => s.is_replacing(slug) }) {
+        s.question = Question { open: true, about: .Replace(ready) }
+        return
+    }
+    for slug in ready { s.asks.push(.Install { slug: slug.clone(), apply, replace_edits: false }) }
+}
+
+fn Store.is_replacing(s: Store, slug: str) -> bool {
+    let state = s.stock.state(slug)
+    state.is_outdated() && state.is_edited()
+}
+
+/// Returns whether the terminal gets the keyboard back.
+pub fn Store.update<Msg>(mut s: Store, move e: Event, mut cmds: ui.Cmds<Msg>) -> bool {
+    match move e {
+        .Leave => if s.search.focused && !s.search.text.value.is_empty() { s.set_search("") } else { s.close() }
+        .Close => s.close()
+        .Show(tab) => {
+            s.tab = tab
+            if tab == .Updates { s.saw_updates = true }
+        }
+        .Refresh => if s.stock.load != .Loading { s.asks.push(.Load { refresh: true }) }
+        .Search(change) => {
+            s.search.update(move change, mut cmds)
+            s.settle()
+        }
+        .ClearSearch => s.set_search("")
+        .Status(status) => {
+            s.status = status
+            s.settle()
+        }
+        .Mode(change) => {
+            if s.modes.update(move change, s.mode_choices(), .Some(s.mode), mut cmds) is .Some(i) {
+                s.mode = i
+                s.settle()
+            }
+        }
+        .Select(slug) => {
+            s.selected = move slug
+            s.follows = false
+        }
+        .Step(by) => {
+            let found = s.found()
+            for i in 0..found.len() {
+                if s.stock.items[found[i]].theme.id != s.selected { continue }
+                let to = i.to_i64() + by
+                if to >= 0 && to < found.len().to_i64() { s.selected = s.stock.items[found[to.to_u64()]].theme.id.clone() }
+                s.follows = true
+                break
+            }
+        }
+        .Reveal(slug) => {
+            s.tab = .Themes
+            s.search = bx.kit.Input {}
+            s.status = .All
+            s.mode = 0
+            s.selected = move slug
+            s.follows = true
+        }
+        .Install { slug, apply } => s.install([slug.clone()], apply)
+        .AskRemove(slug) => s.question = Question { open: true, about: .Remove(move slug) }
+        .Want(ask) => s.asks.push(move ask)
+        .Mark(slug) => {
+            for u in s.stock.updates() { if u.item.theme.id == slug && u.is_open() { s.marks.insert(mark_of(u.item), !s.is_marked(u)) } }
+        }
+        .UpdateMarked => s.install([u.item.theme.id.clone() for u in s.stock.updates() if s.is_marked(u)], false)
+        .UpdateAll => s.install(s.plain_updates(), false)
+        .Answer(yes) => s.answer(yes)
+    }
+    !s.open
+}
+
+/// For prepared screens and tests.
+pub fn Store.set_search(mut s: Store, text: str) {
+    s.search.text.set(text)
+    s.settle()
+}
+
+priv fn Store.answer(mut s: Store, yes: bool) {
+    if !s.question.open { return }
+    s.question.open = false
+    if !yes { return }
+    match s.question.about.clone() {
+        .Remove(slug) => if s.stock.item(slug) is .Some(item) && !s.stock.is_busy(slug) { s.asks.push(.Remove { slug, dark: item.theme.dark }) }
+        // Only what the question told about may be lost.
+        .Replace(slugs) => for slug in slugs { if !s.stock.is_busy(slug) { s.asks.push(.Install { slug: slug.clone(), apply: false, replace_edits: s.is_replacing(slug) }) } }
+    }
+}
+
+fn Store.mode_choices(s: Store) -> Vec<bx.kit.Choice> {
+    let out: Vec<bx.kit.Choice> = []
+    for m in 0..MODES.len() {
+        let n: u64 = 0
+        for i in 0..s.stock.items.len() { if s.in_mode(i, m) { n += 1 } }
+        out.push(bx.kit.Choice { label: "${MODES[m]} ($n)" })
+    }
+    out
+}
+
+priv fn closed() -> bx.kit.Dropdown { bx.kit.Dropdown.new() }

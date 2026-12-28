@@ -1,0 +1,157 @@
+/// Prepared screens for `--scene`, to look at and to compare with Boxxy's.
+namespace bx.mini
+
+pub struct Scene {
+    pub name: str
+    pub theme: bx.theme.Theme
+    /// The page of the gallery it shows.
+    page: Option<Page> = .None
+    /// What the terminals show, without a shell.
+    show: Show = .Text
+    /// What is around the terminal.
+    around: Around = .Nothing
+    /// What of the command palette, the bookmarks or the colors it shows.
+    part: Option<Part> = .None
+}
+
+/// What prepared terminals show: colors, a selection with everything that lies over the text, or the
+/// card of a picture.
+@derive(Copy, std.Eq)
+enum Show { Text, Marks, Card, Prompt }
+
+/// The parts of the window that a prepared screen shows, besides four tabs.
+@derive(Copy, std.Eq)
+enum Around { Nothing, Header, Sidebar, Menu, Colors, Many, Drag, Torn, Toast, Split, Carry, Context, Question, Search, Vi, ViMark, Overview, Find, Scrolled, Bare, UpdateToast, Update, UpdateReady, NoCurl }
+
+/// These come in all six looks.
+priv const WINDOWS: [(Around, str); 11] = [(.Header, "window"), (.Sidebar, "window-shell"), (.Menu, "tab-menu"), (.Colors, "tab-colors"), (.Toast, "window-toast"), (.Context, "context-menu"), (.Question, "close-dialog"), (.Update, "update-dialog"), (.UpdateReady, "update-restart"), (.Search, "search-bar"), (.Overview, "tab-overview")]
+
+/// Every scene. Those that Boxxy has too carry the same name. The pages of the gallery are called
+/// `buttons-soft-light` and the like.
+pub fn scenes() -> Vec<Scene> {
+    let out = [
+        Scene { name: "live", theme: bx.theme.boxxy_dark() }
+        Scene { name: "terminal-dark", theme: bx.theme.boxxy_dark(), show: .Text }
+        Scene { name: "terminal-light", theme: bx.theme.boxxy_light(), show: .Text }
+        Scene { name: "terminal-marks", theme: bx.theme.boxxy_dark(), show: .Marks }
+        Scene { name: "terminal-card", theme: bx.theme.boxxy_light(), show: .Card }
+        Scene { name: "terminal-prompt", theme: bx.theme.boxxy_dark(), show: .Prompt }
+        Scene { name: "tabs-many", theme: bx.theme.boxxy_dark(), around: .Many }
+        Scene { name: "tab-drag", theme: bx.theme.boxxy_dark(), around: .Drag }
+        Scene { name: "tab-torn", theme: bx.theme.boxxy_light(), around: .Torn }
+        Scene { name: "split-tree", theme: bx.theme.boxxy_dark(), around: .Split }
+        Scene { name: "split-tree-light", theme: bx.theme.boxxy_light(), around: .Split }
+        Scene { name: "pane-drag", theme: bx.theme.boxxy_dark(), around: .Carry }
+        Scene { name: "tab-overview-search", theme: bx.theme.boxxy_dark(), around: .Find }
+        Scene { name: "tab-overview-scrolled", theme: bx.theme.boxxy_light(), around: .Scrolled }
+        Scene { name: "context-menu-no-header", theme: bx.theme.boxxy_dark(), around: .Bare }
+        Scene { name: "update-toast", theme: bx.theme.boxxy_dark(), around: .UpdateToast }
+        Scene { name: "update-no-curl", theme: bx.theme.boxxy_dark(), around: .NoCurl }
+        Scene { name: "vi-normal", theme: bx.theme.boxxy_dark(), around: .Vi }
+        Scene { name: "vi-visual", theme: bx.theme.boxxy_light(), around: .ViMark }
+    ].to_vec()
+    for (around, name) in WINDOWS { for (style, look) in STYLES {
+        out.push(Scene { name: "$name-$look-dark", theme: bx.theme.Theme { style, ..bx.theme.boxxy_dark() }, around })
+        out.push(Scene { name: "$name-$look-light", theme: bx.theme.Theme { style, ..bx.theme.boxxy_light() }, around })
+    } }
+    for (part, name) in PARTS { for (style, look) in STYLES {
+        out.push(Scene { name: "$name-$look-dark", theme: bx.theme.Theme { style, ..bx.theme.boxxy_dark() }, around: .Header, part: .Some(part) })
+        out.push(Scene { name: "$name-$look-light", theme: bx.theme.Theme { style, ..bx.theme.boxxy_light() }, around: .Header, part: .Some(part) })
+    } }
+    for (part, name) in DARK_PARTS { out.push(Scene { name: name.clone(), theme: bx.theme.boxxy_dark(), around: .Header, part: .Some(part) }) }
+    for (page, name) in PAGES { for (style, look) in STYLES {
+        out.push(Scene { name: "$name-$look-dark", theme: bx.theme.Theme { style, ..bx.theme.boxxy_dark() }, page: .Some(page) })
+        out.push(Scene { name: "$name-$look-light", theme: bx.theme.Theme { style, ..bx.theme.boxxy_light() }, page: .Some(page) })
+    } }
+    out
+}
+
+/// Whether something moves in before the picture is right.
+fn Scene.takes_time(s: Scene) -> bool { s.part is .Some(_) || s.around is .Question | .Update | .UpdateReady | .NoCurl | .Overview | .Find | .Scrolled }
+
+pub fn find_scene(name: str) -> Option<Scene> {
+    for s in scenes() { if s.name == name { return .Some(s.clone()) } }
+    .None
+}
+
+/// The settings of a prepared screen. They name a font, because the desktop's own differs.
+priv fn sample_settings(s: Scene) -> bx.settings.Settings {
+    bx.settings.Settings { font_name: "Adwaita Mono", palette: "", cursor_blinking: false, hide_scrollbars: false, hide_headerbar: s.around == .Nothing || s.around == .Bare, colored_tabs: false }
+}
+
+/// Opens the tabs of a prepared screen.
+priv fn set_scene(mut f: bx.shell.Frame<Features>, s: Scene) {
+    f.badge = "dev"
+    let first = f.open_tab(.Some("/home/demo/projects/boxxy-mini/src"))
+    if s.around == .Nothing { return }
+    f.tabs.paint(first, .Some(.Green))
+    let second = f.open_tab(.Some("/home/demo/projects/website/src"))
+    f.tabs.paint(second, .Some(.Blue))
+    let third = f.open_tab(.Some("/home/demo/projects/boxxy-mini"))
+    f.tabs.paint(third, .Some(.Custom(bx.theme.Rgb.from_u32(0xff7eb6))))
+    f.set_program(third, "nvim", "")
+    let fourth = f.open_tab(.Some("/home/demo"))
+    f.set_program(fourth, "ssh", "prod@api-01: /var/log/nginx")
+    if s.around == .Many || s.around == .Scrolled { for i in 0..8 { let _ = f.open_tab(.Some("/home/demo/projects/part$i")) } }
+    f.sidebar.open = s.around == .Sidebar
+    let _ = f.tabs.select(0)
+    f.tabs.ring(second, 0)
+    if s.around == .Split || s.around == .Carry || s.around == .Overview {
+        let _ = f.split(.Right)
+        let _ = f.split(.Down)
+    }
+}
+
+/// Does what needs terminals that know their size, once they do.
+priv fn fill_scene(mut f: bx.shell.Frame<Features>, s: Scene) {
+    f.with_terminal() { mut p => show_sample(mut p, s.show) }
+    if s.around == .Split || s.around == .Carry || s.around == .Overview {
+        // To the other two, and back to the last one.
+        for _ in 0..2 {
+            let _ = f.run(if f.tabs.items[0].panes.active == f.tabs.items[0].panes.panes()[2] { .FocusUp } else { .FocusLeft })
+            f.with_terminal() { mut p => show_sample(mut p, s.show) }
+        }
+    }
+    if s.part is .Some(p) { show_part(mut f, p) }
+    match s.around {
+        .Menu => f.open_menu(f.tabs.items[2].id)
+        .Colors => f.open_menu(f.tabs.items[2].id, true)
+        .Many => {
+            let _ = f.tabs.select(8)
+            f.reveal()
+        }
+        .Drag => f.hold_tab(f.tabs.items[1].id, 210.0)
+        .Torn => f.hold_tab(f.tabs.items[1].id, 210.0, 300.0)
+        .Toast => f.toasts.push(bx.shell.Message { title: "Update", text: "Version 0.2.0 is ready to be installed" })
+        .UpdateToast | .Update | .UpdateReady | .NoCurl => show_update(mut f, s.around)
+        .Split => f.show_handle(f.tabs.items[0].panes.panes()[1])
+        .Carry => f.hold_pane(f.tabs.items[0].panes.panes()[1], 260.0, 620.0)
+        .Context => f.open_context(f.tabs.items[0].panes.active, 420.0, 260.0, .Some("https://boxxy.dev"))
+        .Question => f.ask_to_close(.Tab(f.tabs.items[0].id), ["cargo build --release", "nvim src/main.rs"])
+        .Bare => f.open_context(f.tabs.items[0].panes.active, 420.0, 260.0)
+        .Overview | .Find | .Scrolled => {
+            for _ in 1..f.tabs.items.len() {
+                let _ = f.run(.NextTab)
+                let what: Show = if f.tabs.active % 2 == 0 { .Text } else { .Prompt }
+                f.with_terminal() { mut p => show_sample(mut p, what) }
+            }
+            let _ = f.tabs.select(if s.around == .Scrolled { 10 } else { 0 })
+            if s.around == .Find { f.search_tabs("projects src") } else { f.open_overview() }
+        }
+        .Search => f.with_terminal() { mut p => p.search_for("color|main") }
+        .Vi => f.with_terminal() { mut p => type_vi(mut p, "gg4j12") }
+        .ViMark => f.with_terminal() { mut p => type_vi(mut p, "gg3jvwwj") }
+        _ => {}
+    }
+}
+
+priv fn show_update(mut f: bx.shell.Frame<Features>, a: Around) {
+    let state: bx.shell.UpdateState = match a { .UpdateReady => .Ready, .NoCurl => .NoCurl, _ => .Found }
+    f.offer_update(bx.shell.UpdateOffer { app: APP_NAME, current: "a1b2c3d", new: "e4f5a6b", released: "December 23, 2026", changes: "https://boxxy.dev", page: "https://boxxy.dev", state })
+    if a != .UpdateToast { f.open_update() }
+}
+
+priv fn type_vi(mut p: bx.pane.Pane, keys: str) {
+    p.toggle_vi()
+    for c in keys.chars() { point(mut p, .Text { text: std.text.from_scalar(c) }, 0.0, 0.0, ui.Mods {}) }
+}

@@ -1,0 +1,120 @@
+/// Tabs that leave their window, and come into another one.
+namespace bx.shell
+
+priv fn at(phase: ui.DragPhase, x: f32, y: f32) -> ui.WindowDrag { ui.WindowDrag { phase, at: .Some((x, y)) } }
+
+/// Drags a tab, without letting go.
+priv fn Rig.drag(mut r: Rig, id: u64, to: (f32, f32)) {
+    let from = r.tab(r.f.tabs.position(id) ?? 0)
+    r.press(from)
+    r.send(.Move { x: from.0 + 12.0, y: from.1 })
+    r.send(.Move { x: to.0, y: to.1 })
+}
+
+test "a tab dropped away from the header bar gets its own window" {
+    let r = Rig.new(3)
+    r.drag(2, (500.0, 60.0))
+    assert !(r.f.torn_at() is .Some(_)) && r.f.asks.is_empty()
+    r.send(.Move { x: 500.0, y: 300.0 })
+    assert r.f.torn_at() is .Some(_) && r.f.places() == 2
+    assert r.f.asks == [.Drag]
+    // Without help from the desktop, the window goes on by itself, and the tab can come back.
+    r.f.lift(false)
+    let first = r.tab(0)
+    r.send(.Move { x: first.0, y: first.1 })
+    assert r.order() == [2, 1, 3] && r.f.places() == 3
+    r.send(.Move { x: 500.0, y: 300.0 })
+    r.f.asks.clear()
+    r.let_go((500.0, 300.0))
+    assert r.f.asks == [.MoveOut(2)] && r.f.press is .None && r.f.tabs.drag is .None
+}
+
+test "Escape gives a torn tab its place back" {
+    let r = Rig.new(3)
+    r.drag(1, (700.0, 300.0))
+    assert r.f.places() == 2
+    r.key(.Escape, ui.Mods {})
+    assert r.order() == [1, 2, 3] && r.f.places() == 3 && r.f.press is .None
+    r.f.asks.clear()
+    r.let_go((700.0, 300.0))
+    assert r.f.asks.is_empty()
+}
+
+test "the only tab of a window stays" {
+    let r = Rig.new(1)
+    r.drag(1, (500.0, 300.0))
+    assert r.f.places() == 1
+    r.f.asks.clear()
+    r.let_go((500.0, 300.0))
+    assert r.f.asks.is_empty() && r.order() == [1]
+}
+
+test "while the desktop carries a tab, only it says where the tab is" {
+    let r = Rig.new(3)
+    r.drag(1, (500.0, 300.0))
+    r.f.lift(true)
+    r.f.asks.clear()
+    r.let_go((0.0 - 1.0, 0.0 - 1.0))
+    assert r.f.press is .Some(_) && r.f.asks.is_empty()
+    let last = r.tab(2)
+    assert r.f.follow(at(.Active, last.0 + 250.0, last.1))
+    assert r.order() == [2, 3, 1] && r.f.places() == 3
+    assert r.f.follow(ui.WindowDrag { phase: .Active })
+    assert r.f.places() == 2 && !r.f.follow(ui.WindowDrag { phase: .Active })
+    assert r.f.follow(ui.WindowDrag { phase: .Cancelled })
+    assert r.order() == [1, 2, 3] && r.f.press is .None
+
+    r.let_go((500.0, 300.0))
+    r.wait()
+    r.drag(1, (500.0, 300.0))
+    r.f.lift(true)
+    let _ = r.f.follow(ui.WindowDrag { phase: .Active })
+    r.f.asks.clear()
+    let _ = r.f.follow(ui.WindowDrag { phase: .Outside })
+    assert r.f.asks == [.MoveOut(1)]
+}
+
+test "a tab from another window gets the place where it is dropped, with its terminals" {
+    let from = Rig.new(3)
+    let to = Rig.new(2)
+    // The app gives each window its own range of panes.
+    to.f.live[0].id = 101
+    to.f.live[1].id = 102
+    to.f.tabs.items[0].panes = bx.splits.Tree.new(101)
+    to.f.tabs.items[1].panes = bx.splits.Tree.new(102)
+    let _ = from.f.tabs.select(1)
+    let _ = from.f.split(.Right)
+    from.f.tabs.rename(2, "Mine")
+    from.drag(2, (500.0, 300.0))
+    let second = to.tab(1)
+    assert to.f.host(from.f.carried(), second.0, second.1)
+    assert !to.f.host(from.f.carried(), second.0, second.1)
+    assert to.f.places() == 3 && to.f.place_of(0) == 0 && to.f.place_of(1) == 2
+    // Away from the tabs, there is no gap.
+    assert to.f.host(from.f.carried(), 500.0, 400.0)
+    assert to.f.places() == 2
+    to.step()
+    assert to.f.host(from.f.carried(), second.0, second.1)
+
+    let taken = from.f.take_tab(2)
+    if move taken is .Some(m) { let _ = to.f.put_tab(move m) }
+    assert from.order() == [1, 3] && from.f.live.len() == 2 && from.f.press is .None && from.f.gone.is_empty()
+    assert to.order() == [1, 3, 2] && to.f.tabs.active_id() == .Some(3) && to.f.live.len() == 4
+    assert to.f.tabs.items[1].custom == .Some("Mine") && to.f.tabs.items[1].panes.is_split()
+    assert to.f.guest is .None && to.f.places() == 3
+    to.settle()
+    assert to.f.with_focus() && !from.f.live[0].pane.is_searching()
+}
+
+priv fn Frame.with_focus<E>(f: Frame<E>) -> bool { if f.shown() is .Some(i) { f.live[i].pane.is_focused() } else { false } }
+
+test "the last tab that leaves doesn't close its window by itself, and a new window starts where the terminal is" {
+    let r = Rig.new(1)
+    assert r.f.run(.NewWindow)
+    assert r.f.asks == [.NewWindow(.Some("/home/me/tab0"))]
+    assert r.f.take_tab(1) is .Some(_)
+    assert r.order().is_empty()
+    r.f.asks.clear()
+    r.tell(.Wake)
+    assert r.f.asks == [.Close]
+}

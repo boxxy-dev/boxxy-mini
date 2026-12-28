@@ -1,0 +1,12 @@
+Package {
+    name: "bx.kit"
+    caps: []
+    deps: [
+        Dep { name: "bx.icons", caps: [] }
+        Dep { name: "bx.keys", caps: [] }
+        Dep { name: "bx.theme", caps: [] }
+        Dep { name: "motion", source: .Blood, caps: [] }
+        Dep { name: "ui", source: .Blood, caps: [], allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.tokens", source: .Blood, caps: [] }
+    ]
+}

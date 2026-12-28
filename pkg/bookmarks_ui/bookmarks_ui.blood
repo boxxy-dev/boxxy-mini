@@ -1,0 +1,212 @@
+/// The page with the bookmarks, and what opens from it: a menu, a question, the editor, and the form
+/// before a script runs. It reads, writes and runs nothing itself, but puts it into `asks`.
+namespace bx.bookmarks_ui
+
+/// What a script is needed for.
+@derive(Copy, std.Eq, std.Show)
+pub enum Use { Run, RunInNewTab, Edit, Copy }
+
+@derive(std.Eq, std.Show)
+pub enum Ask {
+    /// Read a bookmark again and hand it to `offer` or `edit`, or copy its script.
+    Fetch { id: str, use: Use }
+    /// Save what the editor has, and tell `saved` how it went. Without an `id`, it is a new one.
+    Save { id: Option<str>, name: str, script: str }
+    Rename { id: str, name: str }
+    Delete(str)
+    /// Move it to a place between the others.
+    Place { id: str, to: u64 }
+    /// Run a script with its variables filled in.
+    Run { filename: str, script: str }
+}
+
+/// A bookmark with what its row shows of it.
+priv struct Row { item: bx.bookmarks.Bookmark, language: bx.bookmarks.Language, variables: u64 }
+
+struct Menu { id: str, renaming: bool = false, name: bx.kit.Input = bx.kit.Input {} }
+
+/// A bookmark in the user's hand, and the place that it would take. None outside of the list.
+struct Drag { id: str, to: Option<u64> }
+
+/// The question before a bookmark is deleted. It keeps the name while it closes.
+struct Question { open: bool = false, id: str = "", name: str = "" }
+
+pub struct Bookmarks {
+    pub asks: Vec<Ask> = []
+    rows: Vec<Row> = []
+    search: bx.kit.Input = bx.kit.Input {}
+    /// The places in `rows` of those that the search finds.
+    found: Vec<u64> = []
+    menu: Option<Menu> = .None
+    question: Question = Question {}
+    drag: Option<Drag> = .None
+    editor: Editor = Editor {}
+    form: Form = Form {}
+}
+
+pub enum Event {
+    Search(bx.kit.FieldEvent)
+    ClearSearch
+    /// Escape in the search field.
+    LeaveSearch
+    New
+    Fetch { id: str, use: Use }
+    OpenMenu(str)
+    CloseMenu
+    /// Shows or hides the field for another name.
+    Rename
+    Name(bx.kit.FieldEvent)
+    SaveName
+    AskDelete(str)
+    Delete(bool)
+    Drag { id: str, to: Option<u64> }
+    /// The button was let go. False if the drag was cancelled.
+    Drop(bool)
+    Editor(EditorEvent)
+    Form(FormEvent)
+}
+
+/// Takes other bookmarks. What was open for one that is gone closes.
+pub fn Bookmarks.set_items(mut b: Bookmarks, items: [bx.bookmarks.Bookmark]) {
+    b.rows = [Row { item: i.clone(), language: i.language(), variables: bx.bookmarks.names(i.script ?? "").len() } for i in items]
+    if b.menu is .Some(m) && b.at(m.id) is .None { b.menu = .None }
+    if b.at(b.question.id) is .None { b.question.open = false }
+    b.drag = .None
+    b.find()
+}
+
+fn Bookmarks.at(b: Bookmarks, id: str) -> Option<u64> {
+    for i in 0..b.rows.len() { if b.rows[i].item.id == id { return .Some(i) } }
+    .None
+}
+
+priv fn Bookmarks.find(mut b: Bookmarks) {
+    let needle = b.search.text.value.trim().lower()
+    b.found = [i for i in 0..b.rows.len() if needle.is_empty() || matches(b.rows[i].item, needle)]
+}
+
+priv fn matches(i: bx.bookmarks.Bookmark, needle: str) -> bool { i.name.lower().contains(needle) || i.filename.lower().contains(needle) || (i.script ?? "").lower().contains(needle) }
+
+/// Opens the form that shows a script, asks for its variables and runs it.
+pub fn Bookmarks.offer(mut b: Bookmarks, item: bx.bookmarks.Bookmark) { b.form = Form.of(item) }
+
+/// Opens the editor, for a new bookmark without an `item`.
+pub fn Bookmarks.edit(mut b: Bookmarks, item: Option<bx.bookmarks.Bookmark> = .None) { b.editor = Editor.of(item) }
+
+/// Whether the editor has changes that would be lost. It then asks about them.
+pub fn Bookmarks.keeps_window(mut b: Bookmarks) -> bool {
+    if !b.editor.open || !b.editor.is_changed() { return false }
+    b.editor.asking = true
+    true
+}
+
+/// How saving went that the editor asked for: the id of the bookmark, or why it failed.
+pub fn Bookmarks.saved(mut b: Bookmarks, id: str, problem: Option<str> = .None) {
+    b.editor.error = problem.clone()
+    if problem is .Some(_) { return }
+    b.editor.id = .Some(id.clone())
+    b.editor.open = false
+}
+
+/// For prepared screens and tests.
+pub fn Bookmarks.set_search(mut b: Bookmarks, text: str) {
+    b.search.text.set(text)
+    b.find()
+}
+
+pub fn Bookmarks.set_name(mut b: Bookmarks, text: str) {
+    b.editor.name.text.set(text)
+    b.editor.refresh()
+}
+
+/// What in the page has the keyboard.
+pub fn Bookmarks.keys(b: Bookmarks, scope: ui.Id) -> Option<ui.Id> { if b.search.focused { .Some(bx.kit.search_id(scope.child(PAGE), SEARCH)) } else { .None } }
+
+/// None while nothing lies over the window. Otherwise what gets the keyboard first.
+pub fn Bookmarks.over(b: Bookmarks, scope: ui.Id) -> Option<ui.Id> {
+    if b.editor.open { return .Some(b.editor.first(scope)) }
+    if b.form.open { return .Some(b.form.first(scope)) }
+    if b.question.open { return .Some(ui.Id.none()) }
+    if b.menu is .Some(m) { return .Some(if m.renaming { rename_id(scope) } else { ui.Id.none() }) }
+    .None
+}
+
+/// Returns whether the terminal gets the keyboard back.
+pub fn Bookmarks.update<Msg>(mut b: Bookmarks, move e: Event, mut cmds: ui.Cmds<Msg>) -> bool {
+    match move e {
+        .Search(change) => {
+            b.search.update(move change, mut cmds)
+            b.drag = .None
+            b.find()
+            return false
+        }
+        .ClearSearch => {
+            b.set_search("")
+            return false
+        }
+        .LeaveSearch => {
+            if !b.search.text.value.is_empty() {
+                b.set_search("")
+                return false
+            }
+            b.search.focused = false
+        }
+        .New => b.edit()
+        .Fetch { id, use } => {
+            b.menu = .None
+            b.asks.push(.Fetch { id, use })
+        }
+        .OpenMenu(id) => b.menu = .Some(Menu { id })
+        .CloseMenu => b.menu = .None
+        .Rename => b.toggle_rename()
+        .Name(change) => {
+            let menu = move b.menu
+            b.menu = .None
+            if move menu is .Some(m) {
+                m.name.update(move change, mut cmds)
+                b.menu = .Some(move m)
+            }
+        }
+        .SaveName => b.save_name()
+        .AskDelete(id) => {
+            b.menu = .None
+            if b.at(id) is .Some(i) { b.question = Question { open: true, id, name: b.rows[i].item.name.clone() } }
+        }
+        .Delete(yes) => {
+            if yes && b.question.open { b.asks.push(.Delete(b.question.id.clone())) }
+            b.question.open = false
+        }
+        .Drag { id, to } => {
+            b.drag = .Some(Drag { id, to })
+            return false
+        }
+        .Drop(done) => b.drop(done)
+        .Editor(event) => return b.on_editor(move event, mut cmds)
+        .Form(event) => b.on_form(move event, mut cmds)
+    }
+    true
+}
+
+/// Shows or hides the field, which starts with all of the name selected.
+pub fn Bookmarks.toggle_rename(mut b: Bookmarks) {
+    let .Some(m) = b.menu else { return }
+    let name = if b.at(m.id) is .Some(i) { b.rows[i].item.name.clone() } else { "" }
+    let next = Menu { id: m.id.clone(), renaming: !m.renaming, name: bx.kit.Input.of(name) }
+    next.name.text.select_all()
+    b.menu = .Some(move next)
+}
+
+priv fn Bookmarks.save_name(mut b: Bookmarks) {
+    let .Some(m) = b.menu else { return }
+    let (id, name) = (m.id.clone(), m.name.text.value.trim().clone())
+    b.menu = .None
+    let .Some(i) = b.at(id) else { return }
+    if !name.is_empty() && name != b.rows[i].item.name { b.asks.push(.Rename { id, name }) }
+}
+
+priv fn Bookmarks.drop(mut b: Bookmarks, done: bool) {
+    let .Some(d) = b.drag else { return }
+    let (id, to) = (d.id.clone(), d.to)
+    b.drag = .None
+    if done && to is .Some(place) && b.at(id) != .Some(place) { b.asks.push(.Place { id, to: place }) }
+}

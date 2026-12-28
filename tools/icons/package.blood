@@ -1,0 +1,6 @@
+Package {
+    name: "bx.make_icons"
+    entry: "bx.make_icons.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [Dep { name: "xml", source: .Blood, caps: [] }]
+}

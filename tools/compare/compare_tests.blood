@@ -1,0 +1,33 @@
+namespace bx.compare.tests
+
+priv fn picture(w: u32, h: u32, gray: u8) -> image.Image {
+    let pixels: Vec<u8> = []
+    for i in 0..w.to_u64() * h.to_u64() * 4 { pixels.push(if i % 4 == 3 { 255 } else { gray }) }
+    image.Image { w, h, pixels }
+}
+
+test "a small difference counts in the average, and only a large one as off" {
+    let a = picture(10, 10, 100)
+    let b = picture(10, 10, 104)
+    let close = bx.compare.compare(a, b, 8)?
+    assert close.mean == 4.0 && close.largest == 4 && close.off_percent == 0.0 && close.area is .None
+    b.pixels[(3 * 10 + 7) * 4] = 200
+    let v = bx.compare.compare(a, b, 8)?
+    assert v.largest == 100 && v.off_percent == 1.0
+    assert v.area == .Some(image.Rect { x: 7, y: 3, w: 1, h: 1 })
+}
+
+test "a crop keeps the right pixels and never reaches outside" {
+    let a = picture(4, 3, 0)
+    a.pixels[(2 * 4 + 1) * 4] = 9
+    let .Some(part) = bx.compare.crop(a, image.Rect { x: 1, y: 2, w: 2, h: 1 }) else { assert false; return }
+    assert part.w == 2 && part.h == 1 && part.pixels.len() == 8 && part.pixels[0] == 9
+    assert bx.compare.crop(a, image.Rect { x: 3, y: 0, w: 2, h: 1 }) is .None
+    assert bx.compare.parse_rect("1, 2,3,4") == .Some(image.Rect { x: 1, y: 2, w: 3, h: 4 })
+    assert bx.compare.parse_rect("1,2,3") is .None && bx.compare.parse_rect("1,2,0,4") is .None && bx.compare.parse_rect("a,2,3,4") is .None
+}
+
+test "the sheet shows both pictures and their stronger difference" {
+    let s = bx.compare.sheet(picture(2, 1, 10), picture(2, 1, 13))
+    assert s.w == 6 && s.h == 1 && s.pixels[0] == 10 && s.pixels[8] == 13 && s.pixels[16] == 24 && s.pixels[19] == 255
+}

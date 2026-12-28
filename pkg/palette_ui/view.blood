@@ -1,0 +1,102 @@
+namespace bx.palette_ui
+
+priv const ROW: f32 = 56.0
+priv const ROW_GAP: f32 = 2.0
+/// Around the rows, with room for the shadow of the marked one.
+priv const LIST_PAD: f32 = 10.0
+priv const LIST_LEAST: f32 = 260.0
+priv const LIST_MOST: f32 = 460.0
+priv const CARD_MOST: f32 = 478.0
+priv const CARD_PAD: f32 = 14.0
+/// From the top of the window.
+priv const TOP: f32 = 68.0
+priv const FIELD: f32 = 34.0
+priv const KEYCAP: bx.theme.Text = bx.theme.Text { size: bx.theme.BASE_SIZE * 0.85, weight: 400 }
+priv const NAME: bx.theme.Text = bx.theme.Text { size: bx.theme.BASE_SIZE, weight: 600 }
+
+/// The icons it needs besides those of the widgets.
+pub fn wants() -> Vec<bx.icons.Want> { [bx.icons.Want { icon: .EditFind, size: 24.0 }] }
+
+/// The id of its field, which gets the keyboard when it opens. `scope` is where the palette is drawn.
+pub fn field_id(scope: ui.Id) -> ui.Id { scope.child("palette-place").child("palette").child("search").child("field").child("text") }
+
+/// Draw it last in the root of the window, a stack.
+pub fn Palette.view<Msg: std.Clone>(p: Palette, k: bx.kit.Kit, mut v: ui.View<Msg>, send: |move Event| -> Msg) {
+    if !p.open { return }
+    let t = k.tokens
+    let window = v.vp()
+    v.stack("palette-beside", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true }) }) { _v => }
+    v.on_click(send(.Close))
+    v.decorative()
+    let line = k.outline_of(.Popup)
+    let place = ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: CARD_PAD, top: TOP, right: CARD_PAD, bottom: CARD_PAD, specified: true }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }
+    v.col("palette-place", place) { mut v =>
+        let look = ui.Style { overlay: true, clip_children: true, ..k.surface(.Popup, 12.0) }
+        let pad = ui.Insets { left: CARD_PAD, top: CARD_PAD, right: CARD_PAD, bottom: CARD_PAD, specified: true }
+        v.col("palette", ui.Box { w: .Fixed(std.num.min<f32>(CARD_MOST, window.w - 2.0 * CARD_PAD)), gap: 6.0, pad, style: v.style(look) }) { mut v =>
+            v.key(.Escape, ui.Mods {}, send(.Close))
+            v.key(.Up, ui.Mods {}, send(.Step(-1)))
+            v.key(.Down, ui.Mods {}, send(.Step(1)))
+            v.key(.PageUp, ui.Mods {}, send(.Step(0 - PAGE)))
+            v.key(.PageDown, ui.Mods {}, send(.Step(PAGE)))
+            v.key(.Enter, ui.Mods {}, send(.RunMarked))
+            let frame = bx.kit.shaded(ui.Style { radius: 9.0, bg: .Some(bx.kit.paint(t.card)), border: .Some(bx.kit.paint(t.accent)), border_w: t.border }, t.shadow_control)
+            v.stack("search", ui.Box { h: .Fixed(FIELD), style: v.style(frame) }) { mut v =>
+                k.field(mut v, "field", bx.kit.Field { hint: "Search commands...", icon: .Some(.EditFind), below: t.popover, height: FIELD, bare: true }, p.search, |move e| send(.Search(move e)))
+            }
+            let count = p.shown.len()
+            let wanted = std.num.clamp<f32>(count.to_f32() * (ROW + ROW_GAP) - ROW_GAP + 2.0 * LIST_PAD, LIST_LEAST, LIST_MOST)
+            let height = std.num.clamp<f32>(window.h - TOP - 3.0 * CARD_PAD - 2.0 * line - FIELD - 6.0, 0.0, wanted)
+            if count == 0 {
+                let dim = t.popover_text.alpha(0.55)
+                v.col("none", ui.Box { h: .Fixed(height), gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+                    k.icon(mut v, "icon", bx.icons.Want { icon: .EditFind, size: 24.0 }, dim)
+                    k.text(mut v, "text", "No matching commands", bx.theme.BODY, dim)
+                }
+            } else {
+                k.scroll(mut v, "commands", ui.Box { h: .Fixed(height), gap: ROW_GAP, pad: ui.Insets.xy(8.0, LIST_PAD) }) { mut v =>
+                    for i in 0..count { p.row(k, mut v, i, send) }
+                }
+            }
+        }
+    }
+}
+
+/// Text on a row, which is lit while it is marked or under the pointer.
+priv fn ink(t: bx.theme.Tokens, marked: bool, rest: bx.theme.Color, strength: f32) -> ui.Style {
+    let lit = (if marked { t.accent_text } else { t.hover_text }).alpha(strength)
+    ui.Style { color: .Some(bx.kit.paint(if marked { lit } else { rest })), hover_color: .Some(bx.kit.paint(lit)), inherit_hover: true }
+}
+
+priv fn Palette.row<Msg>(p: Palette, k: bx.kit.Kit, mut v: ui.View<Msg>, i: u64, send: |move Event| -> Msg) {
+    let t = k.tokens
+    let c = p.entries[p.shown[i]].command
+    let marked = i == p.marked
+    v.stack_ix(i, ui.Box { h: .Fixed(ROW), style: v.style(ui.Style { bg: .Some(ui.Color.clear()), reveal: marked }) }) { mut v =>
+        let face = bx.kit.shaded(ui.Style {
+            radius: 10.0, bg: .Some(bx.kit.paint(if marked { t.accent } else { t.hover })), border: .Some(bx.kit.paint(t.ink)), border_w: t.border
+            opacity: if marked { 1.0 } else { 0.0 }, hover_opacity: .Some(1.0), inherit_hover: true
+        }, t.shadow_control)
+        v.rect("face", ui.Box { h: .Fill, style: v.style(face) })
+        v.row("content", ui.Box { h: .Fill, gap: 12.0, align: .Center, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
+            v.col("texts", ui.Box { gap: 2.0 }) { mut v =>
+                let name = if marked { bx.theme.HEADING } else { NAME }
+                v.text_box("title", c.title, .Fill, .Fixed(k.line_of(name)), v.style(ui.Style { font: k.font(name), ..ink(t, marked, t.popover_text, 1.0) }))
+                v.text_box("id", c.id, .Fill, .Fixed(k.line_of(bx.theme.BODY)), v.style(ui.Style { font: k.mono(bx.theme.BODY), ..ink(t, marked, t.popover_text.alpha(0.55), 0.82) }))
+            }
+            if !c.keycaps.is_empty() {
+                v.row("keys", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    for n in 0..c.keycaps.len() {
+                        let edge = if marked { t.accent_text.alpha(0.35) } else { t.ink.alpha(0.45) }
+                        let cap = ui.Style { radius: 6.0, bg: .Some(bx.kit.paint(if marked { t.ink.alpha(0.12) } else { t.card })), border: .Some(bx.kit.paint(edge)), border_w: t.thin_border }
+                        v.row_ix(n, ui.Box { w: .Hug, min_w: 26.0, h: .Fixed(24.0), align: .Center, justify: .Center, pad: ui.Insets.xy(7.0, 0.0), style: v.style(cap) }) { mut v =>
+                            v.text("key", c.keycaps[n], v.style(ui.Style { font: k.font(KEYCAP), ..ink(t, marked, t.card_text, 1.0) }))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    v.on_click(send(.Run(i)))
+    v.decorative()
+}

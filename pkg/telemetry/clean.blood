@@ -1,0 +1,95 @@
+/// Cleans the values of a message, with the same lists as the server that receives it. What isn't in a
+/// list could be the name of something private.
+namespace bx.telemetry
+
+priv const LONGEST: u64 = 128
+priv const UNKNOWN: str = "unknown"
+
+priv const DESKTOPS: [(str, str); 14] = [
+    ("gnome", "GNOME"), ("kde", "KDE"), ("plasma", "KDE"), ("cosmic", "COSMIC"), ("hyprland", "Hyprland"), ("cinnamon", "Cinnamon"), ("sway", "Sway")
+    ("xfce", "XFCE"), ("mate", "MATE"), ("lxqt", "LXQt"), ("budgie", "Budgie"), ("niri", "Niri"), ("labwc", "Labwc"), ("river", "River")
+]
+priv const PACKAGED: [str; 10] = ["distro", "distro packaged", "distro-packaged", "distro_packaged", "system", "system-package", "nix", "aur", "rpm", "deb"]
+
+pub const THEME_STYLES: [str; 3] = ["tactile", "soft", "glass"]
+pub const THEME_SOURCES: [str; 3] = ["boxxy", "store", "custom"]
+pub const THEME_MODES: [str; 2] = ["dark", "light"]
+
+/// One line without markup, and not too long.
+fn plain(raw: str) -> str {
+    let out = ""
+    let count: u64 = 0
+    for c in raw.trim().chars() {
+        if c < 32 || c == '<' || c == '>' || c == '\\' { continue }
+        if count == LONGEST { break }
+        out.push_char(c)
+        count += 1
+    }
+    out.trim().clone()
+}
+
+/// Without the quotes around it.
+priv fn bare(raw: str) -> str {
+    let s = raw.trim().clone()
+    while s.starts_with("\"") || s.starts_with("'") { s = s[1..].clone() }
+    while s.ends_with("\"") || s.ends_with("'") { s = s[0..s.len() - 1].clone() }
+    s.trim().clone()
+}
+
+/// The name of the system. `linux` alone names none.
+fn clean_os(raw: str) -> str {
+    let s = plain(bare(raw))
+    match std.text.lower(s) {
+        "" | "gnome" | "linux" => "Unknown"
+        "cachyos" => "CachyOS Linux"
+        _ => s
+    }
+}
+
+/// The name of the program, without its folder.
+fn clean_shell(raw: str) -> str {
+    let parts = bare(raw).split("/")
+    let s = plain(parts[parts.len() - 1])
+    if s.is_empty() { UNKNOWN } else { s }
+}
+
+/// One name for each desktop, from `XDG_CURRENT_DESKTOP`.
+fn clean_desktop(raw: str) -> str {
+    let s = bare(raw)
+    let lower = std.text.lower(s)
+    for (part, name) in DESKTOPS { if lower.contains(part) { return name.clone() } }
+    if lower.split(":").contains("i3") { return "i3" }
+    for part in s.split(":") {
+        let name = plain(part)
+        if !name.is_empty() { return if std.text.lower(name) == UNKNOWN { UNKNOWN } else { name } }
+    }
+    UNKNOWN
+}
+
+/// How the program was installed: `flatpak`, `distro` or `native`.
+fn clean_package(raw: str) -> str {
+    let s = std.text.lower(bare(raw))
+    if s == "flatpak" { "flatpak" } else if PACKAGED.any({ p => p == s }) { "distro" } else { "native" }
+}
+
+/// `raw` if it is in the list, or else nothing.
+fn one_of(raw: str, list: [str]) -> str { if list.any({ x => x == raw }) { raw.clone() } else { "" } }
+
+/// The name of the system, from its `os-release`.
+pub fn os_name() -> str needs { std.sys.Fs } {
+    for path in ["/etc/os-release", "/usr/lib/os-release"] {
+        let name = name_in((try std.sys.Fs.read_text(path)).ok() ?? "")
+        if !name.is_empty() { return name }
+    }
+    ""
+}
+
+fn name_in(release: str) -> str {
+    for key in ["NAME=", "ID="] {
+        for line in release.lines() {
+            let l = line.trim()
+            if l.starts_with(key) && !bare(l[key.len()..]).is_empty() { return bare(l[key.len()..]) }
+        }
+    }
+    ""
+}

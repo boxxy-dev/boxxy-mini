@@ -1,0 +1,116 @@
+/// The page of the first start: a picture of each style, and an offer to copy the settings of another program.
+namespace bx.welcome_ui
+
+priv const WIDTH: f32 = 860.0
+/// Below this width the styles are under each other.
+priv const SIDE_BY_SIDE: f32 = 620.0
+priv const FOOTER: f32 = 62.0
+priv const STYLES: [(bx.theme.Style, str, str); 3] = [
+    (.Tactile, "Tactile", "Bold outlines and hard shadows. The original Boxxy.")
+    (.Soft, "Soft", "Thin outlines and gentle shadows. Calm and smooth.")
+    (.Glass, "Glass", "Lets what is behind shine through, softly blurred.")
+]
+
+@derive(Copy)
+pub enum Event {
+    Pick(bx.theme.Style)
+    Copy
+    Close
+}
+
+/// What the app has to do.
+@derive(Copy, std.Eq, std.Show)
+pub enum Ask {
+    UseStyle(bx.theme.Style)
+    /// Copy the settings of the other program, then call `copied`.
+    CopySettings
+    /// The user is done, and must not see this page again.
+    Done
+}
+
+@derive(std.Eq, std.Show)
+pub enum Offer {
+    /// The other program isn't here.
+    None
+    Open
+    Done
+    Failed(str)
+}
+
+pub struct Welcome {
+    pub open: bool = false
+    pub asks: Vec<Ask> = []
+    offer: Offer = .None
+    name: str = ""
+    other: str = ""
+}
+
+pub fn Welcome.show(mut w: Welcome, name: str, other: str, is_there: bool) {
+    w.open = true
+    w.name = name.clone()
+    w.other = other.clone()
+    w.offer = if is_there { .Open } else { .None }
+}
+
+/// Tells how copying went, with the reason if it failed.
+pub fn Welcome.copied(mut w: Welcome, problem: Option<str> = .None) { w.offer = if problem is .Some(why) { .Failed(why.clone()) } else { .Done } }
+
+/// Returns whether the terminal gets the keyboard back.
+pub fn Welcome.update(mut w: Welcome, move e: Event) -> bool {
+    if !w.open { return true }
+    match move e {
+        .Pick(style) => w.asks.push(.UseStyle(style))
+        // A second press would do it twice.
+        .Copy => if w.offer is .Open | .Failed(_) && !w.asks.contains(.CopySettings) { w.asks.push(.CopySettings) }
+        .Close => {
+            w.open = false
+            w.asks.push(.Done)
+        }
+    }
+    !w.open
+}
+
+/// Draw it last in the root of the window, a stack, also while it is closed.
+pub fn Welcome.draw_over(w: Welcome, k: bx.kit.Kit, mut v: ui.View<Event>) {
+    let t = k.tokens
+    let window = v.vp()
+    let side_by_side = window.w - 48.0 >= SIDE_BY_SIDE
+    let room = std.num.max<f32>(bx.kit.dialog_room(window) - FOOTER, 120.0)
+    k.dialog(mut v, "welcome", bx.kit.Dialog { open: w.open, width: WIDTH }, .Close) { mut v =>
+        k.scroll(mut v, "page", ui.Box { max_h: room, gap: 18.0, pad: ui.Insets { left: 24.0, top: 22.0, right: 24.0, bottom: 10.0 } }) { mut v =>
+            v.col("heading", ui.Box { gap: 4.0 }) { mut v =>
+                k.text(mut v, "title", "Pick Your Style", bx.theme.TITLE_1, t.popover_text, .Center)
+                k.text(mut v, "text", "Click one to try it. You can change it anytime in Preferences → Themes.", bx.theme.BODY, t.popover_text.alpha(0.7), .Center)
+            }
+            if side_by_side { v.row("styles", ui.Box { gap: 14.0 }) { mut v => cards(k, mut v) } } else { v.col("styles", ui.Box { gap: 14.0 }) { mut v => cards(k, mut v) } }
+            if w.offer != .None { w.offer_view(k, mut v) }
+        }
+        v.row("footer", ui.Box { h: .Fixed(FOOTER), align: .Center, justify: .End, pad: ui.Insets { left: 24.0, top: 0.0, right: 24.0, bottom: 8.0 } }) { mut v =>
+            k.button(mut v, "start", bx.kit.Button { label: "Start Using ${w.name}", size: .Call, tone: .Suggested }, .Close)
+        }
+    }
+}
+
+priv fn cards(k: bx.kit.Kit, mut v: ui.View<Event>) {
+    let now = k.tokens.style
+    for (style, title, detail) in STYLES {
+        let theme = bx.theme.Theme { style, ..if k.tokens.dark { bx.theme.boxxy_dark() } else { bx.theme.boxxy_light() } }
+        k.picture_choice(mut v, title, bx.kit.Picture { theme, title: title.clone(), detail: detail.clone(), tag: if style == .Tactile { "Default" } else { "" }, selected: style == now }, .Pick(style))
+    }
+}
+
+priv fn Welcome.offer_view(w: Welcome, k: bx.kit.Kit, mut v: ui.View<Event>) {
+    let other = w.other
+    let (title, detail) = match w.offer {
+        .Done => ("Copied From $other", "Your settings, shortcuts, themes and bookmarks are here now.")
+        .Failed(why) => ("Could Not Copy Everything", why.clone())
+        _ => ("Already Using $other?", "Copy its settings, shortcuts, themes and bookmarks. $other keeps its own.")
+    }
+    k.list(mut v, "offer", 1, k.tokens.popover) { mut v, _i =>
+        k.row(mut v, title, detail) { mut v =>
+            if w.offer == .Done { k.tag(mut v, "done", "Copied", true) } else {
+                k.button(mut v, "copy", bx.kit.Button { label: if w.offer is .Failed(_) { "Try Again" } else { "Copy From $other" }, tone: .Secondary }, .Copy)
+            }
+        }
+    }
+}

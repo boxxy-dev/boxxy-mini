@@ -1,0 +1,15 @@
+Package {
+    name: "bx.cli"
+    caps: []
+    test_caps: [.Env, .Fs, .Process]
+    deps: [
+        Dep { name: "bx.bookmarks", caps: [] }
+        Dep { name: "bx.core", caps: [] }
+        Dep { name: "bx.keys", caps: [] }
+        Dep { name: "bx.launch", caps: [], allow_ffi: true }
+        Dep { name: "bx.settings", caps: [] }
+        Dep { name: "bx.theme", caps: [] }
+    ]
+    // No native code of its own.
+    ffi: Ffi {}
+}

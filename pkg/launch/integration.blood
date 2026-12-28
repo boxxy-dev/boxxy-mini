@@ -1,0 +1,63 @@
+/// Makes shells report their prompts, commands, exit codes (`OSC 133`) and folder (`OSC 7`).
+/// The scripts are in a folder of the app, and each shell is told to read them on its start. The
+/// user's own files are read as always and never changed.
+namespace bx.launch
+
+priv struct Script { path: str, text: str }
+
+priv const BASH_FILE: str = "bash/integration.bash"
+
+priv fn scripts() -> [Script; 6] {
+    [
+        Script { path: BASH_FILE, text: BASH }
+        Script { path: "zsh/.zshenv", text: ZSH_ENV }
+        Script { path: "zsh/.zprofile", text: ZSH_PROFILE }
+        Script { path: "zsh/.zshrc", text: ZSH_RC }
+        Script { path: "fish/fish/vendor_conf.d/integration.fish", text: FISH }
+        Script { path: "nushell/nushell/vendor/autoload/integration.nu", text: NUSHELL }
+    ]
+}
+
+/// Writes the scripts that are missing or from another version into `dir`.
+pub fn write_scripts(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for s in scripts() {
+        let path = std.path.join(dir, s.path)
+        if (bx.core.read(path) ?? .None) is .Some(old) && old == s.text { continue }
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? dir)?
+        bx.core.save(path, s.text)?
+    }
+}
+
+/// These come with a command, a script or a choice of files, which the integration would break.
+priv const LEAVE_ALONE: str = " -c --commands --rcfile --init-file --norc --posix -f --no-rcs --no-config-file "
+
+/// Changes the command and environment of an interactive Bash, Zsh, Fish or Nushell so that it
+/// reads its script in `dir`. Leaves everything else as it is.
+priv fn integrate(mut argv: Vec<str>, mut env: Vec<(str, str)>, dir: str) {
+    for i in 1..argv.len() { if !argv[i].starts_with("-") || LEAVE_ALONE.contains(" ${argv[i]} ") { return } }
+    match std.path.file_name_in(.Posix, argv[0]) ?? "" {
+        "bash" => {
+            // Bash reads `--rcfile` only without `--login`, so the script does the login itself.
+            let rest = [a.clone() for a in argv if a != "-l" && a != "--login"]
+            if rest.len() < argv.len() { put(mut env, "BX_SHELL_LOGIN", "1") }
+            // Long options have to come first.
+            argv = [rest[0].clone(), "--rcfile", std.path.join(dir, BASH_FILE)]
+            for i in 1..rest.len() { argv.push(rest[i].clone()) }
+        }
+        "zsh" => {
+            if value_of(env, "ZDOTDIR") is .Some(own) { put(mut env, "BX_SHELL_ZDOTDIR", own) }
+            put(mut env, "ZDOTDIR", std.path.join(dir, "zsh"))
+        }
+        "fish" => add_data_dir(mut env, std.path.join(dir, "fish"))
+        "nu" => add_data_dir(mut env, std.path.join(dir, "nushell"))
+        _ => {}
+    }
+}
+
+/// Fish and Nushell read scripts of other programs from the folders in `XDG_DATA_DIRS`. Theirs
+/// takes the folder out again, so programs started from the shell don't see it.
+priv fn add_data_dir(mut env: Vec<(str, str)>, dir: str) {
+    let others = value_of(env, "XDG_DATA_DIRS") ?? "/usr/local/share:/usr/share"
+    put(mut env, "XDG_DATA_DIRS", "$dir:$others")
+    put(mut env, "BX_SHELL_DATA_DIR", dir)
+}

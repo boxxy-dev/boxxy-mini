@@ -1,0 +1,252 @@
+/// What Mini adds to the window: the command palette, the pages of the sidebar, the preferences and the store. It passes on what
+/// they ask for, and `serve` carries that out.
+namespace bx.mini
+
+const BOOKMARKS_PAGE: str = "bookmarks"
+const COLORS_PAGE: str = "colors"
+/// Commands that the window can't run yet.
+priv const MISSING: [bx.keys.Action; 2] = [.CopyLastOutput, .OpenScrollback]
+
+struct Features {
+    palette: bx.palette_ui.Palette = bx.palette_ui.Palette {}
+    bookmarks: bx.bookmarks_ui.Bookmarks = bx.bookmarks_ui.Bookmarks {}
+    colors: bx.colors_ui.Colors = bx.colors_ui.Colors.new()
+    prefs: bx.prefs_ui.Prefs = preferences()
+    store: bx.store_ui.Store = store_dialog()
+    welcome: bx.welcome_ui.Welcome = bx.welcome_ui.Welcome {}
+    /// What the palette offers besides the actions.
+    items: Vec<bx.bookmarks.Bookmark> = []
+    look: bx.bookmarks_ui.Look = bx.bookmarks_ui.Look {}
+    asks: Vec<FeatureAsk> = []
+}
+
+enum FeatureAsk {
+    Act(bx.keys.Action)
+    ShowPage(str)
+}
+
+enum FeatureEvent {
+    Palette(bx.palette_ui.Event)
+    Bookmarks(bx.bookmarks_ui.Event)
+    Colors(bx.colors_ui.Event)
+    Preferences(bx.prefs_ui.Event)
+    Store(bx.store_ui.Event)
+    Welcome(bx.welcome_ui.Event)
+}
+
+fn Features.set_items(mut e: Features, items: [bx.bookmarks.Bookmark]) {
+    e.items = [i.clone() for i in items]
+    e.bookmarks.set_items(items)
+}
+
+/// Shows scripts as the terminal shows its text, and the settings in the preferences.
+fn Features.set_look(mut e: Features, s: bx.settings.Settings) {
+    e.look = bx.bookmarks_ui.Look { palette: s.palette.clone(), face: TERMINAL_FACES, size: s.font_size }
+    e.colors.set_active(s.palette)
+    e.prefs.set_settings(s)
+}
+
+/// Whether a dialog waits for an answer. Nothing else opens over it.
+fn Features.is_busy(e: Features) -> bool { e.welcome.open || e.prefs.open || e.store.open || e.bookmarks.over(ui.Id.none()) is .Some(_) }
+
+/// Opens the store in the place of the preferences and of the palette. False if something waits for an answer.
+fn Features.show_store(mut e: Features, tab: bx.store_ui.Tab) -> bool {
+    if e.prefs.open { e.prefs.close() }
+    if !e.store.open && e.is_busy() { return false }
+    e.palette.open = false
+    e.store.show(tab)
+    true
+}
+
+priv fn Features.show_palette(mut e: Features, keymap: bx.keys.Keymap) {
+    let all = bx.palette_ui.commands(keymap, MISSING)
+    for i in e.items { all.push(bx.palette_ui.bookmark(i.id, i.name, i.filename)) }
+    e.palette.show(move all)
+}
+
+impl bx.ext.Extension<FeatureEvent> for Features {
+    fn pages(_e: Self) -> Vec<bx.ext.Page> {
+        [
+            bx.ext.Page { id: BOOKMARKS_PAGE, title: "Bookmarks", icon: .BookmarkFilled }
+            bx.ext.Page { id: COLORS_PAGE, title: "Colors", icon: .Appearance }
+        ]
+    }
+
+    fn draw_page(e: Self, k: bx.kit.Kit, id: str, width: f32, mut v: ui.View<FeatureEvent>) {
+        if id == COLORS_PAGE {
+            v.scope(COLORS_PAGE, |move m: bx.colors_ui.Event| -> FeatureEvent { .Colors(move m) }) { mut v => e.colors.page(k, mut v) }
+        } else {
+            v.scope(BOOKMARKS_PAGE, |move m: bx.bookmarks_ui.Event| -> FeatureEvent { .Bookmarks(move m) }) { mut v => e.bookmarks.page(k, width, mut v) }
+        }
+    }
+
+    fn page_keys(e: Self, id: str, scope: ui.Id) -> Option<ui.Id> {
+        if id == COLORS_PAGE { e.colors.keys(scope.child(COLORS_PAGE)) } else { e.bookmarks.keys(scope.child(BOOKMARKS_PAGE)) }
+    }
+
+    fn draw_layer(_e: Self, _k: bx.kit.Kit, _pane: u64, mut _v: ui.View<FeatureEvent>) {}
+
+    fn draw_over(e: Self, k: bx.kit.Kit, mut v: ui.View<FeatureEvent>) {
+        let page = bx.shell.page_scope(window_root()).child(BOOKMARKS_PAGE)
+        v.scope(BOOKMARKS_PAGE, |move m: bx.bookmarks_ui.Event| -> FeatureEvent { .Bookmarks(move m) }) { mut v => e.bookmarks.draw_over(k, e.look, page, mut v) }
+        v.scope("preferences", |move m: bx.prefs_ui.Event| -> FeatureEvent { .Preferences(move m) }) { mut v => e.prefs.draw_over(k, mut v) }
+        v.scope("store", |move m: bx.store_ui.Event| -> FeatureEvent { .Store(move m) }) { mut v => e.store.draw_over(k, mut v) }
+        v.scope("palette", |move m: bx.palette_ui.Event| -> FeatureEvent { .Palette(move m) }) { mut v => e.palette.view(k, mut v, |move m| move m) }
+        v.scope("welcome", |move m: bx.welcome_ui.Event| -> FeatureEvent { .Welcome(move m) }) { mut v => e.welcome.draw_over(k, mut v) }
+    }
+
+    fn over(e: Self, scope: ui.Id) -> Option<ui.Id> {
+        if e.welcome.open { return .Some(ui.Id.none()) }
+        if e.palette.open { return .Some(bx.palette_ui.field_id(scope.child("palette"))) }
+        if e.prefs.over(scope.child("preferences")) is .Some(id) { return .Some(id) }
+        if e.store.over(scope.child("store")) is .Some(id) { return .Some(id) }
+        e.bookmarks.over(scope.child(BOOKMARKS_PAGE))
+    }
+
+    fn wants(_e: Self) -> Vec<bx.icons.Want> {
+        let out = bx.palette_ui.wants()
+        out.append_move(bx.bookmarks_ui.wants())
+        out.append_move(bx.colors_ui.wants())
+        out.append_move(bx.prefs_ui.wants())
+        out.append_move(bx.store_ui.wants())
+        out
+    }
+
+    fn run(mut e: Self, a: bx.keys.Action, keymap: bx.keys.Keymap) -> bool {
+        match a {
+            // Its shortcut also closes it, but opens nothing over a dialog.
+            .CommandPalette => if e.palette.open { e.palette.open = false } else if !e.is_busy() { e.show_palette(keymap) }
+            .Preferences => if e.prefs.open { e.prefs.close() } else if !e.is_busy() {
+                e.palette.open = false
+                e.prefs.show()
+            }
+            .Store => if e.store.open { e.store.close() } else if !e.is_busy() { let _ = e.show_store(.Themes) }
+            .Bookmarks => e.asks.push(.ShowPage(BOOKMARKS_PAGE))
+            .Colors => {
+                e.colors.open()
+                e.asks.push(.ShowPage(COLORS_PAGE))
+            }
+            _ => return false
+        }
+        true
+    }
+
+    fn update(mut e: Self, move msg: FeatureEvent, mut cmds: ui.Cmds<FeatureEvent>) -> bool {
+        match move msg {
+            .Palette(m) => {
+                if e.palette.update(move m, mut cmds) is .Some(target) {
+                    match target {
+                        .Action(a) => e.asks.push(.Act(a))
+                        .Bookmark(id) => e.bookmarks.asks.push(.Fetch { id, use: .Run })
+                        .Preferences(page) => e.prefs.show(page)
+                        .AssetUpdates => { let _ = e.show_store(.Updates) }
+                    }
+                }
+                !e.palette.open
+            }
+            .Bookmarks(m) => e.bookmarks.update(move m, mut cmds)
+            .Colors(m) => e.colors.update(move m, mut cmds)
+            .Preferences(m) => e.prefs.update(move m, mut cmds)
+            .Store(m) => e.store.update(move m, mut cmds)
+            .Welcome(m) => e.welcome.update(move m)
+        }
+    }
+}
+
+/// Where the bookmarks are, and where their filled-in scripts go. Prepared screens have none.
+priv struct Shelf { library: bx.bookmarks.Library, runs: str }
+
+priv fn open_shelf(place: bx.core.Place) -> Shelf needs { std.sys.Fs, std.sys.Stdio } {
+    // Folders that a session cleans up itself may forbid to run what is in them.
+    let runs = std.path.join(place.config_dir, "cache/bookmarks/runs")
+    bx.bookmarks.clean_runs(runs)
+    let library = bx.bookmarks.open(std.path.join(place.config_dir, "bookmarks"))
+    if library.problem is .Some(why) { say("cannot read the bookmarks: $why") }
+    Shelf { library: move library, runs }
+}
+
+/// Carries out what the features ask for. Returns whether the window has to be drawn again.
+priv fn serve(mut f: bx.shell.Frame<Features>, mut shelf: Option<Shelf>, mut kept: Memory) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let done = false
+    while true {
+        let own: Vec<FeatureAsk> = std.mem.replace(mut f.ext.asks, [])
+        let colors: Vec<bx.colors_ui.Ask> = std.mem.replace(mut f.ext.colors.asks, [])
+        let marks: Vec<bx.bookmarks_ui.Ask> = std.mem.replace(mut f.ext.bookmarks.asks, [])
+        if own.is_empty() && colors.is_empty() && marks.is_empty() { return done }
+        done = true
+        for ask in own { match ask {
+            .Act(a) => { let _ = f.act(a) }
+            .ShowPage(id) => f.show_page(id)
+        } }
+        for ask in colors {
+            let (name, chosen) = match ask { .Preview(n) => (n.clone(), false), .Choose(n) => (n.clone(), true) }
+            f.set_palette(name)
+            kept.settings.palette = name
+            f.ext.set_look(kept.settings)
+            if chosen {
+                kept.save()
+                kept.is_new = true
+            }
+        }
+        let owned = move shelf
+        shelf = .None
+        if move owned is .Some(s) {
+            if !marks.is_empty() { kept.has_new_lists = true }
+            for ask in marks { s.carry_out(ask, mut f) }
+            shelf = .Some(move s)
+        }
+    }
+    done
+}
+
+priv fn tell(mut f: bx.shell.Frame<Features>, title: str, text: str) { f.toasts.push(bx.shell.Message { title: title.clone(), text: text.clone(), key: "bookmarks" }) }
+
+priv fn Shelf.carry_out(mut s: Shelf, ask: bx.bookmarks_ui.Ask, mut f: bx.shell.Frame<Features>) needs { std.sys.Fs, std.sys.Random } {
+    match ask {
+        .Fetch { id, use } => {
+            let item = s.library.fresh(id)
+            let .Some(i) = item else { return }
+            if use == .Edit {
+                f.ext.bookmarks.edit(.Some(i.clone()))
+                return
+            }
+            let .Some(script) = i.script else {
+                tell(mut f, "", "This bookmark's script is gone")
+                f.ext.set_items(s.library.items)
+                return
+            }
+            if use == .Copy {
+                f.with_terminal() { mut p => p.copy_this(script) }
+                tell(mut f, "", "Script copied to the clipboard")
+                return
+            }
+            if use == .RunInNewTab { let _ = f.open_tab() }
+            f.ext.bookmarks.offer(i)
+            return
+        }
+        .Save { id, name, script } => {
+            try {
+                let saved = if id is .Some(i) { s.library.update(i, name, script)?; i.clone() } else { s.library.add(name, script)? }
+                f.ext.bookmarks.saved(saved)
+            } catch { e => f.ext.bookmarks.saved("", .Some(e.why)) }
+        }
+        .Rename { id, name } => try { s.library.rename(id, name)? } catch { e => tell(mut f, "Could not rename the bookmark", e.why) }
+        .Delete(id) => try { s.library.delete(id)? } catch { e => tell(mut f, "Could not delete the bookmark", e.why) }
+        .Place { id, to } => try { s.library.move_to(id, to)? } catch { e => tell(mut f, "Could not save the new order", e.why) }
+        .Run { filename, script } => {
+            try {
+                let line = bx.bookmarks.run_command(bx.bookmarks.write_run(s.runs, filename, script)?)
+                f.with_terminal() { mut p => p.type_text(line) }
+            } catch { e => tell(mut f, "Could not run the bookmark", e.why) }
+            return
+        }
+    }
+    f.ext.set_items(s.library.items)
+}
+
+/// Shows the shortcuts and the bookmarks.
+priv fn show_lists(mut f: bx.shell.Frame<Features>, k: Memory, shelf: Option<Shelf>) {
+    f.set_keymap(k.keymap)
+    f.ext.prefs.keymap = k.keymap.clone()
+    if shelf is .Some(s) { f.ext.set_items(s.library.items) }
+}

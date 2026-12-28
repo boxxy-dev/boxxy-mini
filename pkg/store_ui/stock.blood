@@ -1,0 +1,115 @@
+/// What the store has, what of it is installed, and what is being done about it. The app owns it, and
+/// all windows show the same.
+namespace bx.store_ui
+
+@derive(std.Eq, std.Show)
+pub enum Load {
+    Idle
+    Loading
+    /// There is no catalog at all, for this reason.
+    Failed(str)
+}
+
+/// How far a theme is that is being installed or updated.
+@derive(std.Eq, std.Show)
+pub enum Stage { Waiting, Running, Done, Failed(str) }
+
+/// An install or an update. Finished updates stay until the next check.
+@derive(std.Eq, std.Show)
+pub struct Progress {
+    pub slug: str
+    /// The version that it had before. Empty for a theme that is new here.
+    pub from: str = ""
+    pub stage: Stage = .Waiting
+}
+
+pub struct Stock {
+    pub items: Vec<bx.store.Item> = []
+    /// One for each item.
+    pub states: Vec<bx.store.State> = []
+    pub load: Load = .Idle
+    /// Why the catalog may be out of date, or nothing.
+    pub notice: str = ""
+    pub jobs: Vec<Progress> = []
+    /// The themes in use: one, or two that follow the desktop.
+    pub used: Vec<str> = []
+    /// The palette of the terminal.
+    pub palette: str = ""
+}
+
+/// An update that is there, is being installed or was installed just now.
+pub struct Update {
+    pub item: bx.store.Item
+    pub from: str
+    /// The version that comes, told apart also when its number stays the same.
+    pub to: str
+    pub edited: bool
+    /// What changes, in words.
+    pub changes: str
+    pub stage: Option<Stage>
+}
+
+/// Whether it can be started.
+pub fn Update.is_open(u: Update) -> bool { u.stage is .None | .Some(.Failed(_)) }
+pub fn Update.is_running(u: Update) -> bool { u.stage is .Some(.Waiting) | .Some(.Running) }
+pub fn Update.is_done(u: Update) -> bool { u.stage is .Some(.Done) }
+
+pub fn Stock.find(s: Stock, slug: str) -> Option<u64> {
+    for i in 0..s.items.len() { if s.items[i].theme.id == slug { return .Some(i) } }
+    .None
+}
+
+pub fn Stock.item(s: Stock, slug: str) -> Option<bx.store.Item> { .Some(s.items[s.find(slug)?].clone()) }
+
+pub fn Stock.state(s: Stock, slug: str) -> bx.store.State {
+    let .Some(i) = s.find(slug) else { return .Missing }
+    if i < s.states.len() { s.states[i].clone() } else { .Missing }
+}
+
+pub fn Stock.job(s: Stock, slug: str) -> Option<Progress> {
+    for j in s.jobs { if j.slug == slug { return .Some(j.clone()) } }
+    .None
+}
+
+/// Whether something is being done with a theme, so that nothing else may start.
+pub fn Stock.is_busy(s: Stock, slug: str) -> bool { s.jobs.any({ j => j.slug == slug && j.stage is .Waiting | .Running }) }
+
+pub fn Stock.is_used(s: Stock, slug: str) -> bool {
+    let .Some(local) = s.state(slug).local() else { return false }
+    s.used.any({ u => std.text.eq_ignore_ascii_case(u, local) })
+}
+
+/// The same theme in the other mode, if the store has it.
+pub fn Stock.partner(s: Stock, item: bx.store.Item) -> Option<bx.store.Item> {
+    let other = s.item(item.theme.partner.clone()?)?
+    if other.theme.dark == item.theme.dark { .None } else { .Some(other) }
+}
+
+/// Without the `v` that some have.
+fn number(version: str) -> str { if version.starts_with("v") { version[1..].clone() } else { version.clone() } }
+
+/// All updates, by name.
+pub fn Stock.updates(s: Stock) -> Vec<Update> {
+    let out: Vec<Update> = []
+    for i in 0..s.items.len() {
+        let item = s.items[i].clone()
+        let state = s.state(item.theme.id)
+        let job = s.job(item.theme.id)
+        let from = if job is .Some(j) { j.from.clone() } else { "" }
+        if state is .Outdated { version, .. } { from = version.clone() }
+        // A theme that is installed for the first time is no update.
+        if from.is_empty() { continue }
+        let to = number(item.theme.version.clone() ?? "")
+        if number(from) == to { to.push(" (${item.sum[..7]})") }
+        out.push(Update { item, from: number(from), to, edited: state.is_edited(), changes: state.changes(), stage: if job is .Some(j) { .Some(j.stage.clone()) } else { .None } })
+    }
+    out.sort_by { a, b => std.text.lower(a.item.theme.name).cmp(std.text.lower(b.item.theme.name)) }
+    out
+}
+
+/// How many updates are not installed yet.
+pub fn Stock.pending(s: Stock) -> u64 {
+    let n: u64 = 0
+    for u in s.updates() { if !u.is_done() { n += 1 } }
+    n
+}

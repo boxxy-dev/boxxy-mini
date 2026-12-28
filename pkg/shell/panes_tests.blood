@@ -1,0 +1,216 @@
+/// Panes, the menu on a right click, and close protection.
+namespace bx.shell
+
+/// Tab 1 with the panes 1 and 3 side by side, and tab 2 with pane 2.
+priv fn two_tabs() -> Rig {
+    let r = Rig.new(2)
+    let _ = r.f.split(.Right)
+    r.settle()
+    r
+}
+
+priv fn width_of(r: Rig, i: u64) -> f32 { r.f.live[i].pane.room() }
+
+/// Where a pane is in the window.
+priv fn place_of(r: Rig, pane: u64) -> bx.splits.Area {
+    let l = layout(r.f)
+    let a = r.f.area_of(pane) ?? bx.splits.Area { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    bx.splits.Area { x: a.x + l.left, y: a.y + l.header, ..a }
+}
+
+priv fn move_to(mut r: Rig, x: f32, y: f32) { r.send(.Move { x, y }) }
+
+/// Takes the handle of a pane, `grab` points below its upper edge.
+priv fn take(mut r: Rig, pane: u64, grab: f32 = 10.0) -> (f32, f32) {
+    let a = place_of(r, pane)
+    let x = a.x + a.w * 0.5
+    move_to(mut r, x, a.y + 60.0)
+    move_to(mut r, x, a.y + 10.0)
+    move_to(mut r, x, a.y + 11.0)
+    move_to(mut r, x, a.y + grab)
+    r.send(.Down { x, y: a.y + grab })
+    (x, a.y + grab)
+}
+
+priv fn click(mut r: Rig, x: f32, y: f32) {
+    r.press((x, y))
+    r.let_go((x, y))
+}
+
+priv fn panes(r: Rig, tab: u64) -> Vec<u64> { r.f.tabs.items[tab].panes.panes() }
+
+test "a new pane gets the keyboard, and a click or a shortcut moves it" {
+    let r = two_tabs()
+    assert panes(r, 0) == [1, 3] && r.f.active_pane() == .Some(3)
+    assert r.w.focused() == bx.pane.screen_id(pane_id(ui.key("root"), 3))
+    assert r.f.live[2].pane.is_focused() && !r.f.live[0].pane.is_focused()
+    assert r.f.live[0].pane.dimmed && !r.f.live[2].pane.dimmed
+    assert r.f.live[2].folder == .Some("/home/me/tab0")
+    let a = place_of(r, 1)
+    click(mut r, a.x + 50.0, a.y + 200.0)
+    assert r.f.active_pane() == .Some(1) && r.f.live[0].pane.is_focused()
+    assert r.w.focused() == bx.pane.screen_id(pane_id(ui.key("root"), 1))
+    assert r.f.run(.FocusRight) && r.f.active_pane() == .Some(3)
+    assert r.f.run(.SwapLeft) && panes(r, 0) == [3, 1] && r.f.active_pane() == .Some(3)
+}
+
+test "a maximized pane hides the others, which keep their size" {
+    let r = two_tabs()
+    let small = width_of(r, 0)
+    assert r.f.run(.ToggleMaximize)
+    r.tell(.Wake)
+    assert width_of(r, 2) > small * 1.9 && width_of(r, 0) == small
+    assert r.f.area_of(1) is .None
+    assert r.f.run(.ToggleMaximize) && width_of(r, 2) < small * 1.1
+}
+
+test "the line between panes follows the pointer, and two clicks put it in the middle" {
+    let r = two_tabs()
+    let left = place_of(r, 1)
+    // The panes beside it start two points further.
+    let edge = left.x + left.w
+    r.press((edge - 2.0, 300.0))
+    assert r.f.cursor() is .ResizeEW
+    move_to(mut r, edge + 98.0, 500.0)
+    assert (place_of(r, 1).w - left.w - 100.0).abs() < 1.5
+    r.let_go((edge + 98.0, 500.0))
+    assert r.f.grip is .None && r.w.focused() == bx.pane.screen_id(pane_id(ui.key("root"), 3))
+    let line = r.f.tabs.items[0].panes.layout(1200.0, 756.0).1[0].id
+    let e = ui.InputEvent { kind: .Down { button: .Left, clicks: 2 }, x: 1.0, y: 9.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 7.0, h: 700.0 }, mods: ui.Mods {}, time_ns: 0 }
+    r.tell(.Line { id: line, input: move e })
+    assert (place_of(r, 1).w - left.w).abs() < 1.5
+}
+
+test "the handle stays in hand wherever it is taken" {
+    for grab in [4.0f32, 10.0, 18.0] { for away in [-30.0f32, 80.0] {
+        let r = two_tabs()
+        let at = take(mut r, 3, grab)
+        assert r.f.carry is .Some(_)
+        move_to(mut r, at.0, at.1 + away * 0.5)
+        move_to(mut r, at.0, at.1 + away)
+        assert r.f.carry is .Some(c) && c.moves && c.pane == 3
+        r.key(.Escape, ui.Mods {})
+        assert r.f.carry is .None && panes(r, 0) == [1, 3]
+        assert r.w.focused() == bx.pane.screen_id(pane_id(ui.key("root"), 3))
+    } }
+}
+
+test "a carried pane lights up half of the one below, and drops there" {
+    let r = two_tabs()
+    let _ = take(mut r, 3)
+    let a = place_of(r, 1)
+    move_to(mut r, a.x + a.w * 0.5, a.y + a.h * 0.9)
+    assert r.f.carry is .Some(c) && c.drop == .Some(.Beside { pane: 1, side: .Down })
+    let half = r.w.rect_of(ui.key("root").child("content").child("column").child("terminal").child("drop").child("half")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    assert (half.y - a.y - a.h * 0.5).abs() < 1.5 && (half.w - a.w).abs() < 1.5
+    r.let_go((a.x + a.w * 0.5, a.y + a.h * 0.9))
+    assert panes(r, 0) == [1, 3] && (place_of(r, 1).h - a.h * 0.5).abs() < 2.0
+    assert r.f.carry is .None && r.f.active_pane() == .Some(3)
+}
+
+test "staying over a tab shows it, and the pane drops next to a pane in there" {
+    let r = two_tabs()
+    let _ = take(mut r, 3)
+    let tab = r.tab(1)
+    move_to(mut r, tab.0, tab.1)
+    assert r.f.tabs.active == 0
+    assert r.f.carry is .Some(c) && c.drop == .Some(.Tab(2)) && c.waits == .Some((2, SHOW_TAB_AFTER))
+    r.f.tick(SHOW_TAB_AFTER - 1)
+    assert !r.f.show_waiting_tab()
+    r.f.tick(SHOW_TAB_AFTER)
+    assert r.f.show_waiting_tab() && r.f.tabs.active == 1
+    r.tell(.Wake)
+    let a = place_of(r, 2)
+    move_to(mut r, a.x + a.w * 0.5, a.y + a.h * 0.9)
+    assert r.f.carry is .Some(c) && c.drop == .Some(.Beside { pane: 2, side: .Down })
+    r.let_go((a.x + a.w * 0.5, a.y + a.h * 0.9))
+    assert panes(r, 0) == [1] && panes(r, 1) == [2, 3]
+    assert r.f.active_pane() == .Some(3) && r.f.live.len() == 3 && r.f.gone.is_empty()
+}
+
+test "a tab goes with the last pane that is moved out of it" {
+    let r = two_tabs()
+    assert r.f.move_pane(2, 1, .Up)
+    assert r.order() == [1] && panes(r, 0) == [2, 1, 3] && r.f.active_pane() == .Some(2)
+    assert !r.f.move_pane(2, 2, .Up) && r.f.live.len() == 3
+}
+
+test "closing a pane gives the keyboard to another one, and the last one closes the tab" {
+    let r = two_tabs()
+    r.f.request_close(.Pane(3))
+    r.settle()
+    assert panes(r, 0) == [1] && r.f.gone.len() == 1 && r.f.live[0].pane.is_focused()
+    assert r.w.focused() == bx.pane.screen_id(pane_id(ui.key("root"), 1))
+    r.f.request_close(.Pane(1))
+    assert r.order() == [2]
+    assert r.f.scope_now(.Pane(2)) == .Window
+    r.f.request_close(.Pane(2))
+    assert r.f.asks == [.Close]
+}
+
+test "the question keeps the keyboard, and only its answer ends programs" {
+    let r = two_tabs()
+    r.f.ask_to_close(.Pane(3), ["make", "vim"])
+    r.settle()
+    assert r.f.question.open && !r.f.live[2].pane.is_focused() && r.w.focused() != bx.pane.screen_id(pane_id(ui.key("root"), 3))
+    r.key(.Escape, ui.Mods {})
+    assert !r.f.question.open && panes(r, 0) == [1, 3] && r.f.live[2].pane.is_focused()
+    r.f.ask_to_close(.Others(1), ["make"])
+    r.tell(.Answer(true))
+    assert r.order() == [1] && !r.f.question.open
+    r.f.ask_to_close(.Window, ["make"])
+    r.tell(.Answer(true))
+    assert r.f.asks == [.Close]
+}
+
+test "the question goes away when nothing is left of what it was about" {
+    let r = two_tabs()
+    r.f.ask_to_close(.Pane(3), ["make"])
+    r.f.close_pane(1)
+    assert r.f.question.open
+    // What was one pane of two is the tab now.
+    assert r.f.scope_now(r.f.question.scope) == .Tab(1)
+    r.f.close_pane(3)
+    assert !r.f.question.open && r.order() == [2]
+}
+
+test "the menu stays in the window, acts on its pane and gives the keyboard back" {
+    let r = two_tabs()
+    r.f.live[2].pane.show("https://example.org", 0)
+    r.f.open_context(3, 590.0, 740.0, .Some("https://example.org"))
+    r.settle()
+    assert !r.f.live[2].pane.is_focused() && r.f.context is .Some(_)
+    r.key(.Escape, ui.Mods {})
+    assert r.f.context is .None && r.f.live[2].pane.is_focused()
+    r.f.open_context(3, 10.0, 10.0)
+    r.tell(.Context(.SplitDown))
+    assert panes(r, 0) == [1, 3, 4] && r.f.context is .None && r.f.active_pane() == .Some(4)
+    r.f.open_context(3, 10.0, 10.0)
+    r.tell(.Context(.CloseSplit))
+    assert panes(r, 0) == [1, 4]
+}
+
+test "popups turn to the other side where there is no room" {
+    assert beside(10.0, 200.0, 1000.0) == 10.0
+    assert beside(900.0, 200.0, 1000.0) == 700.0
+    assert beside(150.0, 200.0, 300.0) == 92.0
+}
+
+test "the search bar has the keyboard while the user types in it, and shortcuts still work" {
+    let r = two_tabs()
+    assert r.f.run(.Search)
+    r.settle()
+    let field = bx.pane.search_id(pane_id(ui.key("root"), 3))
+    assert r.w.focused() == field && r.w.rect_of(field) is .Some(_) && !r.f.live[2].pane.is_focused()
+    r.send(.Commit { text: "x" })
+    r.key(.Enter, ui.Mods {})
+    assert r.w.focused() == field && r.f.live[2].pane.is_typing_search()
+    r.key(.Char { ch: 116 }, CTRL_SHIFT)
+    assert r.f.tabs.items.len() == 3
+    assert r.w.focused() != field
+    let _ = r.f.tabs.select(0)
+    r.settle()
+    assert r.w.focused() == field
+    r.key(.Escape, ui.Mods {})
+    assert !r.f.live[2].pane.is_searching() && r.w.focused() == bx.pane.screen_id(pane_id(ui.key("root"), 3))
+}

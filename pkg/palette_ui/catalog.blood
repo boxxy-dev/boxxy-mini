@@ -1,0 +1,149 @@
+/// The commands of the palette, in the order in which they show without a search.
+namespace bx.palette_ui
+
+/// What a command does.
+@derive(std.Eq, std.Show)
+pub enum Target {
+    Action(bx.keys.Action)
+    /// A page of the preferences.
+    Preferences(str)
+    /// A bookmark, by its id.
+    Bookmark(str)
+    /// The updates of what came from the store.
+    AssetUpdates
+}
+
+@derive(std.Eq, std.Show)
+pub struct Command {
+    pub title: str
+    /// The small second line, which can be searched for too.
+    pub id: str
+    pub target: Target
+    /// The keys of its shortcut.
+    pub keycaps: Vec<str> = []
+    /// More words to find it by, with commas between them.
+    pub keywords: str = ""
+}
+
+/// `title` and `id` are for actions that are called something else here than in the list of shortcuts.
+priv struct Listed { action: bx.keys.Action, title: str = "", id: str = "" }
+
+/// Every action but the palette itself and the numbers of tabs.
+priv const ACTIONS: [Listed; 40] = [
+    // Window and tabs
+    Listed { action: .NewWindow }
+    Listed { action: .NewTab }
+    Listed { action: .CloseTab }
+    Listed { action: .TabOverview }
+    Listed { action: .ToggleHeader }
+    Listed { action: .NextTab }
+    Listed { action: .PrevTab }
+    Listed { action: .OpenInFiles }
+    // Terminal
+    Listed { action: .Copy }
+    Listed { action: .Paste }
+    Listed { action: .SelectAll }
+    Listed { action: .CopyLastOutput }
+    Listed { action: .Search, title: "Search in Terminal" }
+    Listed { action: .ToggleViMode }
+    Listed { action: .PrevPrompt }
+    Listed { action: .NextPrompt }
+    Listed { action: .OpenScrollback }
+    Listed { action: .ClearScrollback }
+    Listed { action: .ResetTerminal }
+    Listed { action: .ZoomIn }
+    Listed { action: .ZoomOut }
+    Listed { action: .ResetZoom }
+    // Split panes
+    Listed { action: .SplitRight, id: "split-vertical" }
+    Listed { action: .SplitDown, id: "split-horizontal" }
+    Listed { action: .ClosePane, id: "close-split" }
+    Listed { action: .ToggleMaximize }
+    Listed { action: .EqualizeSplits }
+    Listed { action: .FocusLeft, title: "Focus Pane Left" }
+    Listed { action: .FocusRight, title: "Focus Pane Right" }
+    Listed { action: .FocusUp, title: "Focus Pane Up" }
+    Listed { action: .FocusDown, title: "Focus Pane Down" }
+    Listed { action: .SwapLeft, title: "Swap Pane Left" }
+    Listed { action: .SwapRight, title: "Swap Pane Right" }
+    Listed { action: .SwapUp, title: "Swap Pane Up" }
+    Listed { action: .SwapDown, title: "Swap Pane Down" }
+    // Sidebar and preferences
+    Listed { action: .ToggleSidebar }
+    Listed { action: .Bookmarks }
+    Listed { action: .Store }
+    Listed { action: .Colors }
+    Listed { action: .Preferences }
+]
+
+priv struct PageOf { page: str, id: str, title: str, keywords: str }
+
+/// The pages of the preferences, in the order of their sidebar.
+priv const PAGES: [PageOf; 6] = [
+    PageOf { page: "terminal", id: "pref.terminal", title: "Terminal", keywords: "preferences, settings, appearance, font, cursor, opacity, frosted glass, padding, layout, previews, smart tab naming, hide_headerbar" }
+    PageOf { page: "themes", id: "pref.themes", title: "Themes", keywords: "preferences, settings, app themes, dark mode, light mode, accent color, community themes, color scheme" }
+    PageOf { page: "integrations", id: "pref.desktop-integrations", title: "Desktop Integrations", keywords: "preferences, settings, gnome, cosmic, nautilus, files, extension" }
+    PageOf { page: "shortcuts", id: "pref.shortcuts", title: "Shortcuts", keywords: "preferences, settings, keyboard shortcuts, keybindings, hotkeys, accelerators" }
+    PageOf { page: "advanced", id: "pref.advanced", title: "Advanced", keywords: "preferences, settings, login shell, custom command, regex" }
+    PageOf { page: "about", id: "pref.about", title: "About", keywords: "preferences, settings, version, commit, license, website, changelog" }
+]
+
+/// All commands but `missing`, with the shortcuts that are really set. `extra` are actions that are no
+/// part of the terminal, with the words of their `Spec`. The pages of the preferences come only with
+/// the preferences.
+pub fn commands(keymap: bx.keys.Keymap, missing: [bx.keys.Action]) -> Vec<Command> {
+    let out: Vec<Command> = []
+    for l in ACTIONS {
+        if l.action == .Preferences { add_extras(mut out, keymap, missing) }
+        if !is_in(l.action, missing) { add(mut out, keymap, l) }
+    }
+    if !is_in(.Preferences, missing) {
+        for p in PAGES { out.push(Command { title: p.title.clone(), id: p.id.clone(), target: .Preferences(p.page.clone()), keywords: p.keywords.clone() }) }
+    }
+    if !is_in(.Store, missing) { out.push(Command { title: "Check for Asset Updates", id: "win.asset-updates", target: .AssetUpdates, keywords: "updates, assets, themes, store" }) }
+    out
+}
+
+/// The actions of the app and of its extension, which are in no list here.
+priv fn add_extras(mut out: Vec<Command>, keymap: bx.keys.Keymap, missing: [bx.keys.Action]) {
+    for s in keymap.specs { if s.action is .Extra(_) && !is_in(s.action, missing) { add(mut out, keymap, Listed { action: s.action }) } }
+}
+
+priv fn is_in(a: bx.keys.Action, list: [bx.keys.Action]) -> bool { list.any({ x => x == a }) }
+
+priv fn add(mut out: Vec<Command>, keymap: bx.keys.Keymap, l: Listed) {
+    for s in keymap.specs {
+        if s.action != l.action { continue }
+        let chords = keymap.chords_for(l.action)
+        out.push(Command {
+            title: if l.title.is_empty() { s.title.clone() } else { l.title.clone() }
+            id: "win.${if l.id.is_empty() { s.id } else { l.id }}"
+            target: .Action(l.action), keycaps: if chords.is_empty() { [] } else { chords[0].keycaps() }, keywords: s.keywords.clone()
+        })
+        return
+    }
+}
+
+/// A command that runs a bookmark. `file` is the name of its script.
+pub fn bookmark(id: str, name: str, file: str) -> Command {
+    let slug = slug_of(name)
+    if slug.is_empty() { slug = slug_of(file) }
+    if slug.is_empty() { slug = "script" }
+    Command { title: "Bookmark: $name", id: "bookmark.$slug", target: .Bookmark(id.clone()), keywords: "bookmark, script, $file" }
+}
+
+/// `Deploy (staging).sh` as `deploy-staging`.
+priv fn slug_of(name: str) -> str {
+    let stem = name.clone()
+    for end in [".sh", ".py"] { if name.ends_with(end) { stem = name[..name.len() - end.len()].clone(); break } }
+    let out: Vec<str> = []
+    let word = ""
+    for ch in stem.chars() {
+        if ch < 128 && std.text.is_alphanumeric(ch) { word.push(std.text.from_scalar(ch).lower()) } else if !word.is_empty() {
+            out.push(word)
+            word = ""
+        }
+    }
+    if !word.is_empty() { out.push(word) }
+    std.text.join(out, "-")
+}

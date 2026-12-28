@@ -1,0 +1,13 @@
+Package {
+    name: "bx.bookmarks_ui"
+    caps: []
+    deps: [
+        Dep { name: "bx.bookmarks", caps: [] }
+        Dep { name: "bx.icons", caps: [] }
+        Dep { name: "bx.kit", caps: [] }
+        Dep { name: "bx.palettes", caps: [] }
+        Dep { name: "bx.theme", caps: [] }
+        Dep { name: "syntax", source: .Blood, caps: [] }
+        Dep { name: "ui", source: .Blood, caps: [], allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+    ]
+}

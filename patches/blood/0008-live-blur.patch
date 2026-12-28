@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Boxxy Mini <boxxy@localhost>
+Date: Thu, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH] ui.linux: start and stop desktop blur while a window is open
+
+---
+ pkg/ui/linux/wayland_linux.c   | 16 ++++++++++++++--
+ pkg/ui/linux_shell_tests.blood | 11 +++++++++++
+ pkg/ui/window/chrome.blood     |  7 +++++++
+ 3 files changed, 32 insertions(+), 2 deletions(-)
+
+diff --git a/pkg/ui/linux/wayland_linux.c b/pkg/ui/linux/wayland_linux.c
+index d701e50..12e6b79 100644
+--- a/pkg/ui/linux/wayland_linux.c
++++ b/pkg/ui/linux/wayland_linux.c
+@@ -1499,7 +1499,7 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
+         s->deco_mgr = wl_registry_bind(reg, name, &zxdg_decoration_manager_v1_interface, 1);
+     } else if (strcmp(iface, wp_cursor_shape_manager_v1_interface.name) == 0 && !s->cur_mgr) {
+         s->cur_mgr = wl_registry_bind(reg, name, &wp_cursor_shape_manager_v1_interface, 1);
+-    } else if (s->want_blur && strcmp(iface, ext_background_effect_manager_v1_interface.name) == 0 && !s->blur_mgr) {
++    } else if (s->transparent && strcmp(iface, ext_background_effect_manager_v1_interface.name) == 0 && !s->blur_mgr) {
+         s->blur_mgr = wl_registry_bind(reg, name, &ext_background_effect_manager_v1_interface, 1);
+         if (s->blur_mgr) ext_background_effect_manager_v1_add_listener(s->blur_mgr, &blur_l, s);
+ #if UI_LINUX_HAS_TEXT_INPUT
+@@ -1936,9 +1936,21 @@ UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s) {
+     return 1;
+ }
+ 
+-// Requests match ui.begin_window_move, ui.minimize_window and ui.toggle_maximized.
++// Starts or stops blurring behind an open window, which shows with its next frame.
++static uint64_t set_blur(LinuxShell *s, bool on) {
++    if (s->dead || !s->transparent) return 0;
++    s->want_blur = on;
++    if (on || !s->blur) return 1;
++    ext_background_effect_surface_v1_destroy(s->blur);
++    s->blur = NULL;
++    s->blur_w = s->blur_h = s->blur_r = 0u;
++    return 1;
++}
++
++// Requests match ui.begin_window_move, ui.minimize_window, ui.toggle_maximized and ui.set_window_blur.
+ UI_LINUX_INTERNAL uint64_t wayland_chrome_request(LinuxShell *s, uint64_t request) {
+     if (!s->dead && request == 4u) return hide_pointer(s);
++    if (request == 5u || request == 6u) return set_blur(s, request == 5u);
+     if (s->dead || !s->xdg_top || !s->own_titlebar) return 0;
+     switch (request) {
+         case 1u:
+diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
+index 3773c9d..7bf92ba 100644
+--- a/pkg/ui/linux_shell_tests.blood
++++ b/pkg/ui/linux_shell_tests.blood
+@@ -7601,6 +7601,17 @@ int main(void) {
+     assert(!(wayland_chrome_state(&s) & 32u));
+     blur_caps(&s, s.blur_mgr, EXT_BACKGROUND_EFFECT_MANAGER_V1_CAPABILITY_BLUR);
+     assert(wayland_chrome_state(&s) == (1u | 2u | 32u));
++
++    // Blur can stop and start again while the window is open, but not without see-through pixels.
++    assert(wayland_chrome_request(&s, 6u) == 0 && s.blur);
++    s.transparent = true;
++    assert(wayland_chrome_request(&s, 6u) == 1 && !s.blur && !(wayland_chrome_state(&s) & 32u));
++    sync_blur_region(&s);
++    assert(!s.blur);
++    assert(wayland_chrome_request(&s, 5u) == 1);
++    sync_blur_region(&s);
++    assert(s.blur && s.blur_w == 600u && sent(s.blur, 1u, NULL) == 1u);
++    s.transparent = false;
+     s.head = s.tail;
+ 
+     // The outer points of a maximized window are the app's, those of a free one resize it.
+diff --git a/pkg/ui/window/chrome.blood b/pkg/ui/window/chrome.blood
+index 130015f..9469bdc 100644
+--- a/pkg/ui/window/chrome.blood
++++ b/pkg/ui/window/chrome.blood
+@@ -104,6 +104,13 @@ pub fn minimize_window(handle: u64) -> bool needs { ui.ChromeHost } {
+     handle != 0 && ui.ChromeHost.request(handle, 2) == 1
+ }
+ 
++/// Starts or stops blurring the desktop behind an open window. Draw it again afterwards, and see
++/// `chrome_state` for what the compositor made of it. False for a window that opened neither
++/// transparent nor blurred.
++pub fn set_window_blur(handle: u64, on: bool) -> bool needs { ui.ChromeHost } {
++    handle != 0 && ui.ChromeHost.request(handle, if on { 5 } else { 6 }) == 1
++}
++
+ /// Asks to maximize the window, or to restore it. `chrome_state` follows once the compositor agrees.
+ pub fn toggle_maximized(handle: u64) -> bool needs { ui.ChromeHost } {
+     handle != 0 && ui.ChromeHost.request(handle, 3) == 1
+-- 
+2.98.0
+

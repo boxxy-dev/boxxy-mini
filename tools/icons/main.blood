@@ -1,0 +1,92 @@
+/// Turns a folder of icons, SVG and `.gpa`, into the Blood source of `pkg/icons`.
+namespace bx.make_icons
+
+/// Icons only other programs need: those of the AI, and drawings larger than an icon.
+priv const SKIP: [str; 5] = ["ai-slop", "boxxyclaw", "brain", "bedtime", "sleep"]
+priv const PER_FILE: u64 = 40
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs } {
+        let (.Some(from), .Some(to)) = (std.sys.Env.arg(0), std.sys.Env.arg(1)) else {
+            std.sys.Stdio.eprintln("usage: icons FOLDER_WITH_ICONS OUTPUT_FOLDER")
+            return 2
+        }
+        let why = try { generate(from, to)? } catch {
+            std.sys.IoError { path, kind } => "$path: $kind"
+            std.Malformed { .. } => "a file is not UTF-8"
+            Fault.Icon { name, why } => "$name $why"
+        }
+        if why.is_empty() { return 0 }
+        std.sys.Stdio.eprintln("icons: $why")
+        1
+    }
+}
+
+/// Returns an empty text.
+priv fn generate(from: str, to: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Fault } {
+    let icons: Vec<Drawn> = []
+    for entry in std.sys.Fs.list(from)? {
+        let animated = entry.name.ends_with(".gpa")
+        if !animated && !entry.name.ends_with(".svg") { continue }
+        let stem = entry.name[0..entry.name.len() - 4].clone()
+        let name = stem.replace("boxxy-", "").replace("-symbolic", "")
+        if has(SKIP, name) { continue }
+        icons.push(read(name, std.sys.Fs.read_text(std.path.join(from, entry.name))?, animated, animated || stem.ends_with("-symbolic"))?)
+    }
+    icons.sort_by(|a, b| a.name.cmp(b.name))
+    std.sys.Fs.remove_tree(to)?
+    std.sys.Fs.make_dir_all(to)?
+    let files = (icons.len() + PER_FILE - 1) / PER_FILE
+    for f in 0..files {
+        let first = f * PER_FILE
+        let end = std.num.min(first + PER_FILE, icons.len())
+        std.sys.write_text(std.path.join(to, "part_${f + 1}.blood"), part(f + 1, icons.view_of()[first..end]))?
+    }
+    std.sys.write_text(std.path.join(to, "index.blood"), index(icons.view_of(), files))?
+    ""
+}
+
+priv const HEADER: str = "// Written by tools/icons. Change that, not this file.\nnamespace bx.icons\n\n"
+
+/// `edit-find` as `EditFind`, and `3d-box` as `Box3d`, because a name can't start with a digit.
+pub fn variant(name: str) -> str {
+    let words = name.split("-")
+    if std.text.is_ascii_digit(name.byte(0)) { words = [words[1].clone(), words[0].clone()] }
+    let out = ""
+    for w in words { out.push(if w.is_empty() { "" } else { "${std.text.upper(w[0..1])}${w[1..w.len()]}" }) }
+    out
+}
+
+priv fn index(icons: [Drawn], files: u64) -> str {
+    let out = HEADER.clone()
+    out.push("@derive(Copy, std.Eq, std.Hash, std.Show)\npub enum Icon {\n")
+    for i in icons { out.push("    ${variant(i.name)}\n") }
+    out.push("}\n\npub const ALL: [Icon; ${icons.len}] = [\n")
+    for i in icons { out.push("    .${variant(i.name)}\n") }
+    out.push("]\n\n/// How `i` is drawn.\npub fn drawing(i: Icon) -> Drawing {\n    match i {\n")
+    for at in 0..icons.len { out.push("        .${variant(icons[at].name)} => part_${at / PER_FILE + 1}(${at % PER_FILE})\n") }
+    out.push("    }\n}\n")
+    let _ = files
+    out
+}
+
+priv fn part(number: u64, icons: [Drawn]) -> str {
+    let out = HEADER.clone()
+    out.push("fn part_$number(at: u64) -> Drawing {\n    match at {\n")
+    for at in 0..icons.len {
+        let i = icons[at]
+        out.push("        ${if at + 1 == icons.len { "_" } else { "$at" }} => Drawing {\n")
+        out.push("            view: ${std.text.fmt_quoted(i.view)}, tinted: ${i.tinted}\n")
+        if !i.states.is_empty() { out.push("            states: [${std.text.join([std.text.fmt_quoted(s) for s in i.states], ", ")}]\n") }
+        out.push("            parts: [\n")
+        for p in i.parts {
+            out.push("                Part { markup: ${std.text.fmt_quoted(p.markup)}")
+            if !p.states.is_empty() { out.push(", states: ${std.text.fmt_quoted(p.states)}") }
+            if !p.motion.is_empty() { out.push(", motion: .Some(${p.motion})") }
+            out.push(" }\n")
+        }
+        out.push("            ]\n        }\n")
+    }
+    out.push("    }\n}\n")
+    out
+}

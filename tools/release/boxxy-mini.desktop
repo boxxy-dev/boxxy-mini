@@ -1,0 +1,25 @@
+[Desktop Entry]
+Type=Application
+Name=Boxxy Mini
+GenericName=Terminal
+Comment=A fast, GPU-drawn terminal
+Exec=boxxy-mini
+Icon=dev.boxxy.BoxxyMini
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=shell;console;command;prompt;
+StartupNotify=true
+StartupWMClass=dev.boxxy.BoxxyMini
+Actions=new-window;new-tab;
+X-TerminalArgExec=-e
+X-TerminalArgTitle=--title=
+X-TerminalArgDir=--working-directory=
+X-TerminalArgHold=--hold
+
+[Desktop Action new-window]
+Name=New Window
+Exec=boxxy-mini --new-window
+
+[Desktop Action new-tab]
+Name=New Tab
+Exec=boxxy-mini --tab

@@ -1,0 +1,299 @@
+/// A field for scripts: what is in it and what keys do there. `code_view.blood` draws it.
+namespace bx.kit
+
+/// A place in the text. `at` counts the bytes of its line.
+@derive(Copy, std.Eq, std.Ord, std.Show)
+pub struct Spot { pub line: u64 = 0, pub at: u64 = 0 }
+
+/// The text and the selection before a change.
+priv struct Before { lines: Vec<str>, caret: Spot, anchor: Spot }
+
+/// What the clipboard is needed for, see `Code.work`.
+priv enum Clip { Copy(str), Paste }
+
+pub struct Code {
+    /// At least one.
+    pub lines: Vec<str> = [""]
+    pub caret: Spot = Spot {}
+    /// Where the selection started. The same as `caret` without one.
+    pub anchor: Spot = Spot {}
+    pub focused: bool = false
+    /// The column that Up and Down keep to.
+    priv goal: Option<u64> = .None
+    /// How many columns are scrolled out at the left.
+    left: u64 = 0
+    /// Counts what moved the caret, so that the view shows it again.
+    moves: u64 = 0
+    /// The left button is down.
+    held: bool = false
+    /// What an input method is still putting together.
+    composing: str = ""
+    priv past: Vec<Before> = []
+    priv future: Vec<Before> = []
+    /// The last change was typing, which is undone at once.
+    priv typing: bool = false
+    priv clips: Vec<Clip> = []
+}
+
+const TAB: u64 = 4
+priv const INDENT: str = "    "
+priv const UNDO_STEPS: u64 = 200
+
+/// How many columns a part of a line takes.
+fn columns(line: str, from: u64, to: u64) -> u64 { ui.tokens.str_width_range_with(line, from, to, .Unicode, TAB) }
+
+/// The place in a line that is nearest to a column.
+fn at_column(line: str, column: f32) -> u64 {
+    let (at, passed): (u64, u64) = (0, 0)
+    while at < line.len() {
+        let next = std.text.next_grapheme(line, at)
+        let wide = columns(line, at, next)
+        if passed.to_f32() + wide.to_f32() * 0.5 > column { break }
+        passed += wide
+        at = next
+    }
+    at
+}
+
+pub fn Code.of(text: str) -> Code { Code { lines: split(text) } }
+
+priv fn split(text: str) -> Vec<str> { [l.clone() for l in text.replace("\r\n", "\n").split("\n")] }
+
+pub fn Code.text(c: Code) -> str { std.text.join(c.lines, "\n") }
+
+pub fn Code.has_selection(c: Code) -> bool { c.caret != c.anchor }
+
+/// The selection from its start to its end.
+pub fn Code.range(c: Code) -> (Spot, Spot) { if c.anchor < c.caret { (c.anchor, c.caret) } else { (c.caret, c.anchor) } }
+
+pub fn Code.selected(c: Code) -> str {
+    let (from, to) = c.range()
+    if from.line == to.line { return c.lines[from.line][from.at..to.at].clone() }
+    let out = c.lines[from.line][from.at..].clone()
+    for i in from.line + 1..to.line { out.push("\n${c.lines[i]}") }
+    out.push("\n${c.lines[to.line][..to.at]}")
+    out
+}
+
+pub fn Code.select(mut c: Code, from: Spot, to: Spot) {
+    c.anchor = from
+    c.caret = to
+    c.goal = .None
+    c.typing = false
+    c.moves += 1
+}
+
+priv fn Code.remember(mut c: Code) {
+    c.past.push(Before { lines: c.lines.clone(), caret: c.caret, anchor: c.anchor })
+    if c.past.len() > UNDO_STEPS { let _ = try c.past.remove(0) }
+    c.future.clear()
+}
+
+/// Puts text in place of the selection. `typed` changes in a row are undone together.
+pub fn Code.insert(mut c: Code, text: str, typed: bool = false) {
+    if text.is_empty() && !c.has_selection() { return }
+    if !typed || !c.typing || c.has_selection() { c.remember() }
+    let (from, to) = c.range()
+    let parts = split(text)
+    let last = parts.len() - 1
+    let end = Spot { line: from.line + last, at: parts[last].len() + if last == 0 { from.at } else { 0u64 } }
+    parts[0] = "${c.lines[from.line][..from.at]}${parts[0]}"
+    parts[last] = "${parts[last]}${c.lines[to.line][to.at..]}"
+    let lines: Vec<str> = []
+    for i in 0..from.line { lines.push(c.lines[i].clone()) }
+    lines.append_move(move parts)
+    for i in to.line + 1..c.lines.len() { lines.push(c.lines[i].clone()) }
+    c.lines = lines
+    c.select(end, end)
+    c.typing = typed
+}
+
+priv fn Code.travel(mut c: Code, back: bool) {
+    let step = if back { try c.past.pop() } else { try c.future.pop() }
+    let .Ok(b) = move step else { return }
+    let now = Before { lines: c.lines.clone(), caret: c.caret, anchor: c.anchor }
+    if back { c.future.push(move now) } else { c.past.push(move now) }
+    c.lines = b.lines.clone()
+    c.select(b.anchor, b.caret)
+}
+
+fn Code.end(c: Code) -> Spot { Spot { line: c.lines.len() - 1, at: c.lines[c.lines.len() - 1].len() } }
+
+priv fn Code.before(c: Code, s: Spot, by_word: bool) -> Spot {
+    if s.at == 0 { return if s.line == 0 { s } else { Spot { line: s.line - 1, at: c.lines[s.line - 1].len() } } }
+    let line = c.lines[s.line]
+    let at = std.text.prev_grapheme(line, s.at)
+    if by_word {
+        while at > 0 && !is_word_at(line, at) { at = std.text.prev_grapheme(line, at) }
+        while at > 0 && is_word_at(line, std.text.prev_grapheme(line, at)) { at = std.text.prev_grapheme(line, at) }
+    }
+    Spot { line: s.line, at }
+}
+
+priv fn Code.after(c: Code, s: Spot, by_word: bool) -> Spot {
+    let line = c.lines[s.line]
+    if s.at == line.len() { return if s.line + 1 == c.lines.len() { s } else { Spot { line: s.line + 1, at: 0 } } }
+    let at = std.text.next_grapheme(line, s.at)
+    if by_word {
+        while at < line.len() && !is_word_at(line, std.text.prev_grapheme(line, at)) { at = std.text.next_grapheme(line, at) }
+        while at < line.len() && is_word_at(line, at) { at = std.text.next_grapheme(line, at) }
+    }
+    Spot { line: s.line, at }
+}
+
+priv fn is_word_at(line: str, at: u64) -> bool {
+    let ch = std.text.decode_char(line, at).c
+    ch == '_' || std.text.is_alphanumeric(ch)
+}
+
+/// The word or the gap around a place.
+priv fn Code.word_at(c: Code, s: Spot) -> (Spot, Spot) {
+    let line = c.lines[s.line]
+    if line.is_empty() { return (s, s) }
+    let from = if s.at == line.len() { std.text.prev_grapheme(line, s.at) } else { s.at }
+    let kind = is_word_at(line, from)
+    let to = std.text.next_grapheme(line, from)
+    while from > 0 && is_word_at(line, std.text.prev_grapheme(line, from)) == kind { from = std.text.prev_grapheme(line, from) }
+    while to < line.len() && is_word_at(line, to) == kind { to = std.text.next_grapheme(line, to) }
+    (Spot { line: s.line, at: from }, Spot { line: s.line, at: to })
+}
+
+fn Code.go(mut c: Code, to: Spot, select: bool) { c.select(if select { c.anchor } else { to }, to) }
+
+priv fn Code.go_lines(mut c: Code, by: i64, select: bool) {
+    let goal = c.goal ?? columns(c.lines[c.caret.line], 0, c.caret.at)
+    let last = c.lines.len().to_i64() - 1
+    let to = c.caret.line.to_i64() + by
+    // Beyond the first and the last line, it goes to their ends.
+    let spot = if to < 0 { Spot {} } else if to > last { c.end() } else { Spot { line: to.to_u64(), at: at_column(c.lines[to.to_u64()], goal.to_f32()) } }
+    c.go(spot, select)
+    c.goal = .Some(goal)
+}
+
+/// How many bytes of a line are spaces or tabs at its start.
+priv fn indent_of(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && (line.byte(n) == ' ' || line.byte(n) == '\t') { n += 1 }
+    n
+}
+
+priv fn Code.new_line(mut c: Code) {
+    let (from, _) = c.range()
+    let line = c.lines[from.line]
+    let deep = line[..std.num.min(indent_of(line), from.at)].clone()
+    c.insert("\n$deep")
+}
+
+/// Moves the selected lines in or out.
+priv fn Code.indent(mut c: Code, out: bool) {
+    let (from, to) = c.range()
+    if from.line == to.line && !out {
+        c.insert(INDENT[..TAB - columns(c.lines[from.line], 0, from.at) % TAB].clone())
+        return
+    }
+    c.remember()
+    let (anchor, caret) = (c.anchor, c.caret)
+    for i in from.line..=to.line {
+        // A selection that ends at the start of a line leaves that line alone.
+        if i == to.line && to.at == 0 && i > from.line { continue }
+        let line = c.lines[i].clone()
+        if !out {
+            if line.is_empty() { continue }
+            c.lines[i] = "$INDENT$line"
+            if anchor.line == i && anchor.at > 0 { anchor.at += TAB }
+            if caret.line == i && caret.at > 0 { caret.at += TAB }
+        } else {
+            let gone = if line.starts_with("\t") { 1u64 } else {
+                let n: u64 = 0
+                while n < TAB && n < line.len() && line.byte(n) == ' ' { n += 1 }
+                n
+            }
+            c.lines[i] = line[gone..].clone()
+            if anchor.line == i { anchor.at -= std.num.min(gone, anchor.at) }
+            if caret.line == i { caret.at -= std.num.min(gone, caret.at) }
+        }
+    }
+    c.select(anchor, caret)
+}
+
+/// Whether a key does something here. The others go on to whatever the field is in.
+fn takes(key: ui.KeyIn, m: ui.Mods) -> bool {
+    if m.opt || m.ctrl { return false }
+    if key is .Char { ch } { return m.cmd && (ch == 'a' || ch == 'c' || ch == 'x' || ch == 'v' || ch == 'z' || ch == 'y') }
+    if key is .Enter | .Tab { return !m.cmd }
+    key is .Left | .Right | .Up | .Down | .Home | .End | .PageUp | .PageDown | .Backspace | .Delete | .Insert | .Space
+}
+
+/// `page` is how many lines show.
+fn Code.on_key(mut c: Code, key: ui.KeyIn, m: ui.Mods, page: u64) {
+    let (ctrl, shift) = (m.cmd, m.shift)
+    match key {
+        .Left | .Right => {
+            let back = key is .Left
+            let (from, to) = c.range()
+            // Without Shift, a selection only collapses to one of its ends.
+            if c.has_selection() && !shift && !ctrl { c.go(if back { from } else { to }, false) } else { c.go(if back { c.before(c.caret, ctrl) } else { c.after(c.caret, ctrl) }, shift) }
+        }
+        .Up => c.go_lines(-1, shift)
+        .Down => c.go_lines(1, shift)
+        .PageUp => c.go_lines(0 - page.to_i64(), shift)
+        .PageDown => c.go_lines(page.to_i64(), shift)
+        .Home => {
+            let deep = indent_of(c.lines[c.caret.line])
+            c.go(if ctrl { Spot {} } else { Spot { line: c.caret.line, at: if c.caret.at == deep { 0u64 } else { deep } } }, shift)
+        }
+        .End => c.go(if ctrl { c.end() } else { Spot { line: c.caret.line, at: c.lines[c.caret.line].len() } }, shift)
+        .Backspace | .Delete => {
+            if !c.has_selection() { c.anchor = if key is .Backspace { c.before(c.caret, ctrl) } else { c.after(c.caret, ctrl) } }
+            c.insert("")
+        }
+        .Enter => c.new_line()
+        .Tab => c.indent(shift)
+        .Space => c.insert(" ", true)
+        .Insert => if ctrl { c.take_copy() } else if shift { c.clips.push(.Paste) }
+        .Char { ch } => match ch {
+            'a' => c.select(Spot {}, c.end())
+            'c' => c.take_copy()
+            'x' => if c.has_selection() {
+                c.take_copy()
+                c.insert("")
+            }
+            'v' => c.clips.push(.Paste)
+            'z' => c.travel(!shift)
+            'y' => c.travel(false)
+            _ => {}
+        }
+        _ => {}
+    }
+}
+
+priv fn Code.take_copy(mut c: Code) { if c.has_selection() { c.clips.push(.Copy(c.selected())) } }
+
+/// `clicks` selects a word or a line.
+fn Code.on_press(mut c: Code, at: Spot, clicks: u32, extend: bool) {
+    c.held = true
+    if clicks == 2 {
+        let (from, to) = c.word_at(at)
+        c.select(from, to)
+    } else if clicks >= 3 {
+        c.select(Spot { line: at.line, at: 0 }, if at.line + 1 < c.lines.len() { Spot { line: at.line + 1, at: 0 } } else { c.end() })
+        c.held = false
+    } else { c.go(at, extend) }
+}
+
+/// Copies and pastes what keys asked for. Returns whether the text changed. Call it after each turn
+/// of the window's loop.
+pub fn Code.work(mut c: Code, mut w: ui.Window) -> bool needs { ui.WindowHost } {
+    let clips: Vec<Clip> = std.mem.replace(mut c.clips, [])
+    let changed = false
+    for clip in clips {
+        match clip {
+            .Copy(text) => { let _ = w.clipboard_write(text) }
+            .Paste => if w.clipboard_read() is .Some(text) && !text.is_empty() {
+                c.insert(text)
+                changed = true
+            }
+        }
+    }
+    changed
+}

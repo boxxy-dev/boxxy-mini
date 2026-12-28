@@ -1,0 +1,206 @@
+/// Text fields, and rows of a list that are one.
+namespace bx.kit
+
+/// The text of a field and whether the user is in it.
+pub struct Input { pub text: ui.TextField = ui.TextField {}, pub focused: bool = false }
+
+pub enum FieldEvent {
+    Edit(ui.FieldChange)
+    Focus(bool)
+    /// The pen of a row was pressed: go to this field.
+    Start(ui.Id)
+    /// Enter and Escape, only in rows.
+    Submit
+    Cancel
+    /// Home, End, and a key that was let go, only in fields that search a list.
+    First
+    Last
+    KeyUp(ui.KeyIn)
+}
+
+pub fn Input.of(text: str) -> Input {
+    let field = ui.TextField {}
+    field.set(text)
+    Input { text: move field }
+}
+
+pub fn Input.update<Msg>(mut i: Input, move e: FieldEvent, mut cmds: ui.Cmds<Msg>) {
+    match move e {
+        .Edit(change) => { let _ = i.text.apply_change(change) }
+        .Focus(on) => i.focused = on
+        .Start(id) => cmds.focus(id)
+        .Submit | .First | .Last | .KeyUp(_) => {}
+        .Cancel => cmds.focus(ui.Id.none())
+    }
+}
+
+pub struct Field {
+    /// Shown while the field is empty, and what screen readers call it.
+    pub hint: str
+    pub icon: Option<bx.icons.Icon> = .None
+    pub icon_size: f32 = FIELD_ICON
+    /// The color it lies on.
+    pub below: bx.theme.Color
+    pub width: ui.Sizing = .Fill
+    pub height: f32 = 34.0
+    pub mono: bool = false
+    pub invalid: bool = false
+    /// Has no frame of its own, because what it is in is one already.
+    pub bare: bool = false
+    /// The space at its end, for what lies over it there.
+    pub end: f32 = 10.0
+    /// The arrow keys go through a list beside it, so that Home and End do too.
+    pub steers: bool = false
+}
+
+priv const FIELD_ICON: f32 = 16.0
+
+/// A text field in a frame, which has the accent color while the user is in it.
+pub fn Kit.field<Msg>(k: Kit, mut v: ui.View<Msg>, key: str, f: Field, value: Input, send: |move FieldEvent| -> Msg) {
+    let t = k.tokens
+    let left: f32 = if f.icon is .None { 2.0 } else if f.icon_size == FIELD_ICON { 14.0 + FIELD_ICON } else { 9.0 + f.icon_size }
+    let text = if value.text.value.is_empty() { faded(t.card_text, 0.5) } else { t.card_text }
+    let edge = if f.invalid { t.danger.text } else { t.field_border(false) }
+    let look = shaded(ui.Style {
+        radius: t.radius.md, bg: .Some(paint(t.field(t.card, f.below)))
+        border: .Some(paint(edge)), pressed_border: .Some(paint(if f.invalid { edge } else { t.field_border(true) })), hover_border: .Some(paint(edge)), border_w: t.border
+    }, t.shadow_field)
+    if f.bare { look = ui.Style { bg: .Some(ui.Color.clear()), border: .Some(ui.Color.clear()) } }
+    v.stack(key, ui.Box { w: f.width, h: .Fixed(f.height), align: .Start, justify: .Center }) { mut v =>
+        let style = ui.Style {
+            pad: k.field_pad(f.height, left + 8.0, f.end), color: .Some(paint(text)), caret_ink: .Some(paint(t.card_text))
+            font: if f.mono { k.mono(bx.theme.BODY) } else { k.font(bx.theme.BODY) }
+            ..look
+        }
+        v.text_field("text", f.hint, value.text, ui.FieldSpec { h: .Fixed(f.height), style: v.style(style) }, |move c| send(.Edit(move c)))
+        v.on_input(|move e| if f.steers && e.kind is .KeyUp { key } { .Send(send(.KeyUp(key))) } else { focus_reply(move e, send) })
+        if f.steers {
+            v.on_key(.Home, ui.Mods {}, send(.First))
+            v.on_key(.End, ui.Mods {}, send(.Last))
+        }
+        if f.icon is .Some(icon) {
+            v.row("icon", ui.Box { w: .Hug, h: .Fixed(f.height), align: .Center, pad: ui.Insets { left: if f.icon_size == FIELD_ICON { 11.0 } else { 9.0 }, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                k.icon(mut v, "image", bx.icons.Want { icon, size: f.icon_size }, faded(t.card_text, 0.65))
+            }
+        }
+    }
+}
+
+pub struct SearchField {
+    pub hint: str
+    /// The color it lies on.
+    pub below: bx.theme.Color
+    /// Something short at its end, such as how much there is to search.
+    pub badge: str = ""
+    /// See `Field`.
+    pub steers: bool = false
+}
+
+priv const SEARCH_HEIGHT: f32 = 32.0
+
+/// The id of the text in a `search_field` that is drawn with `key` in `scope`, to give it the keyboard.
+pub fn search_id(scope: ui.Id, key: str) -> ui.Id { scope.child(key).child("field").child("text") }
+
+/// A field for a search, with a button that clears it while there is text.
+pub fn Kit.search_field<Msg>(k: Kit, mut v: ui.View<Msg>, key: str, f: SearchField, value: Input, move clear: Msg, send: |move FieldEvent| -> Msg) {
+    let t = k.tokens
+    let has_text = !value.text.value.is_empty()
+    let badge = if f.badge.is_empty() { 0.0f32 } else { 34.0f32 }
+    v.stack(key, ui.Box { h: .Fixed(SEARCH_HEIGHT) }) { mut v =>
+        k.field(mut v, "field", Field { hint: f.hint.clone(), icon: .Some(.EditFind), icon_size: SEARCH_ICON, below: f.below, height: SEARCH_HEIGHT, steers: f.steers, end: 10.0 + badge + if has_text { 26.0 } else { 0.0 } }, value, send)
+        let end = ui.Box { h: .Fill, gap: 6.0, align: .Center, justify: .End, pad: ui.Insets.xy(10.0, 0.0), style: v.style(ui.Style { blocks_input: false }) }
+        v.row("end", end) { mut v =>
+            if !f.badge.is_empty() {
+                let look = ui.Style { radius: 4.0, bg: .Some(paint(t.window)), border: .Some(paint(t.outline(t.ink))), border_w: 1.0 }
+                v.row("badge", ui.Box { w: .Hug, pad: ui.Insets.xy(5.0, 2.0), style: v.style(look) }) { mut v =>
+                    v.text("text", f.badge, v.style(ui.Style { font: ui.Font { face: k.fonts.mono, ..k.font(bx.theme.CAPTION) }, color: .Some(paint(faded(t.card_text, 0.75))) }))
+                }
+            }
+            if has_text {
+                let round = ui.Style { corners: .Circle, hover_bg: .Some(paint(t.window)), focus_for: v.scope_id().child("clear"), focus_ring_only: true }
+                v.row("clear", ui.Box { align: .Center, justify: .Center, style: v.style(round), ..ui.Box.fixed(20.0, 20.0) }) { mut v =>
+                    k.icon(mut v, "icon", bx.icons.Want { icon: .EntryClear, size: CLEAR_ICON }, faded(t.card_text, 0.75))
+                }
+                finish(mut v, "Clear search", false, move clear)
+            }
+        }
+    }
+}
+
+const CLEAR_ICON: f32 = 11.5
+const SEARCH_ICON: f32 = 13.5
+
+/// Leaves one line in the middle of a field. The caret is as high as the room that is left.
+priv fn Kit.field_pad(k: Kit, height: f32, left: f32, right: f32) -> ui.Insets {
+    let y = std.num.max<f32>((height - k.line_of(bx.theme.BODY)) * 0.5 - 1.0, 0.0)
+    ui.Insets { left, top: y, right, bottom: y }
+}
+
+priv fn focus_reply<Msg>(move e: ui.InputEvent, send: |move FieldEvent| -> Msg) -> ui.Reply<Msg> {
+    match e.kind {
+        .Focus => .Send(send(.Focus(true)))
+        .Blur => .Send(send(.Focus(false)))
+        _ => .Pass
+    }
+}
+
+pub struct Entry {
+    pub title: str
+    /// Shown while the field is empty and the user is in it.
+    pub hint: str = " "
+    pub mono: bool = false
+    pub invalid: bool = false
+}
+
+priv const ENTRY_HEIGHT: f32 = 54.0
+
+/// A row of a list that is a text field. Its title moves up when there is text. `actions` draws more
+/// buttons at its end, see `Kit.row_action`.
+@inline
+pub fn Kit.entry_row<Msg: std.Storable>(k: Kit, mut v: ui.View<Msg>, e: Entry, value: Input, send: |move FieldEvent| -> Msg, actions: |mut ui.View<Msg>| -> ()) {
+    let t = k.tokens
+    let small = value.focused || !value.text.value.is_empty()
+    let title = if e.invalid { t.danger.text } else if value.focused { t.accent } else { faded(t.card_text, 0.68) }
+    let quiet = value.text.value.is_empty()
+    let field = v.scope_id().child("entry").child("left").child("text")
+    v.row("entry", ui.Box { min_h: ENTRY_HEIGHT, gap: 8.0, align: .Center, pad: ui.Insets { left: 6.0, top: 7.0, right: 10.0, bottom: 7.0 } }) { mut v =>
+        v.col("left", ui.Box { gap: 1.0 }) { mut v =>
+            if small { v.row("title", ui.Box { pad: ui.Insets.xy(8.0, 0.0) }) { mut v => k.line(mut v, "text", e.title, bx.theme.SUBTITLE, title) } }
+            let ink = if small { faded(t.card_text, if quiet { 0.5 } else { 1.0 }) } else if e.invalid { t.danger.text } else { faded(t.card_text, 0.85) }
+            let high: f32 = if small { 22.0 } else { 40.0 }
+            let style = v.style(ui.Style {
+                pad: k.field_pad(high, 8.0, 8.0), bg: .Some(ui.Color.clear()), border: .Some(ui.Color.clear()), color: .Some(paint(ink)), caret_ink: .Some(paint(t.card_text))
+                font: if e.mono && small { k.mono(bx.theme.BODY) } else { k.font(bx.theme.BODY) }
+            })
+            v.text_field("text", if small { e.hint } else { e.title }, value.text, ui.FieldSpec { h: .Fixed(high), style }, |move c| send(.Edit(move c)))
+            v.on_input(|move e| focus_reply(move e, send))
+            v.on_key(.Enter, ui.Mods {}, send(.Submit))
+            v.on_key(.Escape, ui.Mods {}, send(.Cancel))
+        }
+        v.row("actions", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            k.row_action(mut v, "edit", .DocumentEdit, "Edit ${e.title}", false, send(.Start(field)))
+            actions(mut v)
+        }
+    }
+    // A click beside the text goes to the field too.
+    v.on_click(send(.Start(field)))
+    v.decorative()
+}
+
+/// A small button at the end of a row. Dangerous ones are red.
+pub fn Kit.row_action<Msg>(k: Kit, mut v: ui.View<Msg>, key: str, icon: bx.icons.Icon, name: str, dangerous: bool, move msg: Msg) {
+    let t = k.tokens
+    let p = if dangerous {
+        Paint { fill: bx.theme.TRANSPARENT, text: t.danger.text, hover: t.danger.fill.alpha(0.18), press: t.danger.fill.alpha(0.30) }
+    } else {
+        Paint { fill: bx.theme.TRANSPARENT, text: faded(t.card_text, 0.82), hover: t.hover, press: t.press }
+    }
+    let style = ui.Style { radius: SMALL_RADIUS, ..control(p, false, v.scope_id().child(key)) }
+    v.row(key, ui.Box { align: .Center, justify: .Center, style: v.style(style), ..ui.Box.fixed(28.0, 28.0) }) { mut v =>
+        k.icon(mut v, "icon", bx.icons.Want { icon, size: 14.0 }, p.text)
+    }
+    finish(mut v, name, false, move msg)
+}
+
+/// The corners of small parts that are the same in all styles.
+const SMALL_RADIUS: f32 = 6.0

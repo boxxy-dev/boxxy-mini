@@ -1,0 +1,89 @@
+namespace bx.kit
+
+priv const PLAIN: ui.Mods = ui.Mods {}
+priv const SHIFT: ui.Mods = ui.Mods { shift: true }
+priv const CTRL: ui.Mods = ui.Mods { cmd: true }
+
+priv fn press(mut c: Code, keys: [ui.KeyIn], m: ui.Mods) { for key in keys { c.on_key(key, m, 5) } }
+
+priv fn at(line: u64, at: u64) -> Spot { Spot { line, at } }
+
+test "typing replaces the selection, and is undone at once" {
+    let c = Code.of("one two\r\nthree")
+    assert c.lines == ["one two", "three"] && c.caret == at(0, 0)
+    c.select(at(0, 4), at(1, 5))
+    assert c.selected() == "two\nthree"
+    for t in ["a", "b", "ü"] { c.insert(t, true) }
+    assert c.text() == "one abü" && c.caret == at(0, 8)
+    press(mut c, [.Char { ch: 'z' }], CTRL)
+    assert c.text() == "one two\nthree" && c.selected() == "two\nthree"
+    press(mut c, [.Char { ch: 'y' }], CTRL)
+    assert c.text() == "one abü"
+    press(mut c, [.Backspace, .Left, .Backspace], PLAIN)
+    assert c.text() == "one b"
+    press(mut c, [.Char { ch: 'z' }, .Char { ch: 'z' }], CTRL)
+    assert c.text() == "one abü"
+}
+
+test "a new line is as deep as the one before, and Tab moves lines" {
+    let c = Code.of("    if x; then")
+    c.select(at(0, 14), at(0, 14))
+    press(mut c, [.Enter, .Tab], PLAIN)
+    c.insert("ls")
+    assert c.text() == "    if x; then\n        ls"
+    press(mut c, [.Tab], SHIFT)
+    assert c.lines[1] == "    ls" && c.caret == at(1, 6)
+    c.select(at(0, 2), at(1, 1))
+    press(mut c, [.Tab], PLAIN)
+    assert c.text() == "        if x; then\n        ls" && c.anchor == at(0, 6)
+    press(mut c, [.Tab, .Tab, .Tab], SHIFT)
+    assert c.text() == "if x; then\nls"
+    c.select(at(1, 1), at(1, 1))
+    press(mut c, [.Tab], PLAIN)
+    assert c.lines[1] == "l   s"
+}
+
+test "the caret goes by letters, words, lines and pages" {
+    let c = Code.of("  echo \"grün\" 👩‍💻x\n\nlast line")
+    press(mut c, [.Home], PLAIN)
+    assert c.caret == at(0, 2)
+    press(mut c, [.Home, .Home], PLAIN)
+    press(mut c, [.Right, .Right], CTRL)
+    assert c.caret == at(0, 13)
+    press(mut c, [.End, .Left, .Left], PLAIN)
+    assert c.caret == at(0, 15)
+    // The empty line in between doesn't forget the column.
+    press(mut c, [.Down, .Down], PLAIN)
+    assert c.caret == at(2, 9)
+    press(mut c, [.Up, .Up], SHIFT)
+    assert c.caret == at(0, 15) && c.anchor == at(2, 9)
+    press(mut c, [.PageDown, .Left], PLAIN)
+    assert c.caret == at(2, 8) && !c.has_selection()
+    press(mut c, [.Home], CTRL)
+    press(mut c, [.Up, .Left], PLAIN)
+    assert c.caret == at(0, 0)
+}
+
+test "clicks select a place, a word and a line" {
+    let c = Code.of("ssh -p 22\nls")
+    c.on_press(c.spot(0.4, 5.3), 1, false)
+    assert c.caret == at(0, 5)
+    c.on_press(c.spot(0.4, 1.0), 2, false)
+    assert c.selected() == "ssh"
+    c.on_press(c.spot(0.4, 1.0), 3, false)
+    assert c.selected() == "ssh -p 22\n"
+    assert c.spot(-1.0, 4.0) == at(0, 0) && c.spot(9.0, 0.0) == at(1, 2)
+}
+
+priv fn send(move what: CodeInput) -> CodeEvent { CodeEvent { what: move what, lines: 5, columns: 20 } }
+
+test "it scrolls sideways to the caret, and only its own keys stay" {
+    let c = Code.of("0123456789012345678901234567890123456789")
+    let cmds = ui.Cmds.new<()>()
+    let _ = c.update(send(.Key { key: .End, mods: PLAIN }), mut cmds)
+    assert c.left > 20 && c.left <= 40
+    let _ = c.update(send(.Key { key: .Home, mods: PLAIN }), mut cmds)
+    assert c.left == 0 && !c.update(send(.Sideways(500.0)), mut cmds) && c.left == 21
+    assert c.update(send(.Text("x")), mut cmds)
+    assert !takes(.Escape, PLAIN) && !takes(.Char { ch: 's' }, CTRL) && !takes(.Enter, CTRL) && takes(.Tab, SHIFT)
+}

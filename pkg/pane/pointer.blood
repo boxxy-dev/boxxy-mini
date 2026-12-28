@@ -1,0 +1,544 @@
+/// The pointer in the terminal: selecting text, scrolling, following links, and passing it on to
+/// programs that want it.
+namespace bx.pane
+
+/// A place between two cells, which is where a selection starts and ends.
+@derive(Copy, std.Eq, std.Show)
+struct Edge { row: u64, col: u64 }
+
+struct Pointer {
+    at: Option<(f32, f32)> = .None
+    held: Option<vt.MouseButton> = .None
+    mods: vt.KeyMods
+    clicks: u32 = 0
+    from: (f32, f32)
+    /// The program in the terminal gets this press.
+    owned: bool = false
+    /// Far enough to be a selection rather than a click.
+    moved: bool = false
+    anchor: Edge
+    kind: vt.SelectionKind = .Char
+    told: Option<Spot> = .None
+    wheel: f32 = 0.0
+    /// Part of a step to larger or smaller text.
+    zoom: f32 = 0.0
+    edge_at: Option<u64> = .None
+    /// What the user marks in a program that handles the pointer itself.
+    passive_from: Option<Spot> = .None
+    passive_to: Option<Spot> = .None
+    /// What a program copied last.
+    copied: Option<str> = .None
+}
+
+fn Pointer.new() -> Pointer { Pointer { mods: vt.KeyMods {}, from: (0.0, 0.0), anchor: Edge { row: 0, col: 0 } } }
+
+/// Forgets what is marked in a program.
+fn Pointer.forget(mut q: Pointer) {
+    q.passive_from = .None
+    q.passive_to = .None
+    q.copied = .None
+}
+
+/// The scroll bar.
+@derive(Copy)
+struct Bar {
+    until: Option<u64> = .None
+    /// The pointer is close to it, or on it.
+    near: bool = false
+    over: bool = false
+    /// Where the drag began, and the offset then.
+    drag: Option<(f32, u64)> = .None
+}
+
+priv const SLOP: f32 = 3.0
+priv const EDGE_EVERY: u64 = 25_000_000
+priv const EDGE_MOST: f32 = 12.0
+/// What Blood sends for one step of a mouse wheel.
+priv const NOTCH: f32 = 24.0
+priv const NOTCH_LINES: f32 = 3.0
+priv const ZOOM_STEP: f32 = 40.0
+const BAR_NEAR: f32 = 22.0
+const BAR_TRACK_INSET: f32 = 3.0
+const BAR_MIN_THUMB: f32 = 24.0
+
+priv fn edge_speed(past: f32, cell: f32) -> i64 { std.f32.clamp(std.f32.ceil(past / (cell * 0.65)), 1.0, EDGE_MOST).to_i64() }
+
+/// Lines to scroll while the pointer drags a selection past the upper edge, positive, or the lower.
+priv fn edge_lines(y: f32, start: f32, height: f32, pad: f32, cell: f32) -> i64 {
+    if cell <= 0.0 || height <= 0.0 { return 0 }
+    let top = std.f32.max(pad + cell, 20.0)
+    let bottom = std.f32.max(height - top, top)
+    if y < top && (start >= top || start - y > cell * 0.35 || y <= std.f32.max(pad, 4.0)) { return edge_speed(top - y, cell) }
+    if y > bottom && (start <= bottom || y - start > cell * 0.35 || y >= height - std.f32.max(pad, 4.0)) { return -edge_speed(y - bottom, cell) }
+    0
+}
+
+fn Pane.spot(p: Pane, x: f32, y: f32) -> Spot {
+    let (col, row) = p.state.metrics.hit_cell(x, y, p.state.term.size())
+    Spot { row, col }
+}
+
+/// The first line of the screen, counted from the start of the history.
+fn Pane.top(p: Pane) -> u64 { p.state.term.scrollback_len() - std.num.min(p.state.term.viewport_offset(), p.state.term.scrollback_len()) }
+
+/// The closest edge of a cell for characters, and the cell itself for words and lines.
+fn Pane.edge(p: Pane, x: f32, y: f32, kind: vt.SelectionKind) -> Edge {
+    let m = p.state.metrics
+    let size = p.state.term.size()
+    let row = std.f32.floor((y - m.pad_y) / m.cell_h)
+    if kind is .Word | .Line {
+        let s = p.spot(x, y)
+        return Edge { row: p.top() + s.row, col: s.col }
+    }
+    if row < 0.0 { return Edge { row: p.top(), col: 0 } }
+    if row >= size.rows.to_f32() { return Edge { row: p.top() + size.rows - 1, col: size.cols } }
+    let col = std.f32.clamp(std.f32.ceil((x - m.pad_x) / m.cell_w - 0.5), 0.0, size.cols.to_f32())
+    Edge { row: p.top() + row.to_u64(), col: col.to_u64() }
+}
+
+priv fn cell(row: u64, col: u64) -> vt.AbsPoint { vt.AbsPoint { abs_row: row, col } }
+
+/// The selection between two edges. None if there is nothing between them.
+priv fn between(a: Edge, b: Edge, kind: vt.SelectionKind, cols: u64) -> Option<vt.Selection> {
+    if kind is .Word | .Line { return .Some(vt.Selection { anchor: cell(a.row, a.col), focus: cell(b.row, b.col), kind }) }
+    if kind is .Block {
+        if a.col == b.col { return .None }
+        return .Some(if a.col < b.col {
+            vt.Selection { anchor: cell(a.row, a.col), focus: cell(b.row, b.col - 1), kind }
+        } else {
+            vt.Selection { anchor: cell(a.row, a.col - 1), focus: cell(b.row, b.col), kind }
+        })
+    }
+    let forward = a.row < b.row || (a.row == b.row && a.col <= b.col)
+    let (lo, hi) = if forward { (a, b) } else { (b, a) }
+    if lo.col >= cols { lo = Edge { row: lo.row + 1, col: 0 } }
+    if hi.col == 0 {
+        if hi.row == 0 { return .None }
+        hi = Edge { row: hi.row - 1, col: cols }
+    }
+    if lo.row > hi.row || (lo.row == hi.row && lo.col >= hi.col) { return .None }
+    let (first, last) = (cell(lo.row, lo.col), cell(hi.row, hi.col - 1))
+    .Some(if forward { vt.Selection { anchor: first, focus: last, kind } } else { vt.Selection { anchor: last, focus: first, kind } })
+}
+
+/// The edges that a selection was made from: where it began, and where it goes on.
+priv fn edges_of(s: vt.Selection) -> (Edge, Edge) {
+    let (a, b) = (s.anchor, s.focus)
+    if s.kind is .Word | .Line { return (Edge { row: a.abs_row, col: a.col }, Edge { row: b.abs_row, col: b.col }) }
+    let forward = if s.kind is .Block { a.col <= b.col } else { a.abs_row < b.abs_row || (a.abs_row == b.abs_row && a.col <= b.col) }
+    if forward { (Edge { row: a.abs_row, col: a.col }, Edge { row: b.abs_row, col: b.col + 1 }) } else { (Edge { row: a.abs_row, col: a.col + 1 }, Edge { row: b.abs_row, col: b.col }) }
+}
+
+fn Pane.deselect(mut p: Pane) {
+    if p.state.term.selection() is .None { return }
+    p.state.term.clear_selection()
+    p.refresh()
+}
+
+fn Pane.select(mut p: Pane, a: Edge, b: Edge, kind: vt.SelectionKind) {
+    let next = between(a, b, kind, p.state.term.cols())
+    if next == p.state.term.selection() { return }
+    if next is .Some(s) { p.state.term.set_selection(s) } else { p.state.term.clear_selection() }
+    p.refresh()
+}
+
+/// Brings the end of the selection to the pointer. Output moves lines, and the terminal keeps the
+/// selection at its text, so its beginning comes from there.
+fn Pane.extend(mut p: Pane) {
+    let .Some((x, y)) = p.pointer.at else { return }
+    let q = p.pointer.kind
+    if p.state.term.selection() is .Some(s) {
+        let (a, _) = edges_of(s)
+        p.pointer.anchor = a
+        q = s.kind
+    }
+    p.select(p.pointer.anchor, p.edge(x, y, q), q)
+}
+
+/// Moves the end of the selection with the keyboard. False if `k` is no key for that.
+fn Pane.adjust(mut p: Pane, k: ui.KeyIn, now: u64) -> bool {
+    let .Some(s) = p.state.term.selection() else { return false }
+    let (rows, cols) = (p.state.term.total_rows(), p.state.term.cols())
+    // Words and lines end at cells, and go on from there as characters.
+    let (a, b) = edges_of(if s.kind is .Block { s } else { vt.Selection { kind: .Char, ..s } })
+    match k {
+        .Left => if b.col > 0 { b.col -= 1 } else if b.row > 0 { b = Edge { row: b.row - 1, col: cols - 1 } }
+        .Right => if b.col < cols { b.col += 1 } else if b.row + 1 < rows { b = Edge { row: b.row + 1, col: 1 } }
+        .Up => if b.row > 0 { b.row -= 1 }
+        .Down => if b.row + 1 < rows { b.row += 1 }
+        .Home => { b.col = 0 }
+        .End => { b.col = cols }
+        _ => return false
+    }
+    let top = p.top()
+    let height = p.state.term.rows()
+    // Never stops in the middle of a wide letter.
+    if b.row >= top && b.row < top + height && b.col > 0 && b.col < cols && p.state.term.cell(b.row - top, b.col).width() is .WideTail {
+        if k is .Right { b.col += 1 } else { b.col -= 1 }
+    }
+    p.select(a, b, if s.kind is .Block { .Block } else { .Char })
+    if b.row < top { p.scroll(.Delta((top - b.row).to_i64()), now) }
+    if b.row >= top + height { p.scroll(.Delta(-((b.row + 1 - top - height).to_i64())), now) }
+    true
+}
+
+fn Pane.has_mouse(p: Pane, m: vt.KeyMods) -> bool { !p.vi.keys.active && !(p.state.term.modes().mouse_tracking is .None) && !m.shift }
+
+/// Tells the program in the terminal about the pointer.
+fn Pane.report(mut p: Pane, button: vt.MouseButton, action: vt.MouseAction, m: vt.KeyMods, x: f32, y: f32) {
+    let s = p.spot(x, y)
+    if action is .Move && p.pointer.told == .Some(s) { return }
+    p.pointer.told = .Some(s)
+    let met = p.state.metrics
+    vt.encode_mouse_into(vt.MouseEvent { button, action, mods: m, col: s.col, row: s.row, px_x: std.f32.max((x - met.pad_x) * met.scale_factor, 0.0).to_u32(), px_y: std.f32.max((y - met.pad_y) * met.scale_factor, 0.0).to_u32() }, p.state.term.modes(), mut p.unsent)
+}
+
+priv fn button_of(b: ui.Button) -> vt.MouseButton { match b { .Left => .Left, .Right => .Right, .Middle => .Middle } }
+
+fn Pane.on_input(mut p: Pane, move e: ui.InputEvent, now: u64) {
+    let m = mods_of(e.mods)
+    let (x, y) = (e.x, e.y)
+    match move e.kind {
+        .Down { button, clicks } => p.on_down(button_of(button), clicks, x, y, m, now)
+        .Move => p.on_move(x, y, m, now)
+        .Up { button } => p.on_up(button_of(button), x, y, m, false, now)
+        .Cancel => {
+            let (lx, ly) = p.pointer.at ?? (x, y)
+            p.on_up(p.pointer.held ?? .Left, lx, ly, m, true, now)
+        }
+        .Leave => {
+            p.pointer.at = .None
+            p.set_near(false, false)
+            p.set_hover(.None)
+            p.hide_preview(false)
+        }
+        .Wheel { dy, precise, .. } => p.on_wheel(dy, precise, x, y, m, now)
+        .Key { key, repeat } => p.on_key(key, e.mods, if repeat { .Repeat } else { .Press }, now)
+        .KeyUp { key } => p.on_key(key, e.mods, .Release, now)
+        .Mods => p.find_link(m.ctrl)
+        .Text { text } => {
+            p.typed = true
+            if p.on_vi_text(text, now) { return }
+            p.ask(.Commit { text, composed: false }, now)
+        }
+        .Composing { text, caret } => if !p.vi.keys.active { p.ask(.Preedit { text, cursor: caret }, now) }
+        .Focus => p.focus(true, now)
+        .Blur => p.focus(false, now)
+    }
+}
+
+fn Pane.on_down(mut p: Pane, b: vt.MouseButton, clicks: u32, x: f32, y: f32, m: vt.KeyMods, now: u64) {
+    p.typed = false
+    p.search.typing = false
+    if !m.shift { p.hide_preview(true) }
+    if b is .Left && p.bar.over {
+        p.bar.drag = .Some((y, p.state.term.viewport_offset()))
+        return
+    }
+    p.pointer.at = .Some((x, y))
+    p.pointer.held = .Some(b)
+    p.pointer.mods = m
+    p.pointer.clicks = clicks
+    p.pointer.from = (x, y)
+    p.pointer.moved = false
+    p.pointer.owned = p.has_mouse(m)
+    p.set_hover(.None)
+    if p.pointer.owned {
+        p.deselect()
+        if b is .Left {
+            let s = p.spot(x, y)
+            p.pointer.copied = .None
+            p.pointer.passive_from = .Some(s)
+            p.pointer.passive_to = if clicks >= 2 { .Some(s) } else { .None }
+        }
+        p.pointer.told = .None
+        p.report(b, .Press, m, x, y)
+        return
+    }
+    if b is .Right { p.tasks.push(.Menu { x, y }) }
+    if !(b is .Left) { return }
+    p.vi.keys.marking = .None
+    p.pointer.forget()
+    if clicks == 1 && m.shift && p.state.term.selection() is .Some(_) {
+        p.pointer.moved = true
+        p.extend()
+        return
+    }
+    let kind: vt.SelectionKind = if clicks <= 1 { if m.alt { .Block } else { .Char } } else if clicks == 2 { .Word } else { .Line }
+    p.deselect()
+    p.pointer.kind = kind
+    p.pointer.anchor = p.edge(x, y, kind)
+    if clicks >= 2 {
+        p.pointer.moved = true
+        p.select(p.pointer.anchor, p.pointer.anchor, kind)
+    }
+    let _ = now
+}
+
+fn Pane.on_move(mut p: Pane, x: f32, y: f32, m: vt.KeyMods, now: u64) {
+    p.typed = false
+    if p.bar.drag is .Some((from, offset)) {
+        p.drag_bar(y - from, offset, now)
+        return
+    }
+    p.pointer.at = .Some((x, y))
+    let .Some(b) = p.pointer.held else {
+        let near = p.can_scroll() && !p.options.settings.hide_scrollbars && x >= p.width - BAR_NEAR
+        p.set_near(near, near && p.on_thumb(x, y))
+        if p.has_mouse(m) { p.report(.None, .Move, m, x, y) }
+        p.find_link(m.ctrl)
+        p.hover_preview(x, y)
+        return
+    }
+    if p.pointer.owned {
+        let s = p.spot(x, y)
+        if b is .Left && p.pointer.passive_from != .Some(s) { p.pointer.passive_to = .Some(s) }
+        if !m.shift { p.report(b, .Move, m, x, y) }
+        return
+    }
+    if !(b is .Left) { return }
+    let (fx, fy) = p.pointer.from
+    if !p.pointer.moved && std.f32.sqrt((x - fx) * (x - fx) + (y - fy) * (y - fy)) < SLOP { return }
+    p.pointer.moved = true
+    p.drag(now)
+}
+
+/// Extends the selection to the pointer, and scrolls while it is at an edge.
+fn Pane.drag(mut p: Pane, now: u64) {
+    p.pointer.edge_at = .None
+    let .Some((_, y)) = p.pointer.at else { return }
+    let met = p.state.metrics
+    let lines = if p.state.term.is_alt_screen() { 0 } else { edge_lines(y, p.pointer.from.1, p.height, met.pad_y, met.cell_h) }
+    let offset = p.state.term.viewport_offset()
+    if (lines > 0 && offset < p.state.term.scrollback_len()) || (lines < 0 && offset > 0) {
+        p.extend()
+        p.scroll(.Delta(lines), now)
+        p.pointer.edge_at = .Some(now + EDGE_EVERY)
+    }
+    p.extend()
+}
+
+fn Pane.on_up(mut p: Pane, b: vt.MouseButton, x: f32, y: f32, m: vt.KeyMods, cancelled: bool, now: u64) {
+    if p.bar.drag is .Some((_, offset)) {
+        p.bar.drag = .None
+        if cancelled { p.scroll(.Delta(offset.to_i64() - p.state.term.viewport_offset().to_i64()), now) }
+        p.set_near(x >= p.width - BAR_NEAR, p.on_thumb(x, y))
+        p.state.dirty = true
+        return
+    }
+    if p.pointer.held != .Some(b) { return }
+    p.pointer.held = .None
+    p.pointer.edge_at = .None
+    if p.pointer.owned {
+        p.pointer.owned = false
+        let s = p.spot(x, y)
+        if b is .Left && p.pointer.passive_from != .Some(s) { p.pointer.passive_to = .Some(s) }
+        p.pointer.told = .None
+        p.report(b, .Release, m, x, y)
+        return
+    }
+    if cancelled {
+        if !p.pointer.moved && b is .Left { p.deselect() }
+        return
+    }
+    if b is .Middle { p.paste_clipboard() }
+    if !(b is .Left) { return }
+    if p.pointer.moved {
+        p.yanked = .None
+        if p.state.term.selection() is .Some(_) { let _ = p.copy_text() }
+        return
+    }
+    p.deselect()
+    if p.pointer.clicks != 1 || x < 0.0 || y < 0.0 || x >= p.width || y >= p.height { return }
+    let q = p.pointer.mods
+    if q.alt || q.super_key { return }
+    let s = p.spot(x, y)
+    if p.vi.keys.active && !q.ctrl && !q.shift {
+        p.go_vi(s)
+    } else if q.ctrl && !q.shift {
+        if p.links.find(p.state, s.row, s.col, true) is .Some(link) { p.tasks.push(.Open(move link)) }
+    } else if q.shift && !q.ctrl {
+        p.click_preview(s, x, y)
+    } else if !q.shift {
+        if moves_to(p.state.term, p.edge(x, y, .Word)) is .Some(keys) { p.send(std.bytes.of_str(keys)) }
+    }
+}
+
+fn Pane.on_wheel(mut p: Pane, dy: f32, precise: bool, x: f32, y: f32, m: vt.KeyMods, now: u64) {
+    if !std.f32.is_finite(dy) || dy == 0.0 { return }
+    if m.ctrl && !m.alt && !m.super_key {
+        p.zoom_by(-dy / if precise { ZOOM_STEP } else { NOTCH })
+        return
+    }
+    let lines = if precise { dy / p.state.metrics.cell_h } else { dy / NOTCH * NOTCH_LINES }
+    // The other way answers at once.
+    if p.pointer.wheel * lines < 0.0 { p.pointer.wheel = 0.0 }
+    p.pointer.wheel += lines
+    let whole = std.f32.trunc(p.pointer.wheel)
+    if whole == 0.0 { return }
+    p.pointer.wheel -= whole
+    let up = whole < 0.0
+    let count = std.f32.min(whole.abs(), 1000.0).to_u64()
+    if p.has_mouse(m) {
+        for _ in 0..if precise { std.num.min(count, 5) } else { 1 } { p.report(if up { .WheelUp } else { .WheelDown }, .Press, m, x, y) }
+        return
+    }
+    let modes = p.state.term.modes()
+    if p.state.term.is_alt_screen() {
+        if !modes.alt_scroll || m.shift || p.vi.keys.active { return }
+        for _ in 0..std.num.min(count, 15) { p.send(std.bytes.of_str(arrow(if up { "A" } else { "B" }, modes.app_cursor))) }
+        return
+    }
+    let back = up != p.options.settings.invert_scroll
+    p.scroll(.Delta(if back { count.to_i64() } else { -count.to_i64() }), now)
+    if p.pointer.held is .Some(.Left) && !p.pointer.owned {
+        p.pointer.moved = true
+        p.extend()
+    }
+}
+
+priv fn arrow(letter: str, app: bool) -> str { if app { "\x1bO$letter" } else { "\x1b[$letter" } }
+
+/// The arrow keys that bring the shell's cursor to a cell of the command being typed. None if the
+/// shell can't do that, or the cell isn't a part of it.
+priv fn moves_to(t: vt.Terminal, to: Edge) -> Option<str> {
+    let cols = t.cols()
+    if !t.takes_prompt_clicks() || t.viewport_offset() != 0 || cols == 0 { return .None }
+    let cur = t.cursor()
+    let row = to.row - std.num.min(t.scrollback_len(), to.row)
+    let app = t.modes().app_cursor
+    if row >= t.rows() { return .None }
+    let col = if to.col > 0 && t.cell(row, to.col).width() is .WideTail { to.col - 1 } else { to.col }
+    let (top, bottom) = (std.num.min(row, cur.row), std.num.max(row, cur.row))
+    let wrapped = true
+    for r in top..bottom { if !t.row_wrapped(r) { wrapped = false } }
+    if wrapped {
+        if row == cur.row { col = within_command(t, row, col, cur.col) }
+        let steps = letters(t, top, if row < cur.row || (row == cur.row && col < cur.col) { col } else { cur.col }, bottom, if row < cur.row || (row == cur.row && col < cur.col) { cur.col } else { col })
+        if steps == 0 { return .None }
+        return .Some(std.text.repeat(arrow(if row > cur.row || (row == cur.row && col > cur.col) { "C" } else { "D" }, app), steps))
+    }
+    // A command of several lines: up or down first, which keeps the column where there is text.
+    if !has_kind(t, cur.row, .Input, .Input) || !has_kind(t, row, .Input, .Prompt) { return .None }
+    for r in top..bottom + 1 { if end_of(t, r) == 0 { return .None } }
+    let end = std.num.max(end_of(t, row), cur.col)
+    col = std.num.min(col, end)
+    let after = std.num.min(cur.col, end)
+    let out = std.text.repeat(arrow(if row < cur.row { "A" } else { "B" }, app), bottom - top)
+    let (a, b) = (std.num.min(col, after), std.num.max(col, after))
+    out.push(std.text.repeat(arrow(if col > after { "C" } else { "D" }, app), letters(t, row, a, row, b)))
+    .Some(out)
+}
+
+priv fn has_kind(t: vt.Terminal, row: u64, one: vt.SemanticKind, other: vt.SemanticKind) -> bool {
+    for c in 0..t.cols() {
+        let k = t.cell(row, c).semantic()
+        if k == one || k == other { return true }
+    }
+    false
+}
+
+/// Where the text of a row ends.
+priv fn end_of(t: vt.Terminal, row: u64) -> u64 {
+    let end: u64 = 0
+    for c in 0..t.cols() { if !is_blank(t, row, c) { end = c + 1 } }
+    end
+}
+
+/// The closest column of the command in the cursor's row, right of the prompt.
+priv fn within_command(t: vt.Terminal, row: u64, col: u64, cursor: u64) -> u64 {
+    let first: Option<u64> = .None
+    let prompt: Option<u64> = .None
+    for c in 0..t.cols() {
+        let k = t.cell(row, c).semantic()
+        if k is .Input && first is .None { first = .Some(c) }
+        if k is .Prompt { prompt = .Some(c) }
+    }
+    let least = if first is .Some(f) { f } else if prompt is .Some(q) { q + 1 } else { 0 }
+    std.num.min(std.num.max(col, least), std.num.max(end_of(t, row), cursor))
+}
+
+/// How many letters are between two cells. Wide ones count once.
+priv fn letters(t: vt.Terminal, row: u64, col: u64, to_row: u64, to_col: u64) -> u64 {
+    let n: u64 = 0
+    for r in row..to_row + 1 {
+        for c in if r == row { col } else { 0 }..if r == to_row { to_col } else { t.cols() } { if !is_tail(t, r, c) { n += 1 } }
+    }
+    n
+}
+
+fn Pane.set_hover(mut p: Pane, next: Option<Link>) {
+    if p.hover == next { return }
+    p.hover = next.clone()
+    p.state.dirty = true
+}
+
+/// Looks for a link under the pointer. Text that looks like one only counts with Ctrl.
+fn Pane.find_link(mut p: Pane, any: bool) {
+    p.pointer.mods.ctrl = any
+    if p.pointer.held is .Some(_) { return }
+    let .Some((x, y)) = p.pointer.at else { return }
+    let s = p.spot(x, y)
+    p.set_hover(p.links.find(p.state, s.row, s.col, any))
+}
+
+/// Looks again after the text below the pointer has changed.
+fn Pane.find_hover(mut p: Pane) { if p.hover is .Some(_) { p.find_link(p.pointer.mods.ctrl) } }
+
+fn Pane.can_scroll(p: Pane) -> bool { !p.state.term.is_alt_screen() && p.state.term.scrollback_len() > 0 }
+
+fn Pane.set_near(mut p: Pane, near: bool, over: bool) {
+    if p.bar.near == near && p.bar.over == over { return }
+    p.bar.near = near
+    p.bar.over = over
+    p.state.dirty = true
+}
+
+/// The top and the height of the scroll bar's thumb in its track, and the height of the track.
+fn Pane.thumb(p: Pane) -> (f32, f32, f32) {
+    let rows = p.state.term.rows().to_f32()
+    let past = p.state.term.scrollback_len().to_f32()
+    let track = std.f32.max(p.height - BAR_TRACK_INSET * 2.0, BAR_MIN_THUMB)
+    let thumb = std.f32.clamp(rows / (rows + past) * track, BAR_MIN_THUMB, track)
+    let part = 1.0 - std.f32.clamp(p.state.term.viewport_offset().to_f32() / std.f32.max(past, 1.0), 0.0, 1.0)
+    (part * (track - thumb), thumb, track)
+}
+
+fn Pane.is_bar_shown(p: Pane) -> bool {
+    !p.options.settings.hide_scrollbars && p.can_scroll()
+        && (p.state.term.viewport_offset() > 0 || p.bar.until is .Some(_) || p.bar.near || p.bar.drag is .Some(_))
+}
+
+fn Pane.on_thumb(p: Pane, x: f32, y: f32) -> bool {
+    let (top, height, _) = p.thumb()
+    x >= p.width - 17.0 && x <= p.width - 5.0 && y >= BAR_TRACK_INSET + top && y <= BAR_TRACK_INSET + top + height
+}
+
+fn Pane.drag_bar(mut p: Pane, dy: f32, start: u64, now: u64) {
+    let past = p.state.term.scrollback_len()
+    let (_, height, track) = p.thumb()
+    let to = start.to_f32() - std.f32.round(dy / std.f32.max(track - height, 1.0) * past.to_f32())
+    p.scroll(.Delta(std.f32.clamp(to, 0.0, past.to_f32()).to_i64() - p.state.term.viewport_offset().to_i64()), now)
+}
+
+/// The shape of the pointer over the pane.
+pub fn Pane.cursor(p: Pane) -> ui.PointerCursor {
+    if p.hover is .Some(_) { return .Pointer }
+    if p.bar.over || p.bar.drag is .Some(_) { return .Default }
+    if p.shape is .Some(name) {
+        return match name {
+            "pointer" | "hand" | "hand2" => .Pointer
+            "text" | "xterm" | "ibeam" | "vertical-text" => .Text
+            "ew-resize" | "col-resize" | "e-resize" | "w-resize" => .ResizeEW
+            "ns-resize" | "row-resize" | "n-resize" | "s-resize" => .ResizeNS
+            _ => .Default
+        }
+    }
+    if p.has_mouse(vt.KeyMods {}) { .Default } else { .Text }
+}
+
+/// Whether a button is held down that was pressed in the pane.
+pub fn Pane.is_pressed(p: Pane) -> bool { (p.pointer.held is .Some(_)) || (p.bar.drag is .Some(_)) }
+
+/// Whether the pointer is hidden because the user types.
+pub fn Pane.hides_pointer(p: Pane) -> bool { p.typed && p.options.settings.mouse_autohide }

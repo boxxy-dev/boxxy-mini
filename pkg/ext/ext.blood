@@ -1,0 +1,47 @@
+/// The places where another program adds to the terminal. It has a state of its own, and `M` is what
+/// happens in it.
+namespace bx.ext
+
+/// A page of the sidebar.
+@derive(std.Eq, std.Show)
+pub struct Page { pub id: str, pub title: str, pub icon: bx.icons.Icon }
+
+/// Ids start at `scope`, the one that a part is drawn in.
+pub trait Extension<M> {
+    /// Its pages in the sidebar.
+    fn pages(e: Self) -> Vec<Page>
+    /// Draws the page `id` below the buttons that switch pages, `width` points wide.
+    fn draw_page(e: Self, k: bx.kit.Kit, id: str, width: f32, mut v: ui.View<M>)
+    /// What in the page `id` has the keyboard, or wants it. None if the page has no use for it.
+    fn page_keys(e: Self, id: str, scope: ui.Id) -> Option<ui.Id>
+    /// Draws over the terminal of a pane. `pane` is its id, which it keeps in every tab.
+    fn draw_layer(e: Self, k: bx.kit.Kit, pane: u64, mut v: ui.View<M>)
+    /// Draws over the whole window: popups and dialogs.
+    fn draw_over(e: Self, k: bx.kit.Kit, mut v: ui.View<M>)
+    /// None while nothing lies over the window that has to be answered first. Otherwise what gets the
+    /// keyboard when it opens, or `ui.Id.none()`.
+    fn over(e: Self, scope: ui.Id) -> Option<ui.Id>
+    /// The icons it draws.
+    fn wants(e: Self) -> Vec<bx.icons.Want>
+    /// Does what a shortcut or command stands for that the window doesn't know, such as its own
+    /// `Action.Extra`. `keymap` has the shortcuts in use. Returns false if it doesn't know it either.
+    fn run(mut e: Self, a: bx.keys.Action, keymap: bx.keys.Keymap) -> bool
+    /// Returns whether the terminal gets the keyboard back.
+    fn update(mut e: Self, move msg: M, mut cmds: ui.Cmds<M>) -> bool
+}
+
+/// Adds nothing.
+@derive(Copy)
+pub struct NoExtension {}
+
+impl Extension<()> for NoExtension {
+    fn pages(_e: Self) -> Vec<Page> { [] }
+    fn draw_page(_e: Self, _k: bx.kit.Kit, _id: str, _width: f32, mut _v: ui.View<()>) {}
+    fn page_keys(_e: Self, _id: str, _scope: ui.Id) -> Option<ui.Id> { .None }
+    fn draw_layer(_e: Self, _k: bx.kit.Kit, _pane: u64, mut _v: ui.View<()>) {}
+    fn draw_over(_e: Self, _k: bx.kit.Kit, mut _v: ui.View<()>) {}
+    fn over(_e: Self, _scope: ui.Id) -> Option<ui.Id> { .None }
+    fn wants(_e: Self) -> Vec<bx.icons.Want> { [] }
+    fn run(mut _e: Self, _a: bx.keys.Action, _keymap: bx.keys.Keymap) -> bool { false }
+    fn update(mut _e: Self, move _msg: (), mut _cmds: ui.Cmds<()>) -> bool { false }
+}

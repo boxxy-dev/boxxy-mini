@@ -1,0 +1,76 @@
+/// The icons of a window as pictures on the graphics card. Every size is drawn at exactly its
+/// pixels, so that icons stay sharp.
+namespace bx.icons
+
+/// An icon in a size in points.
+@derive(Copy, std.Eq, std.Show)
+pub struct Want { pub icon: Icon, pub size: f32, pub state: u64 = 0 }
+
+@derive(Copy)
+priv struct Entry { want: Want, tinted: bool, image: ui.ImageId }
+
+/// `ink` is the color of the text, for icons that also have colors of their own.
+pub struct Sheet { priv entries: Vec<Entry> = [], priv scale: f32 = 1.0, priv ink: str = "#ffffff" }
+
+pub fn Sheet.new() -> Sheet { Sheet {} }
+
+@derive(Copy)
+pub struct Picture { pub image: ui.ImageId, pub tinted: bool }
+
+/// The pixels of an icon, `side` wide and high.
+pub fn pixels(d: Drawing, state: u64, seconds: f32, side: u64, ink: str) -> Vec<u8> {
+    let color = if d.tinted { "#ffffff" } else { ink }
+    let surface = svg.render(std.bytes.of_str(d.svg(state, seconds, color)).view_of(), side, side) ?? return [0u8; 4].to_vec()
+    move surface.pixels
+}
+
+priv fn side_of(size: f32, scale: f32) -> u64 { std.num.max(std.f32.round(size * scale).to_u64(), 1) }
+
+/// Draws all of `wants` and drops what was there before. Call it again when `scale`, the pixels per
+/// point, or `ink` changes.
+pub fn Sheet.load(mut s: Sheet, mut w: ui.Window, wants: [Want], scale: f32, ink: str) needs { ui.WindowHost } {
+    for e in s.entries { w.release_image(e.image) }
+    s.entries.clear()
+    s.scale = scale
+    s.ink = ink.clone()
+    for want in wants {
+        if s.position(want) is .Some(_) { continue }
+        let d = drawing(want.icon)
+        let side = side_of(want.size, scale)
+        let image = w.upload_image(pixels(d, want.state, 0.0, side, ink).view_of(), side, side)
+        s.entries.push(Entry { want, tinted: d.tinted, image })
+    }
+}
+
+/// Draws every size of a moving icon anew.
+pub fn Sheet.show(mut s: Sheet, mut w: ui.Window, p: Playback) needs { ui.WindowHost } {
+    let d = drawing(p.icon)
+    for i in 0..s.entries.len() {
+        let want = s.entries[i].want
+        if want.icon != p.icon || want.state != p.state { continue }
+        let side = side_of(want.size, s.scale)
+        s.entries[i].image = w.replace_image(s.entries[i].image, pixels(d, p.state, p.seconds, side, s.ink).view_of(), side, side)
+    }
+}
+
+priv fn Sheet.position(s: Sheet, want: Want) -> Option<u64> {
+    for i in 0..s.entries.len() { if s.entries[i].want == want { return .Some(i) } }
+    .None
+}
+
+/// The picture for `want`, or the one closest in size.
+pub fn Sheet.find(s: Sheet, want: Want) -> Option<Picture> {
+    let best: Option<u64> = .None
+    let off = std.f32.INFINITY
+    for i in 0..s.entries.len() {
+        let e = s.entries[i].want
+        if e.icon != want.icon || e.state != want.state { continue }
+        let by = (e.size - want.size).abs()
+        if by < off {
+            off = by
+            best = .Some(i)
+        }
+    }
+    let i = best?
+    .Some(Picture { image: s.entries[i].image, tinted: s.entries[i].tinted })
+}

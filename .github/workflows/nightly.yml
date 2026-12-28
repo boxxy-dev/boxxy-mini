@@ -1,0 +1,90 @@
+name: Nightly Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+
+jobs:
+  build:
+    name: Build (x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Prepare
+        run: |
+          set -euo pipefail
+          . tools/systems/packages.sh
+          sudo apt-get update -qq
+          # The build ends with a start of the program, on this system.
+          read -ra desktop <<<"$(packages_of ubuntu:24.04)"
+          sudo apt-get install -yqq --no-install-recommends clang uidmap unzip "${desktop[@]}"
+          # tools/systems/run.sh makes small systems of its own as a normal user, which Ubuntu forbids by default.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Build and check
+        run: |
+          ./dev release
+          tools/systems/check.sh
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: binary-x86_64
+          if-no-files-found: error
+          path: |
+            dist/boxxy-mini-linux-x86_64.tar.gz
+            dist/boxxy-mini-linux-x86_64.tar.gz.sha256
+
+  publish:
+    name: Publish Nightly
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: binary-*
+          merge-multiple: true
+
+      - name: Update Nightly Release
+        run: |
+          set -euo pipefail
+          sha256sum -c ./*.tar.gz.sha256
+
+          # Everything is uploaded to a draft first, so that the old release stays until the new
+          # one is complete.
+          gh release delete nightly-draft --yes || true
+          gh release create nightly-draft ./*.tar.gz ./*.tar.gz.sha256 \
+            --draft \
+            --target "$GITHUB_SHA" \
+            --title "Nightly Build ($(date -u '+%Y-%m-%d'))" \
+            --notes "This release contains the latest build from the main branch."
+          id="$(gh release view nightly-draft --json databaseId --jq .databaseId)"
+
+          gh release delete nightly --yes --cleanup-tag || true
+          gh api --method PATCH "repos/$GH_REPO/releases/$id" \
+            -f tag_name=nightly -f target_commitish="$GITHUB_SHA" -F draft=false
+
+      - name: Check what users get
+        run: |
+          set -euo pipefail
+          name=boxxy-mini-linux-x86_64.tar.gz
+          mkdir published
+          curl -fsSL --retry 5 --retry-all-errors -o "published/$name" \
+            "https://github.com/$GH_REPO/releases/download/nightly/$name"
+          (cd published && sha256sum -c "../$name.sha256")
+          commit="$(gh api "repos/$GH_REPO/commits/nightly" --jq .sha)"
+          [ "$commit" = "$GITHUB_SHA" ] || { echo "nightly is at $commit"; exit 1; }

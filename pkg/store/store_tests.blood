@@ -1,0 +1,270 @@
+/// A store on this computer in the place of the real one.
+namespace bx.store
+
+priv const UUID: str = "a1b4c720-8e3f-4d19-9c2a-5f6e7d8c9b05"
+priv const OTHER_UUID: str = "b2c5d831-9f4a-4e28-8d3b-6a7b8c9d0e06"
+priv const COLORS: str = "\"window_bg\":\"#fff5f8\",\"window_fg\":\"#1e1b24\",\"accent\":\"#ff7eb6\",\"secondary\":\"#7cc6fe\",\"highlight\":\"#ffe066\""
+
+/// A package of the store, which may be broken in some way.
+priv struct Package { slug: str = "candy", id: str = UUID, files: Vec<(str, str)>, archive: Vec<u8>, sum: str = "", archive_sum: str = "" }
+
+priv fn theme_text(id: str, accent: str) -> str { "id = \"$id\"\nname = \"Candy\"\nmode = \"light\"\n\n[colors]\nwindow_bg = \"#fff5f8\"\nwindow_fg = \"#1e1b24\"\naccent = \"$accent\"\nsecondary = \"#7cc6fe\"\nhighlight = \"#ffe066\"\n" }
+
+priv fn manifest_text(version: str) -> str { "schema_version = 2\n\n[package]\nversion = \"$version\"\nauthors = [\"me\"]\ndescription = \"Sweet.\"\nlicense = \"MIT\"\nmin_boxxy_version = \"99.0.0\"\n" }
+
+priv fn files_of(version: str, accent: str) -> Vec<(str, str)> { [("manifest.toml", manifest_text(version)), ("THEME.toml", theme_text(UUID, accent))].to_vec() }
+
+priv fn pack(files: [(str, str)]) -> Vec<u8> fails { tar.Error } {
+    let out: Vec<u8> = []
+    let w = tar.Writer.for_format(.Pax, tar.Options.raw())
+    for (path, body) in files { w.write_entry(tar.Header { path: path.clone(), size: body.len(), mode: 0o644 }, std.bytes.of_str(body), mut out)? }
+    w.finish(mut out)?
+    std.compress.gzip.compress(out)
+}
+
+priv fn package(files: Vec<(str, str)>) -> Package fails { tar.Error } { Package { archive: pack([("candy/$n", b.clone()) for (n, b) in files])?, files: files.clone() } }
+
+priv fn sums(p: Package) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for (name, body) in p.files { out.insert(name.clone(), sha256(std.bytes.of_str(body))) }
+    out
+}
+
+priv fn listed(p: Package, version: str) -> str {
+    let sum = if p.sum.is_empty() { sum_of(sums(p)) } else { p.sum.clone() }
+    let archive_sum = if p.archive_sum.is_empty() { sha256(p.archive) } else { p.archive_sum.clone() }
+    "{\"slug\":\"${p.slug}\",\"id\":\"${p.id}\",\"display_name\":\"Candy\",\"mode\":\"light\",\"style\":\"soft\",\"description\":\"Sweet\\nand pink.\",\"version\":\"$version\",\"package_sha256\":\"$sum\",\"authors\":[\"me\",\"you\"],\"license\":\"MIT\",\"tags\":[\"pink\"],\"min_boxxy_version\":\"99.0.0\",\"colors\":{$COLORS},\"download\":{\"tar_gz_url\":\"https://boxxy-dev.github.io/boxxy-store/bundles/${p.slug}.tar.gz\",\"tar_gz_sha256\":\"$archive_sum\",\"tar_gz_size\":${p.archive.len()},\"file_sha256\":${std.json.encode(sums(p))}},\"source_url\":\"https://example.com/candy\",\"homepage\":null,\"partner_theme\":\"night\"}"
+}
+
+priv fn catalog(items: str, sum: str) -> str { "{\"schema_version\":1,\"catalog_sha256\":\"$sum\",\"items\":[$items]}" }
+priv fn index(sum: str) -> str { "{\"schema_version\":1,\"categories\":{\"characters\":{\"count\":6},\"themes\":{\"status\":\"active\",\"index_url\":\"https://store.boxxy.dev/v1/themes.json\",\"sha256\":\"$sum\"}}}" }
+
+priv fn page(path: str, body: [u8]) -> bx.fetch.Page { bx.fetch.Page { path: path.clone(), answers: [bx.fetch.Answer { body: body.to_vec() }] } }
+priv fn text_page(path: str, body: str) -> bx.fetch.Page { page(path, std.bytes.of_str(body)) }
+
+/// Everything that a store with one theme answers.
+priv fn pages_of(p: Package, version: str, sum: str) -> Vec<bx.fetch.Page> {
+    [text_page("/v1/store.json", index(sum)), text_page("/v1/themes.json", catalog(listed(p, version), sum)), page("/bundles/${p.slug}.tar.gz", p.archive)].to_vec()
+}
+
+priv fn source(dir: str, address: str) -> Source { Source { address: address.clone(), cache: "$dir/cache", themes: "$dir/themes" } }
+priv fn read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+priv fn names(dir: str) -> str needs { std.sys.Fs } {
+    let all = [e.name.clone() for e in std.sys.Fs.list(dir) ?? []]
+    all.sort()
+    std.text.join(all, " ")
+}
+priv fn first(s: Source) -> Item needs { std.sys.Fs } { (kept(s) ?? [])[0].clone() }
+priv fn state(s: Source) -> State needs { std.sys.Fs } { states([first(s)], s.themes)[0].clone() }
+priv fn task_for(s: Source, replace_edits: bool) -> Task needs { std.sys.Fs } {
+    let i = first(s)
+    .Install { slug: i.theme.id.clone(), sum: i.sum.clone(), replace_edits }
+}
+
+/// Does tasks against these pages. Returns what came out, and which pages were asked for.
+priv fn visit(dir: str, pages: Vec<bx.fetch.Page>, tasks: [str]) -> (Vec<News>, Vec<str>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc, std.tasks.Tasks } fails { std.os.Errno } {
+    let listener = bx.fetch.local_listener()?
+    defer std.os.close_quiet(move listener)
+    let s = source(dir, bx.fetch.local_address(listener))
+    let news: Vec<News> = []
+    let asked: Vec<str> = []
+    scope {
+        let server = fork { bx.fetch.serve(listener, pages) }
+        for t in tasks {
+            news.push(work(s, match t { "load" => .Load { refresh: false }, "refresh" => .Load { refresh: true }, "replace" => task_for(s, true), _ => task_for(s, false) }))
+        }
+        bx.fetch.stop_server(s.address)
+        asked = [r.split(" ")[1].clone() for r in std.tasks.Task.join_ok(move server)]
+    }
+    (news, asked)
+}
+
+priv fn is_failure(n: News, part: str) -> bool { match n { .Failed { why, .. } => why.contains(part), _ => false } }
+
+test "a theme is installed, edited, updated and stays the user's" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let s = source(dir, "")
+        assert kept(s) is .None && !has_any(s.themes)
+        let old = package(files_of("1.0.0", "#ff7eb6"))?
+        let (news, asked) = visit(dir, pages_of(old, "1.0.0", "one"), ["load", "install"])?
+        assert news == [.Loaded, .Installed { local: "candy" }] && asked == ["/v1/store.json", "/v1/themes.json", "/bundles/candy.tar.gz"]
+        let item = first(s)
+        assert item.theme.name == "Candy" && item.theme.description == "Sweet and pink." && item.theme.author == "me, you" && item.theme.partner == .Some("night") && !item.theme.dark
+        assert names(s.themes) == "candy" && names("$dir/themes/candy") == ".store-receipt.json THEME.toml manifest.toml" && has_any(s.themes)
+        assert state(s) == .Installed { local: "candy", version: "1.0.0", edited: false }
+        assert read_receipt("$dir/themes/candy") is .Some(r) && r.source == "boxxy-store" && r.id == UUID && r.installed_package_sha256 == item.sum && r.installed_at.ends_with("Z")
+
+        // The user's own file doesn't count as a change of the theme, but any other does.
+        std.sys.write_text("$dir/themes/candy/custom.toml", "[colors]\naccent = \"#112233\"\n")?
+        assert !state(s).is_edited()
+        // The catalog is the same, so only the index is asked for.
+        let (_, again) = visit(dir, pages_of(old, "1.0.0", "one"), ["load"])?
+        assert again == ["/v1/store.json"]
+        let (_, forced) = visit(dir, pages_of(old, "1.0.0", "one"), ["refresh"])?
+        assert forced.len() == 2
+
+        let new = package(files_of("1.1.0", "#00ff00"))?
+        let (loaded, _) = visit(dir, pages_of(new, "1.1.0", "two"), ["load"])?
+        assert loaded == [.Loaded] && state(s) == .Outdated { local: "candy", version: "1.0.0", edited: false, colors: true, rest: true }
+        assert state(s).changes() == "Colors and metadata updated"
+        std.sys.write_text("$dir/themes/candy/THEME.toml", theme_text(UUID, "#abcdef"))?
+        assert state(s).is_edited() && state(s).is_outdated()
+        // Nobody asked the user, and then somebody did.
+        let (refused, _) = visit(dir, pages_of(new, "1.1.0", "two"), ["install"])?
+        assert is_failure(refused[0], "was changed") && read("$dir/themes/candy/THEME.toml").contains("#abcdef") && names(s.themes) == "candy"
+        let (done, _) = visit(dir, pages_of(new, "1.1.0", "two"), ["replace"])?
+        assert done == [.Installed { local: "candy" }] && state(s) == .Installed { local: "candy", version: "1.1.0", edited: false }
+        assert read("$dir/themes/candy/THEME.toml").contains("#00ff00") && read("$dir/themes/candy/custom.toml").contains("#112233") && names(s.themes) == "candy"
+    }
+}
+
+test "a theme is found by its id, whatever its folder is called" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let s = source(dir, "")
+        // Copied by hand, so without a receipt.
+        std.sys.Fs.make_dir_all("$dir/themes/my-candy")?
+        for (name, body) in files_of("0.9.0", "#ff7eb6") { std.sys.write_text("$dir/themes/my-candy/$name", body)? }
+        let p = package(files_of("1.0.0", "#ff7eb6"))?
+        let (_, _) = visit(dir, pages_of(p, "1.0.0", "one"), ["load"])?
+        assert !has_any(s.themes) && state(s) == .Outdated { local: "my-candy", version: "0.9.0", edited: true, colors: false, rest: true } && state(s).changes() == "Metadata updated"
+        let (news, _) = visit(dir, pages_of(p, "1.0.0", "one"), ["replace"])?
+        assert news == [.Installed { local: "my-candy" }] && names(s.themes) == "my-candy" && has_any(s.themes)
+        // A theme that the user broke is still known by its receipt.
+        std.sys.write_text("$dir/themes/my-candy/THEME.toml", "nonsense")?
+        assert state(s) == .Installed { local: "my-candy", version: "1.0.0", edited: true }
+    }
+}
+
+test "a bad package changes nothing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let s = source(dir, "")
+        let good = package(files_of("1.0.0", "#ff7eb6"))?
+        let _ = visit(dir, pages_of(good, "1.0.0", "good"), ["load", "install"])?
+        let before = read("$dir/themes/candy/THEME.toml")
+        let files = files_of("2.0.0", "#010203")
+        let cases: Vec<(str, Package)> = []
+        cases.push(("checksum", Package { archive_sum: "0".repeat(64), ..package(files)? }))
+        // The archive is what the catalog says, but a file in it isn't.
+        cases.push(("checksum", Package { archive: pack([("candy/manifest.toml", files[0].1.clone()), ("candy/THEME.toml", theme_text(UUID, "#ffffff"))])?, ..package(files)? }))
+        cases.push(("checksum", Package { sum: "1".repeat(64), ..package(files)? }))
+        cases.push(("missing", Package { archive: pack([("candy/manifest.toml", files[0].1.clone())])?, ..package(files)? }))
+        cases.push(("can't be used", Package { archive: pack([("candy/manifest.toml", files[0].1.clone()), ("candy/../../evil", "x")])?, ..package(files)? }))
+        cases.push(("can't be used", Package { archive: pack([("other/manifest.toml", files[0].1.clone())])?, ..package(files)? }))
+        cases.push(("can't be used", Package { archive: pack([("candy/manifest.toml", files[0].1.clone()), ("candy/run.sh", "x")])?, ..package(files)? }))
+        cases.push(("too large", Package { archive: pack([("candy/LICENSE", " ".repeat(1_100_000))])?, ..package(files)? }))
+        cases.push(("can't be used", Package { archive: std.bytes.of_str("not an archive"), ..package(files)? }))
+        let more = files_of("2.0.0", "#010203")
+        more.push(("run.sh", "x"))
+        cases.push(("doesn't belong", package(more)?))
+        cases.push(("#RRGGBB", package(files_of("2.0.0", "pink"))?))
+        cases.push(("SemVer", package(files_of("two", "#010203"))?))
+        cases.push(("another id", package([("manifest.toml", manifest_text("2.0.0")), ("THEME.toml", theme_text(OTHER_UUID, "#010203"))].to_vec())?))
+        for i in 0..cases.len() {
+            let (part, p) = cases[i]
+            let (news, _) = visit(dir, pages_of(p, "2.0.0", "case $i"), ["load", "install"])?
+            assert news[0] == .Loaded
+            assert is_failure(news[1], part)
+            assert names(s.themes) == "candy" && read("$dir/themes/candy/THEME.toml") == before
+        }
+        // Without its archive, too large, and cut off.
+        for (answer, part) in [(bx.fetch.Answer { status: 404 }, "error 404"), (bx.fetch.Answer { body: Vec.filled<u8>(600_000, 7) }, "too large"), (bx.fetch.Answer { body: good.archive.clone(), is_cut: true }, "")] {
+            let pages = pages_of(package(files)?, "2.0.0", "lost $part")
+            pages[2] = bx.fetch.Page { path: "/bundles/candy.tar.gz", answers: [bx.fetch.Answer { status: answer.status, body: answer.body.clone(), is_cut: answer.is_cut }, bx.fetch.Answer { status: 404 }] }
+            let (news, _) = visit(dir, pages, ["load", "install"])?
+            assert is_failure(news[1], part) && read("$dir/themes/candy/THEME.toml") == before
+        }
+        // Links are left alone.
+        std.sys.Fs.rename("$dir/themes/candy", "$dir/elsewhere")?
+        std.sys.Fs.symlink("$dir/elsewhere", "$dir/themes/candy")?
+        let (news, _) = visit(dir, pages_of(good, "1.0.0", "good"), ["load", "install"])?
+        assert is_failure(news[1], "not a folder") && names("$dir/elsewhere") == ".store-receipt.json THEME.toml manifest.toml"
+    }
+}
+
+test "a crash in the middle loses no theme" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        for path in [".store-staging/candy", ".store-backup-old", ".store-backup-here", "here"] {
+            std.sys.Fs.make_dir_all("$dir/themes/$path")?
+            std.sys.write_text("$dir/themes/$path/file", path)?
+        }
+        let p = package(files_of("1.0.0", "#ff7eb6"))?
+        let (news, _) = visit(dir, pages_of(p, "1.0.0", "one"), ["load", "install"])?
+        assert news[1] == .Installed { local: "candy" }
+        assert names("$dir/themes") == "candy here old" && read("$dir/themes/here/file") == "here" && read("$dir/themes/old/file") == ".store-backup-old"
+    }
+}
+
+test "without the store, or with a strange one, the kept catalog stays" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let p = package(files_of("1.0.0", "#ff7eb6"))?
+        let _ = visit(dir, pages_of(p, "1.0.0", "one"), ["load"])?
+        // Nobody listens there any more.
+        let s = source(dir, "http://127.0.0.1:9")
+        assert work(s, .Load { refresh: true }) is .Failed { offline: true, .. }
+        assert work(Source { curl: "no-such-curl", ..source(dir, "http://127.0.0.1:9") }, .Load { refresh: true }) is .Failed { offline: false, why } && why.contains("curl")
+        let good = catalog(listed(p, "1.0.0"), "two")
+        for (index_text, catalog_text, part) in [("<html>", good.clone(), "makes no sense"), ("{\"schema_version\":2}", good.clone(), "newer version"), (index("two"), "{", "makes no sense"), (index("two"), good.replace("\"schema_version\":1", "\"schema_version\":2"), "newer version"), (index("three"), good.clone(), "being updated"), (index("two"), " ".repeat(2_200_000), "too large")] {
+            let (news, _) = visit(dir, [text_page("/v1/store.json", index_text), text_page("/v1/themes.json", catalog_text)].to_vec(), ["load"])?
+            assert is_failure(news[0], part)
+            assert (kept(s) ?? []).len() == 1 && read("$dir/cache/themes.json").contains("\"one\"")
+        }
+        // An item that changed since the user saw it.
+        assert work(s, .Install { slug: "candy", sum: "0".repeat(64), replace_edits: true }) is .Failed { why, .. } && why.contains("has changed")
+    }
+}
+
+test "items that can't be themes are left out" {
+    let good = Package { files: files_of("1.0.0", "#ff7eb6"), archive: [] }
+    let item = listed(good, "1.0.0")
+    let bad = [
+        "7", "{}", item.clone(), item.replace("\"candy\"", "\"../candy\""), item.replace("\"candy\"", "\"boxxy-dark\"")
+        item.replace("\"candy\"", "\"b\"").replace("#ff7eb6", "red"), item.replace("\"candy\"", "\"c\"").replace(UUID, "no id"), item.replace("\"candy\"", "\"d\"").replace("\"package_sha256\":\"", "\"package_sha256\":\"x")
+    ]
+    let items = items_in(catalog("$item,${std.text.join(bad.to_vec(), ",")},${item.replace("\"candy\"", "\"night\"")}", ""))?
+    assert [i.theme.id.clone() for i in items] == ["candy", "night"]
+}
+
+test "addresses follow the store" {
+    let at = "http://127.0.0.1:1"
+    assert address_in(at, "https://boxxy-dev.github.io/boxxy-store/a/b") == "$at/a/b" && address_in(at, "https://store.boxxy.dev/a") == "$at/a"
+    assert address_in(at, "/a/b") == "$at/a/b" && address_in(at, "a") == "$at/a" && address_in(at, "https://store.boxxy.dev.evil.com/a") == "https://store.boxxy.dev.evil.com/a"
+    assert size_text(0) == "" && size_text(699) == "699 B" && size_text(2048) == "2 KiB" && size_text(1_572_864) == "1.5 MiB"
+}
+
+test "checks keep their pause and dismissed updates stay quiet, also after a restart" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let c = open_checks("${temp.path()}/cache")
+        assert c.may_check(1_800_000_000)
+        c.begin(1_800_000_000)
+        let good = listed(Package { files: files_of("1.0.0", "#ff7eb6"), archive: [] }, "1.0.0")
+        let item = items_in(catalog(good, ""))?[0].clone()
+        assert !c.is_dismissed(item)
+        c.dismiss([item.clone()])
+        let later = open_checks("${temp.path()}/cache")
+        assert later.is_dismissed(item) && !later.is_dismissed(Item { sum: "0".repeat(64), ..item.clone() })
+        assert !later.may_check(1_800_000_000 + 6 * 3600 - 1) && later.may_check(1_800_000_000 + 6 * 3600)
+        // The clock was wrong before.
+        assert later.may_check(1_700_000_000)
+        let hour: u64 = 3_600_000_000_000
+        assert next_check(5, 0) == 5 + 12 * hour && next_check(5, 599_999_999_999) == 5 + 12 * hour + 599_999_999_999 && next_check(5, 600_000_000_000) == 5 + 12 * hour
+    }
+}
+
+test "text of the catalog keeps every letter, but no line breaks" { assert plain(" Größe\n— 日本\x7f") == "Größe — 日本" }

@@ -1,0 +1,150 @@
+/// Draws the window: the sidebar, the header bar, the terminal, and what lies over them.
+namespace bx.shell
+
+/// Moves the content aside, and makes room for a dragged tab.
+priv const SLIDE: motion.Spring = motion.Spring { duration: 0.3, bounce: 0.0 }
+priv const EDGE_LINE: f32 = 0.12
+priv const SLIDING: motion.Token = motion.Token { enter: SLIDE, exit: SLIDE }
+
+/// A layer of the window whose content starts at `x` and `y`, which may be outside.
+@inline
+fn over<Msg>(mut v: ui.View<Msg>, key: str, x: f32, y: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.stack(key, ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true } }) { mut v => body(mut v) }
+}
+
+/// Shows a part of something larger, which starts at `x` and `y`. Blood places nothing left of a box or
+/// above it, so the content ends at the end of the box instead.
+@inline
+fn scrolled<Msg>(mut v: ui.View<Msg>, key: str, size: ui.Size, x: f32, y: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { justify: .End, style: v.style(ui.Style { clip_children: true }), ..ui.Box.fixed(size.w, size.h) }) { mut v =>
+        v.row("down", ui.Box { justify: .End, ..ui.Box.fixed(size.w, size.h + y) }) { mut v =>
+            v.stack("all", ui.Box { ..ui.Box.fixed(size.w + x, size.h + y) }) { mut v => body(mut v) }
+        }
+    }
+}
+
+fn fill(c: bx.theme.Color) -> ui.Style { ui.Style { bg: .Some(bx.kit.paint(c)) } }
+
+/// The icons that the window shows, besides those of its widgets.
+pub fn Frame.wants<E: bx.ext.Extension<M>, M>(f: Frame<E>) -> Vec<bx.icons.Want> {
+    let out = bx.kit.wants()
+    for icon in [bx.icons.Icon.DockLeft, .Minus, .ViewFullscreen, .ViewRestore, .WindowClose, .CrossSmall, .Plus, .TabOverview, .EditFind] { out.push(bx.icons.Want { icon, size: 16.0 }) }
+    for page in f.ext.pages() { out.push(bx.icons.Want { icon: page.icon, size: 16.0 }) }
+    for kind in [bx.procs.Kind.Editor, .Monitor, .Assistant, .Git, .FileManager, .Pager, .Multiplexer, .Remote, .FullScreen, .Command] {
+        if icon_of(kind) is .Some(icon) { out.push(bx.icons.Want { icon, size: KIND_ICON }) }
+        if icon_of(kind) is .Some(icon) { out.push(bx.icons.Want { icon, size: CARD_ICON }) }
+    }
+    for icon in [bx.icons.Icon.SplitVertical, .SplitHorizontal, .SplitClose] { out.push(bx.icons.Want { icon, size: 16.0 }) }
+    for icon in [bx.icons.Icon.Plus, .EditClear] { out.push(bx.icons.Want { icon, size: 14.0 }) }
+    out.append_move(f.ext.wants())
+    out.push(bx.icons.Want { icon: .CrossSmall, size: CROSS })
+    for state in 0..2 { out.push(bx.icons.Want { icon: .Bell, size: BELL, state }) }
+    out
+}
+
+pub fn Frame.view<E: bx.ext.Extension<M>, M: std.Clone + std.Storable>(f: Frame<E>, mut v: ui.View<Event<M>>) {
+    let l = layout(f)
+    let t = f.kit.tokens
+    let open = v.spring("sidebar", if f.sidebar.open { 1.0 } else { 0.0 }, SLIDING)
+    // The terminal gets its size at once, so it wraps its lines only once. All else moves along.
+    let now = layout_at(f, open)
+    let at = f.flight(mut v)
+    let flies = at > 0.0 && !(f.overview.open && at >= 1.0) && f.card_of(f.tabs.active_id() ?? 0) is .Some(_)
+    // The overview covers the window, but where that is see-through, both would show.
+    if at < 1.0 || !f.overview.open { f.window_view(l, now, open, flies, mut v) }
+    if at > 0.0 || f.overview.open {
+        f.overview_view(at, flies, mut v)
+        if flies { f.flying_view(at, mut v) }
+    }
+    if !f.overview.open { f.handle_view(now, mut v) }
+    f.carry_view(mut v)
+    f.loose_tab_view(l, mut v)
+    // The terminal tells its shortcuts itself. A text field leaves them to the window.
+    let place: Option<bx.keys.Focus> = match f.told { .Search(_) => .Some(.SearchBar), .Page(_) => .Some(.Chrome { typing: true }), .Over(_) => .Some(.Popover), .Overview => .Some(.TabOverview { typing: false }), .TabSearch => .Some(.TabOverview { typing: true }), _ => .None }
+    if place is .Some(focus) {
+        for e in f.keymap.working_in(focus) { if bx.kit.chord_of(e.chord) is .Some(c) { v.key(c.0, c.1, .Run(e.action)) } }
+    }
+    f.menu_view(l, mut v)
+    f.context_view(mut v)
+    v.scope("ext", |move m: M| -> Event<M> { .Ext(move m) }) { mut v => f.ext.draw_over(f.kit, mut v) }
+    if f.toasts.shown() is .Some(shown) {
+        let (id, m) = shown
+        let color = t.secondary_readable
+        f.kit.toast(mut v, "toast$id", bx.kit.Toast { title: m.title, title_color: .Some(color), text: m.text, action: m.action, over: f.toasts.is_over(id) }, |event| -> Event<M> { .Toast(event) })
+    }
+    f.update_view(mut v)
+    f.question_view(mut v)
+}
+
+/// The sidebar and the content. The tab that shows is left out while it flies to its card or back.
+priv fn Frame.window_view<E: bx.ext.Extension<M>, M: std.Clone + std.Storable>(f: Frame<E>, l: Layout, now: Layout, open: f32, flies: bool, mut v: ui.View<Event<M>>) {
+    let t = f.kit.tokens
+    let clear = f.settings.opacity < 1.0
+    over(mut v, if flies { "behind" } else { "content" }, now.left, 0.0) { mut v =>
+        // Nothing may be behind a sidebar that shows the desktop, so only this part has a background.
+        let look = if clear { ui.Style {} } else { fill(t.window) }
+        v.col("column", ui.Box { w: .Fixed(now.width), h: .Fixed(f.height), style: v.style(look) }) { mut v =>
+            if flies { return }
+            if l.header > 0.0 { f.header_view(now, mut v) }
+            v.stack("terminal", ui.Box { h: .Fixed(l.body) }) { mut v =>
+                f.wallpaper.view(mut v, ui.Size { w: now.width, h: l.body })
+                if f.shown() is .Some(i) {
+                    if now.width > l.width {
+                        over(mut v, "rest", l.width, 0.0) { mut v => v.rect("fill", ui.Box { h: .Fill, style: v.style(fill(f.live[i].pane.background())) }) }
+                    }
+                }
+                f.panes_view(l, mut v)
+            }
+        }
+    }
+    if f.sidebar.open || open > 0.001 {
+        // Blood places nothing left of the window, so the part inside it cuts off the rest.
+        v.row("side", ui.Box { w: .Fixed(now.left), h: .Fixed(f.height), justify: .End, style: v.style(ui.Style { clip_children: true }) }) { mut v => f.sidebar_view(l, mut v) }
+        if f.sidebar.open {
+            over(mut v, "edge", now.left - t.chrome_border - HANDLE, 0.0) { mut v =>
+                v.rect("handle", ui.Box { ..ui.Box.fixed(HANDLE + t.chrome_border, f.height) })
+                let over_edge = f.over == .Edge
+                v.on_input_masked(ui.InputMask.pointer(), |move e| match e.kind {
+                    .Move => if over_edge && f.resize is .None { .Take } else { .Send(.Edge(move e)) }
+                    .Down { button: .Left, .. } | .Up { .. } | .Cancel | .Leave => .Send(.Edge(move e))
+                    _ => .Pass
+                })
+            }
+        }
+    }
+}
+
+/// The thin line around a window with round corners, which sets it apart from others below it.
+/// Declare it last.
+pub fn Frame.outline<E, M>(f: Frame<E>, mut v: ui.View<Event<M>>) {
+    let radius = f.corner()
+    if radius == 0.0 { return }
+    let color = if f.dark { bx.theme.WHITE } else { bx.theme.BLACK }
+    v.rect("outline", ui.Box { style: v.style(ui.Style { radius, border: .Some(bx.kit.paint(color.alpha(EDGE_LINE))), border_w: 1.0 }), ..ui.Box.fixed(f.width, f.height) })
+    v.decorative()
+}
+
+priv fn Frame.sidebar_view<E: bx.ext.Extension<M>, M: std.Clone + std.Storable>(f: Frame<E>, l: Layout, mut v: ui.View<Event<M>>) {
+    let t = f.kit.tokens
+    let shown = f.page_shown() ?? ""
+    v.row("dock", ui.Box { w: .Fixed(l.sidebar + t.chrome_border), h: .Fixed(f.height) }) { mut v =>
+        v.col("sidebar", ui.Box { w: .Fixed(l.sidebar), h: .Fill, style: v.style(ui.Style { clip_children: true, ..f.kit.surface(.Sidebar) }) }) { mut v =>
+            v.row("pages", ui.Box { gap: GAP, align: .Center, pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 16.0 } }) { mut v =>
+                for p in f.ext.pages() {
+                    f.kit.button(mut v, p.id, bx.kit.Button { label: p.title.clone(), icon: .Some(p.icon), size: .Switcher, width: .Fill, selected: p.id == shown }, .Page(p.id.clone()))
+                }
+            }
+            grab(mut v)
+            v.scope("page", |move m: M| -> Event<M> { .Ext(move m) }) { mut v => f.ext.draw_page(f.kit, shown, l.sidebar, mut v) }
+        }
+        v.rect("line", ui.Box { w: .Fixed(t.chrome_border), h: .Fill, style: v.style(fill(t.ink)) })
+    }
+}
+
+/// Makes the row that was just closed a part of the title bar, which moves the window.
+fn grab<M>(mut v: ui.View<Event<M>>) {
+    v.on_input_masked(ui.InputMask.of(.Down), |move e| match e.kind {
+        .Down { button: .Left, clicks } => .Send(.Grab { clicks })
+        _ => .Pass
+    })
+}

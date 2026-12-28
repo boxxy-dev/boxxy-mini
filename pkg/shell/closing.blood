@@ -1,0 +1,137 @@
+/// Close protection: what a request to close covers, and the question that comes first while
+/// programs still run there.
+namespace bx.shell
+
+/// What someone wants to close.
+@derive(Copy, std.Eq, std.Show)
+pub enum Scope {
+    Pane(u64)
+    Tab(u64)
+    /// Every tab but this one.
+    Others(u64)
+    Window
+}
+
+/// The dialog. It keeps its text while it moves out.
+struct Question {
+    open: bool = false
+    scope: Scope = .Window
+    running: Vec<bx.procs.Running> = []
+}
+
+priv const QUESTION_WIDTH: f32 = 440.0
+/// Above this height, the list of programs scrolls.
+priv const LIST_HEIGHT: f32 = 250.0
+
+priv fn Scope.title(s: Scope) -> str { match s { .Pane(_) => "Close Pane?", .Tab(_) => "Close Tab?", .Others(_) => "Close Other Tabs?", .Window => "Close Window?" } }
+
+/// What closing `s` comes to by now: the last pane takes its tab with it, and the last tab the window.
+fn Frame.scope_now<E>(f: Frame<E>, s: Scope) -> Scope {
+    match s {
+        .Pane(id) => {
+            let .Some(at) = f.tabs.tab_with(id) else { return s }
+            if f.tabs.items[at].panes.is_split() { s } else { f.scope_now(.Tab(f.tabs.items[at].id)) }
+        }
+        .Tab(id) => if f.tabs.items.len() == 1 && f.tabs.items[0].id == id { .Window } else { s }
+        _ => s
+    }
+}
+
+fn Frame.panes_in<E>(f: Frame<E>, s: Scope) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s is .Pane(id) {
+        if f.tabs.tab_with(id) is .Some(_) { out.push(id) }
+        return out
+    }
+    for tab in f.tabs.items {
+        let counts = match s { .Tab(id) => tab.id == id, .Others(id) => tab.id != id, _ => true }
+        if counts { for id in tab.panes.panes() { out.push(id) } }
+    }
+    out
+}
+
+/// Closes something, after `work` has looked for programs that still run there.
+pub fn Frame.request_close<E>(mut f: Frame<E>, s: Scope) {
+    if f.question.open || f.closing is .Some(_) { return }
+    let scope = f.scope_now(s)
+    for id in f.panes_in(scope) {
+        if f.at(id) is .Some(i) && f.live[i].pane.shell_id() is .Some(_) {
+            f.closing = .Some(scope)
+            return
+        }
+    }
+    f.close(scope)
+}
+
+/// Closes without asking.
+fn Frame.close<E>(mut f: Frame<E>, s: Scope) {
+    match f.scope_now(s) {
+        .Pane(id) => f.close_pane(id)
+        .Tab(id) => f.close_tab(id)
+        .Others(id) => for other in f.tabs.others(id) { f.close_tab(other) }
+        // The app ends all shells once the window is gone.
+        .Window => f.asks.push(.Close)
+    }
+}
+
+/// Asks first if there is something to lose.
+fn Frame.close_checked<E>(mut f: Frame<E>, s: Scope, move running: Vec<bx.procs.Running>) {
+    if running.is_empty() {
+        f.close(s)
+        return
+    }
+    f.menu = .None
+    f.context = .None
+    f.press = .None
+    f.tabs.end_drag(true)
+    f.end_carry()
+    f.question = Question { open: true, scope: f.scope_now(s), running }
+    f.cover_toasts()
+    f.arrange()
+}
+
+fn Frame.answer<E>(mut f: Frame<E>, yes: bool) {
+    if !f.question.open { return }
+    f.question.open = false
+    f.cover_toasts()
+    if yes { f.close(f.question.scope) }
+}
+
+/// Lets the messages wait while a dialog of the window is open.
+fn Frame.cover_toasts<E>(mut f: Frame<E>) { f.toasts.cover(f.question.open || f.update_dialog.open) }
+
+/// Drops the question when nothing is left of what it was about.
+fn Frame.forget_question<E>(mut f: Frame<E>) {
+    if f.question.open && f.panes_in(f.question.scope).is_empty() { f.answer(false) }
+}
+
+/// For prepared screens: asks about programs that don't exist.
+pub fn Frame.ask_to_close<E>(mut f: Frame<E>, s: Scope, programs: [str]) {
+    let running: Vec<bx.procs.Running> = []
+    for i in 0..programs.len() { running.push(bx.procs.Running { id: bx.procs.Id { pid: 4711 + i.to_u32(), started: 0 }, command: programs[i].clone() }) }
+    f.close_checked(s, move running)
+}
+
+fn Frame.question_view<E, M: std.Clone + std.Storable>(f: Frame<E>, mut v: ui.View<Event<M>>) {
+    let k = f.kit
+    let t = k.tokens
+    let q = f.question
+    let is_one = q.running.len() == 1
+    let look = bx.kit.Dialog { open: q.open, width: QUESTION_WIDTH, pad: ui.Insets.xy(24.0, 22.0), gap: 16.0 }
+    k.dialog(mut v, "question", look, .Answer(false)) { mut v =>
+        k.question(mut v, q.scope.title(), if is_one { "This is still running and will be terminated." } else { "These are still running and will be terminated." })
+        // The shadow of the list needs the room around it.
+        k.scroll(mut v, "programs", ui.Box { max_h: LIST_HEIGHT, pad: ui.Insets { left: 0.0, top: 0.0, right: 3.0, bottom: 4.0 } }) { mut v =>
+            k.list(mut v, "list", q.running.len(), t.popover) { mut v, i =>
+                v.col("program", ui.Box { gap: 2.0, pad: ui.Insets.xy(12.0, 9.0) }) { mut v =>
+                    k.line(mut v, "name", q.running[i].command, bx.theme.BODY, t.card_text)
+                    k.line(mut v, "process", "Process ${q.running[i].id.pid}", bx.theme.SUBTITLE, t.card_text.alpha(0.7))
+                }
+            }
+        }
+        v.row("answers", ui.Box { gap: 10.0 }) { mut v =>
+            k.button(mut v, "cancel", bx.kit.Button { label: "Cancel", size: .Call, width: .Fill }, .Answer(false))
+            k.button(mut v, "end", bx.kit.Button { label: if is_one { "Terminate" } else { "Terminate All" }, tone: .Destructive, size: .Call, width: .Fill }, .Answer(true))
+        }
+    }
+}

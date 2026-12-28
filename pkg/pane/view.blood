@@ -1,0 +1,152 @@
+/// How a pane looks: the terminal, and what lies over it.
+namespace bx.pane
+
+priv const PILL: (f32, f32) = (112.0, 32.0)
+priv const INACTIVE: f32 = 0.21960784
+priv const GRID: f32 = 0.05
+
+/// A box over the terminal, `x` and `y` from its corner.
+@inline
+priv fn over<Msg>(mut v: ui.View<Msg>, key: str, x: f32, y: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.stack(key, ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true } }) { mut v => body(mut v) }
+}
+
+priv fn block<Msg>(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, style: ui.Style) {
+    over(mut v, key, x, y) { mut v => v.rect("box", ui.Box { style: v.style(style), ..ui.Box.fixed(w, h) }) }
+}
+
+priv fn fill(c: bx.theme.Color) -> ui.Style { ui.Style { bg: .Some(bx.kit.paint(c)) } }
+
+/// The box that takes the keys for the terminal, and the field of the search bar. `pane` is what
+/// `view` draws.
+pub fn screen_id(pane: ui.Id) -> ui.Id { pane.child("box").child("screen") }
+pub fn search_id(pane: ui.Id) -> ui.Id { field_id(pane.child("box").child("search")) }
+
+/// Draws the pane into a box of the size that `place` was told. `send` gets what the user does in it.
+@inline
+pub fn Pane.view<Msg>(p: Pane, k: bx.kit.Kit, mut v: ui.View<Msg>, key: str, send: |move Event| -> Msg) {
+    v.scope(key, |move e: Event| -> Msg { send(move e) }) { mut v => p.draw_all(k, mut v) }
+}
+
+fn Pane.draw_all(p: Pane, k: bx.kit.Kit, mut v: ui.View<Event>) {
+    let clips = v.style(ui.Style { clip_children: true })
+    v.stack("box", ui.Box { style: clips, ..ui.Box.fixed(p.width, p.height) }) { mut v =>
+        v.stack("screen", ui.Box { style: clips, ..ui.Box.fixed(p.width, p.height) }) { mut v => p.draw(k, mut v) }
+        v.on_input(|move e| .Send(.Input(move e)))
+        if p.search.open { v.scope("search", |move e: SearchEvent| -> Event { .Search(move e) }) { mut v => p.draw_search(k, mut v) } }
+        if p.dimmed { block(mut v, "dim", 0.0, 0.0, p.width, p.height, fill(bx.theme.BLACK.alpha(INACTIVE))) }
+    }
+}
+
+/// Draws the terminal alone, for a small picture of the pane. Unless `solid`, what is behind it shows
+/// through as it does in the window.
+pub fn Pane.draw_terminal<Msg>(p: Pane, mut v: ui.View<Msg>, solid: bool = true) {
+    if solid { block(mut v, "back", 0.0, 0.0, p.width, p.height, fill(p.background().alpha(1.0))) }
+    ui.terminal.view_pane(p.state, mut v)
+}
+
+/// The text color of the terminal.
+pub fn Pane.ink(p: Pane) -> bx.theme.Color {
+    let c = p.state.term.palette_color(.Foreground)
+    bx.theme.Rgb { r: c.r, g: c.g, b: c.b }.color()
+}
+
+fn Pane.draw<Msg>(p: Pane, k: bx.kit.Kit, mut v: ui.View<Msg>) {
+    ui.terminal.view_pane(p.state, mut v)
+    let t = k.tokens
+    let m = p.state.metrics
+    if p.options.settings.show_vte_grid { p.draw_grid(mut v) }
+    if p.hover is .Some(h) && h.row < p.state.snap.rows.len() {
+        let thick = std.f32.clamp(m.cell_h * 0.075, 1.0, 2.0)
+        let base = (m.cell_h + m.ascent - m.descent) / 2.0
+        let y = m.pad_y + h.row.to_f32() * m.cell_h + std.f32.min(base + thick * 1.4, m.cell_h - thick)
+        block(mut v, "link", m.pad_x + h.from.to_f32() * m.cell_w, y, (h.to - h.from).to_f32() * m.cell_w, thick, fill(p.ink()))
+    }
+    if p.is_marking_matches() { p.draw_matches(mut v) }
+    if p.options.settings.enable_progress_bar { p.draw_progress(t, mut v) }
+    if p.is_bar_shown() { p.draw_bar(t, mut v) }
+    if p.pill_until is .Some(_) { p.draw_pill(k, mut v) }
+    if p.vi.keys.active { p.draw_vi(k, mut v) }
+    if p.preview is .Some(card) { p.draw_preview(k, card, mut v) }
+}
+
+fn Pane.draw_grid<Msg>(p: Pane, mut v: ui.View<Msg>) {
+    let m = p.state.metrics
+    let size = p.state.term.size()
+    let line = 1.0 / m.scale_factor
+    let (w, h) = (size.cols.to_f32() * m.cell_w, size.rows.to_f32() * m.cell_h)
+    let style = fill(bx.theme.WHITE.alpha(GRID))
+    for c in 0..size.cols + 1 { block(mut v, "column$c", m.pad_x + c.to_f32() * m.cell_w, m.pad_y, line, h, style) }
+    for r in 0..size.rows + 1 { block(mut v, "row$r", m.pad_x, m.pad_y + r.to_f32() * m.cell_h, w, line, style) }
+}
+
+fn Pane.draw_progress<Msg>(p: Pane, t: bx.theme.Tokens, mut v: ui.View<Msg>) {
+    let (part, color): (f32, bx.theme.Color) = match p.progress.state {
+        .Hidden => return
+        .Normal => (p.progress.amount, t.accent)
+        .Error => (std.f32.max(p.progress.amount, 0.15), t.danger.fill)
+        .Indeterminate => (0.35, t.secondary)
+        .Paused => (std.f32.max(p.progress.amount, 0.1), t.warning.fill)
+    }
+    block(mut v, "progress", 0.0, 0.0, std.f32.max(p.width * std.f32.clamp(part, 0.0, 1.0), 6.0), 2.0, fill(color))
+}
+
+fn Pane.draw_bar<Msg>(p: Pane, t: bx.theme.Tokens, mut v: ui.View<Msg>) {
+    let (top, height, track) = p.thumb()
+    let wide = p.bar.over || p.bar.drag is .Some(_)
+    let width = if wide { t.scroll.width_hover } else { t.scroll.width }
+    let x = std.f32.max(p.width - width - t.scroll.inset, 0.0)
+    let radius = t.scroll.radius
+    if wide { block(mut v, "track", x, BAR_TRACK_INSET, width, track, ui.Style { radius, ..fill(t.scroll.track_hover) }) }
+    let color = if wide { t.scroll.thumb_hover } else { t.scroll.thumb }
+    block(mut v, "thumb", x, BAR_TRACK_INSET + top, width, height, ui.Style { radius, ..fill(color) })
+}
+
+/// How many columns and rows fit, while the size changes.
+fn Pane.draw_pill<Msg>(p: Pane, k: bx.kit.Kit, mut v: ui.View<Msg>) {
+    let size = p.state.metrics.grid_for(p.width, p.height)
+    let (x, y) = (std.f32.max((p.width - PILL.0) / 2.0, 8.0), std.f32.max((p.height - PILL.1) / 2.0, 8.0))
+    over(mut v, "size", x, y) { mut v =>
+        v.row("pill", ui.Box { align: .Center, justify: .Center, style: v.style(k.surface(.Popup, 12.0)), ..ui.Box.fixed(PILL.0, PILL.1) }) { mut v =>
+            v.text("text", "${size.cols} × ${size.rows}", v.style(ui.Style { color: .Some(bx.kit.paint(k.tokens.popover_text)), font: k.mono(bx.theme.HEADING) }))
+        }
+    }
+}
+
+fn Pane.draw_preview<Msg>(p: Pane, k: bx.kit.Kit, card: Preview, mut v: ui.View<Msg>) {
+    let t = k.tokens
+    let s = p.options.settings
+    let most_w = std.f32.max(std.f32.min(s.preview_max_width.to_f32(), p.width - 32.0), MIN_CARD)
+    let most_h = std.f32.max(std.f32.min(s.preview_max_height.to_f32(), p.height - 64.0), 40.0)
+    let (pw, ph) = if card.picture is .Some(pic) { fit_size(pic.width, pic.height, most_w, most_h) } else { (most_w, std.f32.min(most_h, 120.0)) }
+    let (w, h) = (std.f32.max(pw, MIN_CARD) + 16.0, ph + 52.0)
+    let x = std.f32.max(std.f32.min(card.x, p.width - w - 8.0), 8.0)
+    let y = std.f32.max(std.f32.min(card.y, p.height - h - 8.0), 8.0)
+    let name = name_of(card.address)
+    over(mut v, "preview", x, y) { mut v =>
+        v.col("card", ui.Box { gap: 6.0, pad: ui.Insets.all(8.0), style: v.style(k.surface(.Popup, 10.0)), ..ui.Box.fixed(w, h) }) { mut v =>
+            if card.picture is .Some(pic) {
+                v.row("picture", ui.Box { justify: .Center }) { mut v => v.image_styled("image", ui.Size { w: pw, h: ph }, pic.image, v.style(ui.Style { radius: 6.0 })) }
+            } else {
+                let text = if card.video { "Video Preview" } else if card.tried { "Cannot show this image" } else { "Loading…" }
+                let empty = bx.kit.edged(ui.Style { radius: 6.0, ..fill(t.window) }, t.thin_border, bx.theme.Edge { top: t.ink, bottom: t.ink })
+                v.row("picture", ui.Box { h: .Fixed(ph), align: .Center, justify: .Center, style: v.style(empty) }) { mut v =>
+                    k.text(mut v, "text", text, bx.theme.CAPTION_HEADING, t.card_text.alpha(0.7))
+                }
+            }
+            v.row("about", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                let badge = bx.kit.edged(ui.Style { radius: 4.0, ..fill(t.secondary_faint) }, 1.0, bx.theme.Edge { top: t.secondary_readable, bottom: t.secondary_readable })
+                v.row("badge", ui.Box { w: .Hug, pad: ui.Insets.xy(6.0, 2.0), style: v.style(badge) }) { mut v =>
+                    k.text(mut v, "kind", if card.video { "VIDEO" } else { "IMAGE" }, bx.theme.Text { size: 10.56, weight: 700 }, t.secondary_readable)
+                }
+                k.line(mut v, "name", name, bx.theme.CAPTION, t.popover_text)
+            }
+        }
+    }
+}
+
+/// The part of an address after its last slash.
+priv fn name_of(address: str) -> str {
+    let .Some(at) = (try std.text.rfind(address, "/")).ok() else { return address.clone() }
+    if at + 1 == address.len() { address.clone() } else { address[at + 1..address.len()].clone() }
+}

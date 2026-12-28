@@ -1,0 +1,122 @@
+/// What the user changes, where it is kept, and how the window looks because of it.
+namespace bx.mini
+
+/// What the windows start with, and where it keeps what the user changes.
+struct Memory {
+    settings: bx.settings.Settings
+    /// The windows still have to take over `settings`, `themes` or `desktop`.
+    is_new: bool = false
+    /// The same for the shortcuts and the bookmarks.
+    has_new_lists: bool = false
+    /// The window that opened the file picker.
+    picker: Option<u64> = .None
+    /// None for prepared screens, which leave nothing behind.
+    file: Option<bx.settings.Store<bx.settings.Settings>> = .None
+    state: Option<bx.settings.Store<bx.settings.State>> = .None
+    keymap: bx.keys.Keymap
+    desktop: bx.desktop.Settings
+    shelf: Option<Shelf> = .None
+    /// The user's own themes.
+    themes: Vec<bx.theme.Theme> = []
+    /// The folder with all of this. None for prepared screens.
+    dir: Option<str> = .None
+}
+
+/// Reads everything in the settings folder.
+priv fn read_memory(place: bx.core.Place, desktop: bx.desktop.Settings) -> Memory needs { std.sys.Fs, std.sys.Stdio } {
+    let dir = place.config_dir
+    let file = bx.settings.open<bx.settings.Settings>(std.path.join(dir, bx.settings.FILE))
+    if file.problem is .Some(why) { say("cannot read the settings: $why") }
+    let keymap = bx.keys.load(std.path.join(dir, bx.keys.FILE), bx.keys.actions())
+    for w in keymap.warnings { say("${w.key}: ${w.message}") }
+    let settings = file.now.clone()
+    let state = bx.settings.open<bx.settings.State>(std.path.join(dir, bx.settings.STATE_FILE))
+    write_themes_guide(dir)
+    Memory { settings, file: .Some(move file), state: .Some(move state), keymap, desktop: desktop.clone(), shelf: .Some(open_shelf(place)), themes: read_themes(dir), dir: .Some(dir.clone()) }
+}
+
+/// The theme that the settings ask for on this desktop.
+fn Memory.theme(k: Memory) -> bx.theme.Theme {
+    let s = k.settings
+    let t = bx.theme.effective(s.app_theme_id, s.follow_system_scheme, k.desktop.dark, s.custom_accent_color ?? "", k.themes)
+    match s.interface_style { .Theme => {}, .Tactile => t.style = .Tactile, .Soft => t.style = .Soft, .Glass => t.style = .Glass }
+    t
+}
+
+/// Whether what is behind the window has to be blurred.
+fn Memory.wants_blur(k: Memory, theme: bx.theme.Theme) -> bool { theme.tokens().wants_desktop() || (k.settings.opacity < 1.0 && k.settings.frosted_glass) }
+
+/// Writes the settings that changed.
+fn Memory.save(mut k: Memory) needs { std.sys.Fs, std.sys.Stdio } {
+    let file = move k.file
+    k.file = .None
+    let .Some(f) = move file else { return }
+    f.now = k.settings.clone()
+    commit(mut f)
+    k.settings = f.now.clone()
+    k.file = .Some(move f)
+}
+
+/// Writes the shortcuts.
+fn Memory.save_keys(mut k: Memory) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(dir) = k.dir else { return true }
+    try { k.keymap.save(std.path.join(dir, bx.keys.FILE))? } catch {
+        std.sys.IoError { path, kind } => {
+            say("cannot write $path: $kind")
+            return false
+        }
+    }
+    true
+}
+
+/// Takes over what another program or the user did to the files.
+fn Memory.refresh(mut k: Memory, mut shelf: Option<Shelf>) needs { std.sys.Fs } {
+    let .Some(dir) = k.dir else { return }
+    let file = move k.file
+    k.file = .None
+    if move file is .Some(f) {
+        // What wasn't saved yet stays.
+        f.now = k.settings.clone()
+        if !f.reload().is_empty() {
+            k.settings = f.now.clone()
+            k.is_new = true
+        }
+        k.file = .Some(move f)
+    }
+    let themes = read_themes(dir)
+    if themes != k.themes {
+        k.themes = themes
+        k.is_new = true
+    }
+    let path = std.path.join(dir, bx.keys.FILE)
+    if k.keymap.is_outdated(path) {
+        k.keymap = bx.keys.load(path, bx.keys.actions())
+        k.has_new_lists = true
+    }
+    let owned = move shelf
+    shelf = .None
+    if move owned is .Some(s) {
+        if s.library.reload() { k.has_new_lists = true }
+        shelf = .Some(move s)
+    }
+}
+
+fn Memory.save_state(mut k: Memory, f: bx.shell.Frame<Features>, size: (f32, f32), is_maximized: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    let state = move k.state
+    k.state = .None
+    let .Some(s) = move state else { return }
+    s.now.window_width = std.f32.round(size.0).to_i32()
+    s.now.window_height = std.f32.round(size.1).to_i32()
+    s.now.is_maximized = is_maximized
+    s.now.sidebar_visible = f.sidebar.open
+    if !f.sidebar.page.is_empty() { s.now.active_sidebar_page = f.sidebar.page.clone() }
+    commit(mut s)
+    k.state = .Some(move s)
+}
+
+priv fn commit<T: bx.settings.Kept + std.Clone + std.Storable>(mut s: bx.settings.Store<T>) needs { std.sys.Fs, std.sys.Stdio } {
+    try { let _ = s.commit()? } catch {
+        std.sys.IoError { path, kind } => say("cannot write $path: $kind")
+        bx.settings.Unreadable { message } => say("cannot save the settings: $message")
+    }
+}

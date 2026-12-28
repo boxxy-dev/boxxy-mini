@@ -1,0 +1,94 @@
+/// How well the letters of a search fit into a title. It gives the same numbers as `frizbee`, which
+/// Boxxy uses, because Blood's `fuzzy` would order the commands in another way.
+namespace bx.palette_ui
+
+priv const MATCH: u64 = 16
+priv const MISS: u64 = 6
+priv const GAP: u64 = 1
+/// What a gap costs more when it starts at a letter that fits.
+priv const GAP_START: u64 = 4
+priv const FIRST_LETTER: u64 = 12
+priv const WORD_START: u64 = 4
+
+/// None if the letters of `search` don't all come in `title`, in this order. With `typo`, one of them
+/// may be missing. Both are in lower case.
+fn fuzzy_score(search: str, title: str, typo: bool) -> Option<u64> {
+    let (needle, hay) = (letters(search, false), letters(title, std.text.is_ascii(search)))
+    let (from, to) = window(needle, hay, typo)?
+    // The letter before tells whether a word starts here.
+    let start = if from == 0 { 0 } else { from - 1 }
+    .Some(best_fit(needle, hay, start, to))
+}
+
+/// With `bytes`, a letter counts as often as it has bytes.
+priv fn letters(text: str, bytes: bool) -> Vec<std.text.Char> {
+    let out: Vec<std.text.Char> = []
+    for c in text.chars() { for _ in 0..(if bytes { std.text.from_scalar(c).len() } else { 1u64 }) { out.push(c) } }
+    out
+}
+
+/// The part of `hay` in which the letters can be.
+priv fn window(needle: [std.text.Char], hay: [std.text.Char], typo: bool) -> Option<(u64, u64)> {
+    let last = needle.len() - 1
+    // The letter that comes next, without and with a letter left out before it.
+    let (plain, skipped): (u64, u64) = (0, 1)
+    let from: Option<u64> = .None
+    let done = for i in 0..hay.len() {
+        let hits = false
+        // Going from the longer one, so that a letter counts once.
+        if typo && skipped <= last && hay[i] == needle[skipped] {
+            skipped += 1
+            hits = true
+        }
+        if hay[i] == needle[plain] {
+            plain += 1
+            hits = true
+        }
+        skipped = std.num.max(skipped, plain + 1)
+        if hits && from is .None { from = .Some(i) }
+        if plain > last || (typo && skipped > last) { break true }
+    } else { false }
+    if !done { return .None }
+    let to = hay.len()
+    while to > 0 && !(hay[to - 1] == needle[last] || (typo && hay[to - 1] == needle[last - 1])) { to -= 1 }
+    .Some((from ?? 0, to))
+}
+
+priv fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+priv fn is_separator(b: std.text.Char) -> bool { b < 128 && !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') && !(b >= 'A' && b <= 'Z') }
+
+/// The best alignment after Smith and Waterman.
+priv fn best_fit(needle: [std.text.Char], hay: [std.text.Char], from: u64, to: u64) -> u64 {
+    let n = to - from
+    let above = Vec.filled<u64>(n, 0u64)
+    let above_hits = Vec.filled<bool>(n, false)
+    for letter in needle {
+        let row = Vec.filled<u64>(n, 0u64)
+        let hits = Vec.filled<bool>(n, false)
+        for i in 0..n {
+            let b = hay[from + i]
+            hits[i] = b == letter
+            let across = if i == 0 { 0u64 } else { above[i - 1] }
+            let fit = less(across, MISS)
+            if hits[i] {
+                fit = across + MATCH
+                if from + i == 0 { fit += FIRST_LETTER }
+                if i > 0 && is_separator(hay[from + i - 1]) && !is_separator(b) { fit += WORD_START }
+            }
+            row[i] = std.num.max(fit, less(above[i], GAP + if above_hits[i] { GAP_START } else { 0u64 }))
+        }
+        // Gaps, over steps that double as in `frizbee`, which costs less than one letter at a time.
+        let step: u64 = 1
+        while step < n {
+            let before = row.clone()
+            for i in step..n { row[i] = std.num.max(row[i], less(before[i - step], step * GAP + if hits[i - step] { GAP_START } else { 0u64 })) }
+            step *= 2
+        }
+        above = row
+        above_hits = hits
+    }
+    let best: u64 = 0
+    for s in above { best = std.num.max(best, s) }
+    best
+}

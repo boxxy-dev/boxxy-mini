@@ -1,0 +1,123 @@
+/// The prepared screens of the command palette, the bookmarks, the colors and the preferences. Those of the store are in
+/// `store_scenes.blood`.
+namespace bx.mini
+
+@derive(Copy, std.Eq)
+enum Part {
+    Palette, PaletteFound, PaletteEmpty, Colors, List, ListEmpty, ListNone, Menu, Rename, Drag, Delete, Editor, EditorNew, EditorDiscard, EditorError, Form, Prefs, Font, Shortcuts, Recorder, Themes, RemoveTheme, Integrations, Advanced, About, Usage, Found, NotFound, Welcome, WelcomeCopied, WelcomeFailed
+    Store, StoreInstalled, StoreUpdate, StoreRemove, StoreOffline, StoreNone, StoreFailed, StoreLoading, StoreUpdates, StoreOverwrite, StoreProgress, StoreCurrent, StoreToast
+}
+
+/// These come in all six looks.
+const PARTS: [(Part, str); 14] = [(.Palette, "command-palette"), (.Colors, "sidebar-colors"), (.List, "sidebar-bookmarks"), (.Editor, "bookmarks-editor"), (.Form, "bookmarks-form"), (.Prefs, "preferences"), (.Font, "preferences-font"), (.Shortcuts, "preferences-shortcuts"), (.Recorder, "preferences-shortcut"), (.Themes, "preferences-themes"), (.Usage, "preferences-telemetry"), (.Welcome, "welcome"), (.Store, "store-themes"), (.StoreUpdates, "store-updates")]
+
+const DARK_PARTS: [(Part, str); 30] = [
+    (.PaletteFound, "command-palette-bookmarks"), (.PaletteEmpty, "command-palette-empty")
+    (.ListEmpty, "sidebar-bookmarks-empty"), (.ListNone, "sidebar-bookmarks-none"), (.Menu, "sidebar-bookmarks-menu"), (.Rename, "sidebar-bookmarks-rename"), (.Drag, "sidebar-bookmarks-drag"), (.Delete, "sidebar-bookmarks-delete")
+    (.EditorNew, "bookmarks-editor-new"), (.EditorDiscard, "bookmarks-editor-discard"), (.EditorError, "bookmarks-editor-error")
+    (.RemoveTheme, "preferences-remove-theme"), (.Integrations, "preferences-integrations"), (.Advanced, "preferences-advanced"), (.About, "preferences-about"), (.Found, "preferences-search"), (.NotFound, "preferences-search-empty")
+    (.WelcomeCopied, "welcome-copied"), (.WelcomeFailed, "welcome-failed")
+    (.StoreInstalled, "store-themes-installed"), (.StoreUpdate, "store-themes-update"), (.StoreRemove, "store-themes-remove"), (.StoreOffline, "store-themes-offline"), (.StoreNone, "store-themes-none"), (.StoreFailed, "store-failed"), (.StoreLoading, "store-loading")
+    (.StoreOverwrite, "store-updates-overwrite"), (.StoreProgress, "store-updates-progress"), (.StoreCurrent, "store-updates-none"), (.StoreToast, "store-toast")
+]
+
+priv const SCRIPT: str = "#!/bin/bash\n# Deploy to the target environment\nset -e\n\nfor host in web-1 web-2; do\n    ssh {{{user}}}@$$host \"./deploy.sh --env {{{env}}} --tag {{{tag}}}\"\ndone\n\necho \"Finished at $$(date)\"\n"
+
+priv fn sample(id: str, name: str, filename: str, script: str) -> bx.bookmarks.Bookmark {
+    bx.bookmarks.Bookmark { id: id.clone(), name: name.clone(), filename: filename.clone(), script: if script.is_empty() { .None } else { .Some(script.clone()) } }
+}
+
+fn show_part(mut f: bx.shell.Frame<Features>, p: Part) {
+    if show_preferences(mut f, p) || show_store_part(mut f, p) { return }
+    if p is .Welcome | .WelcomeCopied | .WelcomeFailed {
+        f.ext.welcome.show(APP_NAME, OTHER, true)
+        if p != .Welcome { f.ext.welcome.copied(if p == .WelcomeFailed { .Some("/home/demo/.config/boxxy-mini/themes: the disk is full") } else { .None }) }
+        return
+    }
+    let is_palette = p is .Palette | .PaletteFound | .PaletteEmpty
+    if p != .ListEmpty {
+        f.ext.set_items([
+            sample("1", "Deploy Staging", "deploy_staging.sh", "./deploy.sh --env {{{env}}} --tag {{{tag}}}")
+            sample("2", "Audit Metrics", "audit_metrics.py", "print('ok')")
+            sample("3", "Rebuild the search index and warm every regional cache", "rebuild.sh", "./rebuild --region {{{region}}}")
+            sample("4", "Tail Logs", "tail_logs.sh", "journalctl -f")
+            sample("5", "Lost Script", "lost_script.sh", "")
+        ])
+    }
+    if is_palette { let _ = f.act<Features, FeatureEvent>(.CommandPalette) } else { f.show_page(if p == .Colors { COLORS_PAGE } else { BOOKMARKS_PAGE }) }
+    f.ext.set_look(bx.settings.Settings { palette: "Adwaita Dark" })
+    let cmds = ui.Cmds.new<()>()
+    let script = sample("1", "Deploy Staging", "deploy_staging.sh", SCRIPT)
+    match p {
+        .PaletteFound => f.ext.palette.set_search("bookmark")
+        .PaletteEmpty => f.ext.palette.set_search("zzzzqq")
+        .ListNone => f.ext.bookmarks.set_search("zzz")
+        .Menu | .Rename => {
+            let _ = f.ext.bookmarks.update(.OpenMenu("1"), mut cmds)
+            if p == .Rename { f.ext.bookmarks.toggle_rename() }
+        }
+        .Drag => { let _ = f.ext.bookmarks.update(.Drag { id: "4", to: .Some(1) }, mut cmds) }
+        .Delete => { let _ = f.ext.bookmarks.update(.AskDelete("1"), mut cmds) }
+        .EditorNew => f.ext.bookmarks.edit()
+        .Editor => f.ext.bookmarks.edit(.Some(script))
+        .EditorError => {
+            f.ext.bookmarks.edit(.Some(script))
+            f.ext.bookmarks.saved("", .Some("The disk is full"))
+        }
+        .EditorDiscard => {
+            f.ext.bookmarks.edit(.Some(script))
+            f.ext.bookmarks.set_name("Deploy")
+            let _ = f.ext.bookmarks.keeps_window()
+        }
+        .Form => {
+            f.ext.bookmarks.offer(script)
+            f.ext.bookmarks.set_value(0, "admin")
+        }
+        _ => {}
+    }
+}
+
+priv fn some_theme(id: str, name: str, about: str, version: Option<str>, move like: bx.theme.Theme) -> bx.theme.Theme {
+    bx.theme.Theme { id: id.clone(), name: name.clone(), description: about.clone(), author: "mii", version: version.clone(), ..like }
+}
+
+/// False if `p` is no part of the preferences.
+priv fn show_preferences(mut f: bx.shell.Frame<Features>, p: Part) -> bool {
+    let page = match p {
+        .Prefs | .Font | .Found | .NotFound => "terminal"
+        .Shortcuts | .Recorder => "shortcuts"
+        .Themes | .RemoveTheme => "themes"
+        .Integrations => "integrations"
+        .Advanced => "advanced"
+        .About | .Usage => "about"
+        _ => return false
+    }
+    let cotton = bx.theme.boxxy_light()
+    cotton.colors.window = bx.theme.Rgb.from_u32(0xfff5f8)
+    cotton.colors.accent = bx.theme.Rgb.from_u32(0xff7eb6)
+    f.ext.prefs.set_settings(bx.settings.Settings { font_name: "Adwaita Mono", app_theme_id: if f.is_dark() { "boxxy-dark" } else { "boxxy-light" } })
+    f.ext.prefs.set_themes([
+        some_theme("cotton-candy", "Cotton Candy", "Soft pastels in baby pink, sky blue and lemon.", .Some("1.0.0"), cotton)
+        some_theme("night-shift", "Night Shift", "", .None, bx.theme.boxxy_dark())
+    ], f.is_dark())
+    let keymap = bx.keys.keymap(bx.keys.actions(), [])
+    if (try bx.keys.parse("Ctrl+Shift+N")).ok() is .Some(c) { keymap = keymap.set(.NewTab, [c], true) }
+    if (try bx.keys.parse("Ctrl+R")).ok() is .Some(c) { keymap = keymap.set(.SwapUp, [c], false) }
+    f.ext.prefs.keymap = keymap
+    f.ext.prefs.show(page)
+    let cmds = ui.Cmds.new<()>()
+    match p {
+        .Font => {
+            let _ = f.ext.prefs.update(.OpenFonts, mut cmds)
+            f.ext.prefs.asks.clear()
+            f.ext.prefs.set_families([bx.desktop.Family { name: n.clone(), monospaced: true } for n in ["Adwaita Mono", "DejaVu Sans Mono", "Fira Code", "Hack", "Iosevka", "JetBrains Mono", "Noto Sans Mono", "Source Code Pro"]])
+        }
+        .Recorder => f.ext.prefs.record_keys(.Copy, "Ctrl+C")
+        .RemoveTheme => { let _ = f.ext.prefs.update(.AskTheme("cotton-candy"), mut cmds) }
+        .Found => f.ext.prefs.set_search("color")
+        .Usage => f.ext.prefs.set_search("telemetry")
+        .NotFound => f.ext.prefs.set_search("zzz")
+        _ => {}
+    }
+    true
+}

@@ -1,0 +1,72 @@
+/// Lets a second process do what takes a while, so that no window has to wait for it.
+namespace bx.updater
+
+/// What the second process does.
+@derive(std.Json)
+pub enum Task {
+    Check
+    Prepare(Release)
+}
+
+/// What it says at the end.
+@derive(std.Json, std.Eq, std.Show)
+pub enum News {
+    Nothing
+    Update(Release)
+    NoCurl
+    Failed(str)
+}
+
+/// The second process.
+pub linear struct Job { priv child: std.sys.IoChild }
+
+/// Does the work, and waits for it.
+pub fn work(s: Source, dir: str, t: Task) -> News needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    try {
+        match t {
+            .Check => match check(s, dir)? {
+                .Nothing => .Nothing
+                .Update(r) => .Update(r)
+                .NoCurl => .NoCurl
+            }
+            .Prepare(r) => {
+                prepare(s, dir, r)?
+                .Update(Release { ready: true, ..r.clone() })
+            }
+        }
+    } catch { e => if e.why == .Fetch(.NoCurl) { .NoCurl } else { .Failed(e.why.text()) } }
+}
+
+/// Starts `program` with `args` and the task behind them. It has to call `run_job` then.
+pub fn start(program: str, args: [str], t: Task) -> Option<Job> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, std.json.encode(t))
+    let started = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() })
+    match move started {
+        .Ok(child) => .Some(Job { child: move child })
+        .Err(_) => .None
+    }
+}
+
+/// The second process: does the `task` it was started with and prints what came out.
+pub fn run_job(s: Source, dir: str, task: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let .Ok(t) = try std.json.decode<Task>(task) else { return 2 }
+    if (try std.sys.Stdio.write_out(std.json.encode(work(s, dir, t)))).is_ok() { 0 } else { 1 }
+}
+
+/// Whether it is done. Never waits.
+pub fn Job.is_done(mut j: Job) -> bool { match try j.child.try_wait() { .Ok(exit) => exit is .Some(_), .Err(_) => true } }
+
+/// Takes what it said, once it is done.
+pub fn Job.finish(move j: Job) -> News needs { std.sys.Process } {
+    let Job { child } = move j
+    let .Ok(out) = try child.close() else { return .Failed("The update stopped") }
+    (try std.json.decode<News>(out.stdout)).ok() ?? .Failed("The update stopped")
+}
+
+/// Ends it early. The next one cleans up.
+pub fn Job.stop(move j: Job) needs { std.sys.Process } {
+    let Job { child } = move j
+    child.abort()
+}

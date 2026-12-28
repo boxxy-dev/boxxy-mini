@@ -1,0 +1,73 @@
+/// Scripts that the user keeps, with a name for each.
+namespace bx.bookmarks
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Language { Bash, Python }
+
+@derive(std.Eq, std.Show)
+pub struct Bookmark {
+    pub id: str
+    pub name: str
+    /// Its script's file in the folder of the bookmarks.
+    pub filename: str
+    /// None if the file can't be read.
+    pub script: Option<str>
+}
+
+priv const EXTENSIONS: [str; 4] = ["sh", "py", "js", "rb"]
+priv const PYTHON_STARTS: [str; 3] = ["#!/usr/bin/env python", "#!/usr/bin/python", "```python"]
+
+/// Tells the language from the name or filename, and else from the script. A comma counts as a dot
+/// before the extension, because it's easily mistyped.
+pub fn detect(name: str, script: str) -> Language {
+    let name = std.text.ascii_lower_str(name.trim())
+    if name.ends_with(".py") || name.ends_with(",py") { return .Python }
+    let script = script.trim()
+    for s in PYTHON_STARTS { if script.starts_with(s) { return .Python } }
+    .Bash
+}
+
+pub fn Language.title(l: Language) -> str { if l == .Python { "Python" } else { "Bash" } }
+
+pub fn Language.extension(l: Language) -> str { if l == .Python { ".py" } else { ".sh" } }
+
+pub fn Bookmark.language(b: Bookmark) -> Language { detect(if b.filename == "" { b.name } else { b.filename }, b.script ?? "") }
+
+/// Where the extension of a script's name starts, at its dot or comma.
+priv fn extension_at(name: str) -> Option<u64> {
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == '.' || name.byte(i) == ',' {
+            for e in EXTENSIONS { if name[i + 1..] == e { return .Some(i) } }
+            return .None
+        }
+    }
+    .None
+}
+
+/// `name` with the extension of its old file, unless it brings its own.
+pub fn keep_extension(name: str, old: str) -> str {
+    if extension_at(name) is .None && extension_at(old) is .Some(i) { "${name.trim()}${old[i..]}" } else { name.clone() }
+}
+
+/// A filename for a bookmark of this name that none of `taken` has.
+priv fn unique_filename(name: str, script: str, taken: Vec<str>) -> str {
+    let name = name.trim()
+    let dot = extension_at(name)
+    let base = if dot is .Some(i) { name[..i].clone() } else { name.clone() }
+    let ext = if dot is .Some(i) { ".${name[i + 1..]}" } else { detect(name, script).extension() }
+    let clean = ""
+    for c in base.chars() {
+        let c = std.text.Char(c)
+        if std.text.is_alphanumeric(c) || c == '-' || c == '_' { std.text.push_char(mut clean, c) } else { clean.push("_") }
+    }
+    if clean == "" { clean = "bookmark" }
+    let out = "$clean$ext"
+    let n: u64 = 1
+    while taken.contains(out) {
+        n += 1
+        out = "${clean}_$n$ext"
+    }
+    out
+}

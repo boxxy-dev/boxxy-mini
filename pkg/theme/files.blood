@@ -1,0 +1,346 @@
+/// Reads the files of installed themes. The app reads the themes folder and passes in the text.
+namespace bx.theme
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Kind { File, Folder, Link, Other }
+
+/// A file of a theme package. `text` is none if it can't be read, and for files that are not TOML.
+pub struct File { pub name: str, pub kind: Kind = .File, pub text: Option<str> = .None }
+
+/// Something in the themes folder. `text` is for files and `files` for folders.
+pub struct Entry {
+    pub name: str
+    pub kind: Kind
+    pub text: Option<str> = .None
+    pub files: Vec<File> = []
+}
+
+/// Why a theme can't be used.
+@derive(std.Eq, std.Show)
+pub struct Error { pub message: str }
+
+pub const MANIFEST: str = "manifest.toml"
+pub const THEME: str = "THEME.toml"
+/// The user's changes to a theme, which survive its updates.
+pub const CUSTOM: str = "custom.toml"
+
+priv const MAX_TAGS: u64 = 6
+priv const MAX_ID: u64 = 48
+
+priv const COLOR_KEYS: [str; 18] = [
+    "window_bg", "window_fg", "sidebar_bg", "sidebar_fg", "card_bg", "card_fg"
+    "headerbar_bg", "headerbar_fg", "popover_bg", "popover_fg", "accent", "accent_fg"
+    "secondary", "secondary_fg", "highlight", "highlight_fg", "ink_border", "shadow"
+]
+priv const STATUS_KEYS: [str; 3] = ["danger", "warning", "success"]
+
+/// Every theme that can be used, sorted by id. A package hides a single file with the same id.
+pub fn installed(entries: [Entry]) -> Vec<Theme> {
+    let themes: Vec<Theme> = []
+    let sorted = [e.clone() for e in entries if !e.name.starts_with(".")]
+    sorted.sort_by { a, b => a.name.cmp(b.name) }
+    for legacy in [false, true] {
+        for e in sorted {
+            if legacy != (e.kind == .File) || e.kind == .Link || e.kind == .Other { continue }
+            if legacy && !is_toml(e.name) { continue }
+            let id = id_of(if legacy { stem(e.name) } else { e.name.clone() })
+            if id == "" || is_official(id) || by_id(id, themes) is .Some(_) { continue }
+            let theme = try { if legacy { parse_legacy(id, e.text ?? "")? } else { parse_package(id, e.files)? } } catch { Error { .. } => continue }
+            themes.push(theme)
+        }
+    }
+    themes.sort_by { a, b => a.id.cmp(b.id) }
+    themes
+}
+
+/// Which files and folders of the themes folder make up the theme `id`. None for an official one.
+pub fn entries_of(id: str, entries: [Entry]) -> Vec<str> {
+    if id == "" || is_official(id) { return [] }
+    [e.name.clone() for e in entries if !e.name.starts_with(".") && ((e.kind != .File && id_of(e.name) == id) || (e.kind != .Folder && is_toml(e.name) && id_of(stem(e.name)) == id))]
+}
+
+/// The id of a theme whose file or folder is called `name`.
+pub fn id_of(name: str) -> str { std.text.lower(name.trim()).replace(" ", "-") }
+
+priv fn is_toml(name: str) -> bool { std.text.lower(name).ends_with(".toml") && name.len() > 5 }
+priv fn stem(name: str) -> str { name[0..name.len() - 5].clone() }
+
+/// Lowercase words joined by single hyphens.
+pub fn is_valid_id(id: str) -> bool {
+    if id.len() > MAX_ID { return false }
+    for word in id.split("-") {
+        if word == "" { return false }
+        for i in 0..word.len() {
+            let b = word.byte(i)
+            if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) { return false }
+        }
+    }
+    true
+}
+
+pub fn parse_package(id: str, files: [File]) -> Theme fails { Error } {
+    let manifest = parse_manifest(text_of(files, MANIFEST)?)?
+    if manifest.schema_version == 0 { fail Error { message: "$MANIFEST: schema_version cannot be 0" } }
+    let look = parse_look(THEME, text_of(files, THEME)?)?
+    if regular(files, CUSTOM) is .Some(text) && (try parse_look(CUSTOM, text)) is .Ok(custom) { look.apply(custom) }
+    let (dark, colors) = resolve(look, THEME)?
+    let homepage = manifest.homepage.trim()
+    let partner = manifest.partner.trim()
+    Theme {
+        id: id.clone()
+        name: filled(look.name ?? "") ?? id.replace("-", " ")
+        dark, colors
+        style: Style.parse(look.style ?? "") ?? .Tactile
+        status: look.status.resolve_status()
+        origin: .Package
+        author: if manifest.authors.is_empty() { "community" } else { std.text.join(manifest.authors, ", ") }
+        description: manifest.description.trim()
+        tags: tidy(manifest.tags)
+        version: filled(manifest.version)
+        license: filled(manifest.license)
+        homepage: if homepage.starts_with("https://") { .Some(homepage) } else { .None }
+        uuid: uuid_v4(look.id ?? "")
+        palette: filled(manifest.palette)
+        partner: if is_valid_id(partner) { .Some(partner) } else { .None }
+    }
+}
+
+/// A theme in a single file, with `[meta]` and `[colors]`.
+pub fn parse_legacy(id: str, text: str) -> Theme fails { Error } {
+    let doc = parse_toml("$id.toml", text)?
+    let meta = table_at(doc, "meta")? ?? toml.Value.Table { entries: [] }
+    let look = Look { mode: text_at(meta, "mode")?, colors: raw_colors(doc)? }
+    let (dark, colors) = resolve(look, "$id.toml")?
+    Theme {
+        id: id.clone()
+        name: filled(text_at(meta, "name")? ?? "") ?? id.replace("-", " ")
+        dark, colors
+        origin: .Legacy
+        author: filled(text_at(meta, "author")? ?? "") ?? "community"
+        description: (text_at(meta, "description")? ?? "").trim()
+        tags: tidy(texts_at(meta, "tags")?)
+    }
+}
+
+priv fn filled(text: str) -> Option<str> {
+    let text = text.trim()
+    if text == "" { .None } else { .Some(text) }
+}
+
+priv fn tidy(tags: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in tags { if filled(t) is .Some(tag) && out.len() < MAX_TAGS { out.push(tag) } }
+    out
+}
+
+priv fn file(files: [File], name: str) -> Option<File> {
+    for f in files { if f.name == name { return .Some(f.clone()) } }
+    .None
+}
+
+priv fn text_of(files: [File], name: str) -> str fails { Error } {
+    let .Some(f) = file(files, name) else { fail Error { message: "$name is missing" } }
+    f.text ?? fail Error { message: "$name can't be read" }
+}
+
+priv fn regular(files: [File], name: str) -> Option<str> {
+    let f = file(files, name)?
+    if f.kind == .File { f.text } else { .None }
+}
+
+struct Manifest {
+    schema_version: i64
+    version: str
+    authors: Vec<str>
+    description: str
+    license: str
+    homepage: str
+    tags: Vec<str>
+    min_version: Option<str>
+    palette: str
+    partner: str
+    has_homepage: bool
+    has_palette: bool
+    has_partner: bool
+    assets: Vec<(str, str)>
+}
+
+priv fn parse_manifest(text: str) -> Manifest fails { Error } {
+    let empty = toml.Value.Table { entries: [] }
+    let doc = parse_toml(MANIFEST, text)?
+    let .Some(toml.Value.Int(schema_version)) = doc.get("schema_version") else {
+        fail Error { message: "$MANIFEST: schema_version has to be a number" }
+    }
+    if schema_version < 0 { fail Error { message: "$MANIFEST: schema_version cannot be negative" } }
+    let package = table_at(doc, "package")? ?? empty.clone()
+    let pairing = table_at(doc, "pairing")? ?? empty.clone()
+    let assets: Vec<(str, str)> = []
+    let assets_table = table_at(doc, "assets")? ?? empty
+    for key in keys(assets_table) { assets.push((key.clone(), text_at(assets_table, key)? ?? "")) }
+    let homepage = text_at(package, "homepage")?
+    let palette = text_at(pairing, "recommended_palette")?
+    let partner = text_at(pairing, "partner_theme")?
+    Manifest {
+        schema_version, assets
+        version: text_at(package, "version")? ?? ""
+        authors: [a.trim() for a in texts_at(package, "authors")? if a.trim() != ""]
+        description: text_at(package, "description")? ?? ""
+        license: text_at(package, "license")? ?? ""
+        tags: texts_at(package, "tags")?
+        min_version: text_at(package, "min_boxxy_version")?
+        has_homepage: homepage is .Some(_), homepage: homepage ?? ""
+        has_palette: palette is .Some(_), palette: palette ?? ""
+        has_partner: partner is .Some(_), partner: partner ?? ""
+    }
+}
+
+/// A table of colors as it is in the file.
+struct Raw { values: Map<str, str> = Map.new(), unknown: Vec<str> = [] }
+
+/// `THEME.toml` or `custom.toml`.
+struct Look {
+    id: Option<str> = .None
+    name: Option<str> = .None
+    mode: Option<str> = .None
+    style: Option<str> = .None
+    colors: Raw = Raw {}
+    status: Raw = Raw {}
+}
+
+priv fn parse_look(name: str, text: str) -> Look fails { Error } {
+    let doc = parse_toml(name, text)?
+    Look {
+        id: text_at(doc, "id")?
+        name: text_at(doc, "name")?
+        mode: text_at(doc, "mode")?
+        style: text_at(doc, "style")?
+        colors: if name == CUSTOM { raw(doc, "colors", COLOR_KEYS)? } else { raw_colors(doc)? }
+        status: raw(doc, "status", STATUS_KEYS)?
+    }
+}
+
+priv fn raw_colors(doc: toml.Value) -> Raw fails { Error } {
+    if doc.get("colors") is .None { fail Error { message: "[colors] is missing" } }
+    raw(doc, "colors", COLOR_KEYS)?
+}
+
+priv fn raw(doc: toml.Value, name: str, known: [str]) -> Raw fails { Error } {
+    let out = Raw {}
+    let .Some(table) = table_at(doc, name)? else { return out }
+    for key in keys(table) {
+        if known.any({ k => k == key }) { out.values.insert(key.clone(), text_at(table, key)? ?? "") } else { out.unknown.push(key.clone()) }
+    }
+    out
+}
+
+/// Takes what `custom` sets, before anything missing is filled in.
+priv fn Look.apply(mut l: Look, custom: Look) {
+    if filled(custom.name ?? "") is .Some(_) { l.name = custom.name.clone() }
+    if filled(custom.mode ?? "") is .Some(_) { l.mode = custom.mode.clone() }
+    if custom.style is .Some(_) { l.style = custom.style.clone() }
+    for (key, value) in move custom.colors.values.entries() { l.colors.values.insert(key, value) }
+    for (key, value) in move custom.status.values.entries() { l.status.values.insert(key, value) }
+}
+
+priv fn Raw.color(r: Raw, key: str) -> Option<Rgb> { Rgb.parse(r.values.get_cloned_str(key)?) }
+
+priv fn Raw.resolve_status(r: Raw) -> Status {
+    Status { danger: r.color("danger"), warning: r.color("warning"), success: r.color("success") }
+}
+
+/// Fails for the first value that is not a color.
+priv fn check_colors(r: Raw, file: str, table: str, known: [str]) fails { Error } {
+    for key in known {
+        let .Some(value) = r.values.get_cloned_str(key) else { continue }
+        if Rgb.parse(value) is .None { fail Error { message: "$file: [$table].$key must be a valid #RRGGBB hex color (got '$value')" } }
+    }
+}
+
+priv fn Raw.need(r: Raw, file: str, key: str) -> Rgb fails { Error } {
+    let .Some(value) = r.values.get_cloned_str(key) else { fail Error { message: "$file: missing required [colors].$key" } }
+    Rgb.parse(value) ?? fail Error { message: "$file: [colors].$key must be a valid #RRGGBB hex color (got '$value')" }
+}
+
+/// Fills in the 13 colors that a theme may leave out. Also tells whether the theme is dark.
+priv fn resolve(l: Look, file: str) -> (bool, Colors) fails { Error } {
+    let c = l.colors
+    let window = c.need(file, "window_bg")?
+    let window_text = c.need(file, "window_fg")?
+    let accent = c.need(file, "accent")?
+    let secondary = c.need(file, "secondary")?
+    let highlight = c.need(file, "highlight")?
+    let dark = match std.text.lower((l.mode ?? "").trim()) {
+        "light" => false
+        "dark" => true
+        _ => window.is_dark()
+    }
+    let sidebar = c.color("sidebar_bg") ?? window
+    let sidebar_text = c.color("sidebar_fg") ?? window_text
+    let ink = c.color("ink_border") ?? if dark { Rgb.from_u32(0x07080c) } else { INK }
+    (dark, Colors {
+        window, window_text, sidebar, sidebar_text
+        card: c.color("card_bg") ?? window
+        card_text: c.color("card_fg") ?? window_text
+        header: c.color("headerbar_bg") ?? sidebar
+        header_text: c.color("headerbar_fg") ?? sidebar_text
+        popover: c.color("popover_bg") ?? sidebar
+        popover_text: c.color("popover_fg") ?? sidebar_text
+        accent, accent_text: c.color("accent_fg") ?? accent.text_on()
+        secondary, secondary_text: c.color("secondary_fg") ?? secondary.text_on()
+        highlight, highlight_text: c.color("highlight_fg") ?? highlight.text_on()
+        ink, shadow: c.color("shadow") ?? ink
+    })
+}
+
+/// The colors of a theme as a catalog lists them, by their names in `THEME.toml`. None if one is no color
+/// or one of the needed ones is missing.
+pub fn colors_in(values: Map<str, str>, dark: bool) -> Option<Colors> {
+    let raw = Raw { values: values.clone() }
+    if (try check_colors(raw, THEME, "colors", COLOR_KEYS)).is_err() { return .None }
+    let found = (try resolve(Look { mode: .Some(if dark { "dark" } else { "light" }), colors: raw }, THEME)).ok()?
+    .Some(found.1)
+}
+
+priv fn parse_toml(file: str, text: str) -> toml.Value fails { Error } {
+    try { toml.parse(text)? } catch {
+        toml.Error { line, msg, .. } => fail Error { message: "$file:$line: $msg" }
+    }
+}
+
+priv fn keys(table: toml.Value) -> Vec<str> {
+    let toml.Value.Table { entries } = table else { return [] }
+    [e.key.clone() for e in entries]
+}
+
+priv fn table_at(t: toml.Value, key: str) -> Option<toml.Value> fails { Error } {
+    let .Some(value) = t.get(key) else { return .None }
+    if value is toml.Value.Table { .. } { .Some(value) } else { fail Error { message: "[$key] has to be a table" } }
+}
+
+priv fn text_at(t: toml.Value, key: str) -> Option<str> fails { Error } {
+    let .Some(value) = t.get(key) else { return .None }
+    if value is toml.Value.Str(text) { .Some(text.clone()) } else { fail Error { message: "$key has to be text in quotes" } }
+}
+
+priv fn texts_at(t: toml.Value, key: str) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    let .Some(value) = t.get(key) else { return out }
+    let toml.Value.Array { items } = value else { fail Error { message: "$key has to be a list" } }
+    for item in items {
+        let toml.Value.Str(text) = item else { fail Error { message: "$key has to be a list of texts" } }
+        out.push(text.clone())
+    }
+    out
+}
+
+/// A random UUID (version 4) in its usual lowercase spelling.
+pub fn uuid_v4(text: str) -> Option<str> {
+    let text = std.text.lower(text.trim())
+    if text.starts_with("urn:uuid:") { text = text[9..].clone() }
+    if text.starts_with("{") && text.ends_with("}") { text = text[1..text.len() - 1].clone() }
+    let digits = text.replace("-", "")
+    if digits.len() != 32 || (text.len() != 32 && text.len() != 36) { return .None }
+    for i in 0..digits.len() { if !std.text.is_ascii_hexdigit(digits.byte(i)) { return .None } }
+    let dashed = "${digits[0..8]}-${digits[8..12]}-${digits[12..16]}-${digits[16..20]}-${digits[20..32]}"
+    if (text.len() == 36 && text != dashed) || digits.byte(12) != '4' { .None } else { .Some(dashed) }
+}

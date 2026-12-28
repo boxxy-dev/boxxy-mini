@@ -1,0 +1,11 @@
+Package {
+    name: "bx.telemetry"
+    caps: []
+    test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bx.core", caps: [] }
+        Dep { name: "bx.fetch", caps: [], allow_ffi: true }
+    ]
+    // No native code of its own. The C library serves the tests.
+    ffi: Ffi {}
+}

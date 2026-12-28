@@ -1,0 +1,330 @@
+/// Finding text in the terminal and its history: the state of the search bar, and the matches.
+namespace bx.pane
+
+pub enum SearchEvent {
+    Field(bx.kit.FieldEvent)
+    /// The match above, and the one below. Both go on at the other end.
+    Previous
+    Next
+    Case
+    Words
+    Regex
+    /// Shows or hides the choices above.
+    Options
+    /// Goes to the text that Vi mode asked for, and hides the bar.
+    Go
+    Close
+}
+
+struct Search {
+    open: bool = false
+    /// The user is in its field rather than in the terminal.
+    typing: bool = false
+    input: bx.kit.Input = bx.kit.Input {}
+    match_case: bool = false
+    words: bool = false
+    by_pattern: bool = false
+    choosing: bool = false
+    rule: Option<regex.Matcher> = .None
+    /// The pattern can't be understood.
+    invalid: bool = false
+    /// The user asked for a match, so that a single letter counts in full-screen programs too.
+    forced: bool = false
+    /// The matches on the screen, and the state of the terminal that they were looked up in.
+    shown: Vec<Hit> = []
+    seen: Option<u64> = .None
+}
+
+/// Found text, from its first cell to its last one.
+@derive(Copy, std.Eq, std.Show)
+struct Hit { first: vt.AbsPoint, last: vt.AbsPoint }
+
+/// More on one screen are not shown.
+priv const MOST_HITS: u64 = 256
+
+priv const SIGNS: str = "\\.*+?()|[]{}^$$"
+
+/// A pattern that finds exactly this text.
+priv fn literal(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let s = std.text.from_scalar(c)
+        if SIGNS.contains(s) { out.push("\\") }
+        out.push(s)
+    }
+    out
+}
+
+/// Takes over a changed text or choice.
+fn Search.prepare(mut s: Search) {
+    let text = s.input.text.value.clone()
+    s.rule = .None
+    s.invalid = false
+    s.forced = false
+    s.seen = .None
+    if text.is_empty() { return }
+    let pattern = if s.by_pattern { text } else { literal(text) }
+    if !s.match_case { pattern = "(?i)$pattern" }
+    s.rule = (try regex.Matcher.compile(pattern, regex.CompileOptions { word: s.words, budget: .Runtime })).ok()
+    s.invalid = s.rule is .None
+}
+
+/// The text of some rows on the screen, and which cells each of its bytes covers. `top` is the first
+/// row of the screen in the history.
+priv fn read_rows(t: vt.Terminal, top: u64, rows: (u64, u64), mut text: str, mut cells: Vec<Hit>) {
+    for r in rows.0..rows.1 {
+        for c in 0..t.cols() {
+            if is_tail(t, r, c) { continue }
+            let sign = letter_at(t, r, c)
+            if sign.is_empty() { sign = " " }
+            let first = vt.AbsPoint { abs_row: top + r, col: c }
+            let last = if t.cell(r, c).width() is .Wide && c + 1 < t.cols() { vt.AbsPoint { col: c + 1, ..first } } else { first }
+            for _ in 0..sign.len() { cells.push(Hit { first, last }) }
+            text.push(sign)
+        }
+    }
+}
+
+/// What `rule` finds in one line of text.
+priv fn hits_in(rule: regex.Matcher, text: str, cells: [Hit], mut out: Vec<Hit>) {
+    let all = regex.find_all(rule, text)
+    for i in 0..all.len() {
+        let m = all.get(i)
+        if m.hi > m.lo { out.push(Hit { first: cells[m.lo].first, last: cells[m.hi - 1].last }) }
+    }
+}
+
+/// Looks up the matches on the screen again if it has changed. True if they are others now.
+fn Pane.refresh_matches(mut p: Pane) -> bool {
+    if !p.is_marking_matches() { return false }
+    let now = p.state.term.generation()
+    if p.search.seen == .Some(now) { return false }
+    p.search.seen = .Some(now)
+    let next = p.matches_shown()
+    if p.search.shown == next { return false }
+    p.search.shown = next
+    true
+}
+
+priv fn Pane.matches_shown(p: Pane) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let .Some(rule) = p.search.rule else { return out }
+    let t = p.state.term
+    // One letter would light up all over a program such as `btop`.
+    if t.is_alt_screen() && !p.search.forced && letters_in(p.search.input.text.value) < 2 { return out }
+    let top = p.top()
+    let from: u64 = 0
+    for r in 0..t.rows() {
+        if t.row_wrapped(r) && r + 1 < t.rows() { continue }
+        let text = ""
+        let cells: Vec<Hit> = []
+        read_rows(t, top, (from, r + 1), mut text, mut cells)
+        hits_in(rule, std.text.trim_end(text), cells.view_of(), mut out)
+        from = r + 1
+        if out.len() >= MOST_HITS { break }
+    }
+    out
+}
+
+priv fn letters_in(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+/// A cell as a number that grows from the start of the history to its end.
+fn order_of(a: vt.AbsPoint) -> u64 { a.abs_row * 100_000 + a.col }
+
+/// Selects the closest match above, or below, and shows it. Goes on at the other end. False if there
+/// is none.
+fn Pane.find(mut p: Pane, back: bool, now: u64) -> bool {
+    if p.vi.keys.active { return p.find_vi(back, p.vi_start(back), now) }
+    let .Some(h) = p.look_up(back, .None) else { return false }
+    p.pointer.forget()
+    p.state.term.set_selection(vt.Selection { anchor: h.first, focus: h.last, kind: .Char })
+    p.refresh()
+    let (top, rows) = (p.top(), p.state.term.rows())
+    if h.first.abs_row < top || h.last.abs_row >= top + rows {
+        // In the middle, because the bar covers the last rows.
+        let to = h.first.abs_row - std.num.min(rows / 2, h.first.abs_row)
+        p.scroll(.Delta(top.to_i64() - to.to_i64()), now)
+    }
+    true
+}
+
+/// The closest match before or after a cell, or after what is selected. All matches light up now.
+fn Pane.look_up(mut p: Pane, back: bool, start: Option<u64>) -> Option<Hit> {
+    p.search.forced = true
+    p.search.seen = .None
+    let rule = move p.search.rule
+    p.search.rule = .None
+    let .Some(r) = move rule else { return .None }
+    let hit = p.closest(r, back, start)
+    p.search.rule = .Some(move r)
+    hit
+}
+
+priv fn Pane.closest(mut p: Pane, rule: regex.Matcher, back: bool, given: Option<u64>) -> Option<Hit> {
+    let total = p.state.term.total_rows()
+    let top = p.top()
+    // From the last match, or from the edge of the screen.
+    let start = if back { (top + p.state.term.rows()) * 100_000 } else { top * 100_000 }
+    if given is .Some(g) { start = g } else if p.state.term.selection() is .Some(s) {
+        let first = std.num.min(order_of(s.anchor), order_of(s.focus))
+        start = if back { first } else { first + 1 }
+    }
+    let offset = p.state.term.viewport_offset()
+    p.state.term.decompress_all_scrollback()
+    p.state.term.scroll(.Bottom)
+    let found = search_from(mut p.state.term, rule, back, std.num.min(start / 100_000, total - 1), start)
+    p.state.term.scroll(.Bottom)
+    p.state.term.scroll(.Delta(offset.to_i64()))
+    p.refresh()
+    found
+}
+
+/// Goes through all lines once, beginning with the one of `row`, and once more through that one for
+/// what is on its other side.
+priv fn search_from(mut t: vt.Terminal, rule: regex.Matcher, back: bool, row: u64, start: u64) -> Option<Hit> {
+    let total = t.total_rows()
+    let at = line_of(t, row)
+    let first = at.0
+    let is_around = false
+    loop {
+        let hits = line_hits(mut t, rule, at)
+        let best: Option<Hit> = .None
+        for h in hits {
+            let k = order_of(h.first)
+            if !is_around && (if back { k >= start } else { k < start }) { continue }
+            best = .Some(h)
+            if !back { break }
+        }
+        if best is .Some(_) { return best }
+        if is_around && at.0 == first { return .None }
+        if back {
+            if at.0 == 0 {
+                is_around = true
+                at = line_of(t, total - 1)
+            } else { at = line_of(t, at.0 - 1) }
+        } else if at.1 >= total {
+            is_around = true
+            at = line_of(t, 0)
+        } else { at = line_of(t, at.1) }
+    }
+}
+
+priv fn is_wrapped(t: vt.Terminal, row: u64) -> bool {
+    if t.is_alt_screen() { t.alt.row_meta(row).is_wrapped() } else { t.primary.row_meta(row).is_wrapped() }
+}
+
+/// The rows of the line that a row belongs to, up to but not including the second.
+priv fn line_of(t: vt.Terminal, row: u64) -> (u64, u64) {
+    let (first, end) = (row, row + 1)
+    while first > 0 && is_wrapped(t, first - 1) { first -= 1 }
+    while end < t.total_rows() && is_wrapped(t, end - 1) { end += 1 }
+    (first, end)
+}
+
+/// The matches in a line anywhere in the history. Leaves the screen scrolled.
+priv fn line_hits(mut t: vt.Terminal, rule: regex.Matcher, rows: (u64, u64)) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let past = t.scrollback_len()
+    if rows.0 + 1 == rows.1 {
+        // Most lines have no match, and this is a quick way to know.
+        let text = if rows.0 < past { t.scrollback_row_text(rows.0) } else {
+            t.scroll(.Bottom)
+            t.row_text(rows.0 - past)
+        }
+        if !regex.is_match(rule, text) { return out }
+    }
+    let text = ""
+    let cells: Vec<Hit> = []
+    for r in rows.0..rows.1 {
+        let top = std.num.min(r, past)
+        t.scroll(.Bottom)
+        t.scroll(.Delta((past - top).to_i64()))
+        read_rows(t, top, (r - top, r - top + 1), mut text, mut cells)
+    }
+    hits_in(rule, std.text.trim_end(text), cells.view_of(), mut out)
+    out
+}
+
+/// Whether found text lights up. In Vi mode it does without the bar too.
+fn Pane.is_marking_matches(p: Pane) -> bool { p.search.open || (p.vi.keys.active && p.search.rule is .Some(_)) }
+
+pub fn Pane.is_searching(p: Pane) -> bool { p.search.open }
+
+/// Whether the user is in the field of the search bar.
+pub fn Pane.is_typing_search(p: Pane) -> bool { p.search.open && p.search.typing }
+
+/// Opens the search bar, or goes to it.
+pub fn Pane.open_search(mut p: Pane) {
+    p.search.open = true
+    p.search.typing = true
+    p.vi.asks = .None
+    p.state.dirty = true
+}
+
+pub fn Pane.close_search(mut p: Pane) {
+    if !p.search.open { return }
+    p.search = Search {}
+    p.vi.asks = .None
+    if !p.vi.keys.active { p.deselect() }
+    p.state.dirty = true
+}
+
+fn Pane.on_search(mut p: Pane, move e: SearchEvent, now: u64) {
+    p.state.dirty = true
+    let changed = true
+    match move e {
+        .Field(f) => {
+            if f is .Focus(true) { p.search.typing = true }
+            let before = p.search.input.text.value.clone()
+            // A plain field asks for nothing.
+            let cmds = ui.Cmds.new<()>()
+            p.search.input.update(move f, mut cmds)
+            changed = p.search.input.text.value != before
+        }
+        .Case => p.search.match_case = !p.search.match_case
+        .Words => p.search.words = !p.search.words
+        .Regex => p.search.by_pattern = !p.search.by_pattern
+        .Options => {
+            p.search.choosing = !p.search.choosing
+            changed = false
+        }
+        .Previous => {
+            let _ = p.find(true, now)
+            changed = false
+        }
+        .Next => {
+            let _ = p.find(false, now)
+            changed = false
+        }
+        .Go => {
+            let forward = p.vi.asks ?? true
+            p.vi.asks = .None
+            p.search.open = false
+            p.search.typing = false
+            p.search.choosing = false
+            let _ = p.find(!forward, now)
+            changed = false
+        }
+        .Close => {
+            p.close_search()
+            changed = false
+        }
+    }
+    if !changed { return }
+    p.search.prepare()
+    if !p.vi.keys.active { p.deselect() }
+}
+
+/// For prepared screens: searches for a pattern, with the choices open.
+pub fn Pane.search_for(mut p: Pane, pattern: str) {
+    p.open_search()
+    p.search.input = bx.kit.Input.of(pattern)
+    p.search.by_pattern = true
+    p.search.choosing = true
+    p.search.prepare()
+    let _ = p.find(true, 0)
+}

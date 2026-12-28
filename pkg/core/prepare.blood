@@ -1,0 +1,91 @@
+/// Creates the folders of the running instance, and fills or empties them.
+namespace bx.core
+
+/// What a new `--dev` instance copies from the installed program's settings, if it is there.
+pub struct Seed {
+    pub files: Vec<str> = []
+    pub dirs: Vec<str> = []
+    /// Names left out of `dirs`, at any depth.
+    pub skip: Vec<str> = []
+}
+
+/// Keeps a clean instance's settings from being emptied by the next one while this one runs.
+pub linear struct Hold { priv lock: Option<std.os.Fd> }
+
+priv const HOLD_FILE: str = ".ephemeral.lock"
+priv const MAX_DEPTH: u64 = 16
+priv const PRIVATE_DIR: u32 = 0o700
+
+/// Lets go of the folder. Call it last.
+pub fn Hold.release(move h: Hold) needs { std.sys.Fs } {
+    let Hold { lock } = move h
+    if move lock is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+}
+
+/// Creates the settings and runtime folders, readable only by the user. A clean instance starts
+/// empty unless another one like it is running, and never empties a folder the user chose. A
+/// separate instance without settings starts with a copy of the installed program's.
+pub fn prepare(p: Place, seed: Seed) -> Hold needs { std.sys.Fs } fails { std.sys.IoError } {
+    make_private(p.runtime_dir)?
+    make_private(p.config_dir)?
+    if p.ephemeral {
+        if (std.path.parent(p.config_dir) ?? "") == (std.path.parent(p.runtime_dir) ?? "") {
+            return Hold { lock: .Some(empty_unless_used(p.config_dir)?) }
+        }
+    } else if p.config_dir != p.stable_dir && (p.sync || !std.sys.Fs.exists(std.path.join(p.config_dir, "settings.json"))?) {
+        copy_settings(p.stable_dir, p.config_dir, seed)?
+    }
+    Hold { lock: .None }
+}
+
+priv fn make_private(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(dir) ?? "/"
+    if !std.sys.Fs.exists(parent)? { std.sys.Fs.make_dir_all(parent)? }
+    if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, PRIVATE_DIR)? }
+}
+
+priv fn empty_unless_used(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Someone else could have put a link here, and following it would empty another folder.
+    if std.sys.Fs.lstat(dir)?.kind != .Dir { fail std.sys.io(.Invalid, dir) }
+    let fd = std.sys.Fs.open(std.path.join(dir, HOLD_FILE), .ReadWriteCreateNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let alone = (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_ok()
+    if alone {
+        for entry in std.sys.Fs.list(dir)? {
+            if entry.name == HOLD_FILE { continue }
+            let path = std.path.join(dir, entry.name)
+            if entry.kind == .Dir { std.sys.Fs.remove_tree(path)? } else { std.sys.Fs.remove(path)? }
+        }
+    }
+    // Turns our own exclusive lock into a shared one, or waits for whoever is emptying the folder.
+    std.sys.Fs.lock(fd, .Shared)?
+    fd
+}
+
+/// Copies the settings named by `seed`. Files that link elsewhere are copied, not linked, so a
+/// change never reaches the installed program.
+pub fn copy_settings(from: str, to: str, seed: Seed) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(from)? { return }
+    if std.path.is_under_in(.Posix, std.sys.Fs.resolve(to)?, std.sys.Fs.resolve(from)?) { fail std.sys.io(.Invalid, to) }
+    for name in seed.files { copy_entry(std.path.join(from, name), std.path.join(to, name), seed.skip, 0)? }
+    for name in seed.dirs { copy_entry(std.path.join(from, name), std.path.join(to, name), seed.skip, 0)? }
+}
+
+priv fn copy_entry(from: str, to: str, skip: Vec<str>, depth: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth > MAX_DEPTH { return }
+    let what = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(from))? } catch {
+        // A missing file and a link to nowhere are both nothing to copy.
+        std.sys.IoError { path, kind } => if kind == .NotFound { return } else { fail std.sys.IoError { path, kind } }
+    }
+    match what.kind {
+        .File => save(to, std.sys.Fs.read(from)?)?
+        .Dir => {
+            std.sys.Fs.make_dir_all(to)?
+            for entry in std.sys.Fs.list(from)? {
+                if skip.contains(entry.name) { continue }
+                copy_entry(std.path.join(from, entry.name), std.path.join(to, entry.name), skip, depth + 1)?
+            }
+        }
+        .Symlink | .Other => {}
+    }
+}

@@ -1,0 +1,158 @@
+namespace bx.core.tests
+
+priv fn product() -> bx.core.Product { bx.core.Product { id: "org.example.App", dir: "example-app", env: "EXAMPLE" } }
+
+priv fn home() needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", "/home/me")
+    std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1")
+}
+
+test "an instance name becomes safe for folders and ids" {
+    assert bx.core.slug_of("") is .None && bx.core.slug_of("   ") is .None && bx.core.slug_of("---___!!!") is .None
+    assert bx.core.slug_of("83-Fix-Branch!") == .Some("83-fix-branch")
+    assert bx.core.slug_of("../../etc") == .Some("etc")
+    let dashes = ""
+    let long = ""
+    for _ in 0..60 {
+        dashes.push("-")
+        long.push("a")
+    }
+    assert bx.core.slug_of("${dashes}name") == .Some("name")
+    let .Some(cut) = bx.core.slug_of("$long---") else { assert false; return }
+    assert cut.len() == 48
+}
+
+test "the installed program uses its own id and the usual folders" {
+    provide { std.sys.Env.Test } {
+        home()
+        let p = bx.core.place(product(), bx.core.StartOptions {})
+        assert p.slug is .None && p.label() is .None && p.app_id == "org.example.App"
+        assert p.config_dir == "/home/me/.config/example-app" && p.stable_dir == p.config_dir
+        assert p.runtime_dir == "/run/user/1/example-app"
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/data/config")
+        assert bx.core.place(product(), bx.core.StartOptions {}).config_dir == "/data/config/example-app"
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "config")
+        assert bx.core.place(product(), bx.core.StartOptions {}).config_dir == "/home/me/.config/example-app"
+    }
+}
+
+test "separate and clean instances share nothing with the installed program" {
+    provide { std.sys.Env.Test } {
+        home()
+        std.sys.Env.Test.set("EXAMPLE_DEV", "Yes")
+        let dev = bx.core.place(product(), bx.core.StartOptions {})
+        assert dev.app_id == "org.example.App.Devel" && dev.label() == .Some("dev")
+        assert dev.config_dir == "/home/me/.config/example-app-dev" && dev.runtime_dir == "/run/user/1/example-app-dev"
+
+        std.sys.Env.Test.set("EXAMPLE_INSTANCE", "from-env")
+        let named = bx.core.place(product(), bx.core.StartOptions { instance: .Some("83-Fix-Branch!") })
+        assert named.app_id == "org.example.App.Devel.i_83_fix_branch" && named.label() == .Some("[dev:83-fix-branch]")
+        assert bx.core.place(product(), bx.core.StartOptions {}).slug == .Some("from-env")
+        std.sys.Env.Test.unset("EXAMPLE_INSTANCE")
+
+        let clean = bx.core.place(product(), bx.core.StartOptions { ephemeral: true })
+        assert clean.ephemeral && clean.label() == .Some("dev · ephemeral")
+        assert clean.config_dir == "/run/user/1/example-app-ephemeral-dev" && clean.runtime_dir != dev.runtime_dir
+    }
+}
+
+test "a chosen folder wins, the option before the variable, and a relative one is reported" {
+    provide { std.sys.Env.Test } {
+        home()
+        std.sys.Env.Test.set("EXAMPLE_CONFIG_DIR", "  /from/env/  ")
+        assert bx.core.place(product(), bx.core.StartOptions { config_dir: .Some("/from/option") }).config_dir == "/from/option"
+        let fallback = bx.core.place(product(), bx.core.StartOptions { config_dir: .Some("relative/path") })
+        assert fallback.config_dir == "/from/env" && fallback.ignored_dir == .Some("relative/path")
+        std.sys.Env.Test.set("EXAMPLE_CONFIG_DIR", "   ")
+        assert bx.core.place(product(), bx.core.StartOptions {}).config_dir == "/home/me/.config/example-app"
+    }
+}
+
+priv fn seed() -> bx.core.Seed {
+    bx.core.Seed { files: ["settings.json", "keybindings.toml"], dirs: ["themes", "bookmarks"], skip: ["runs"] }
+}
+
+priv fn at(base: str, ephemeral: bool) -> bx.core.Place {
+    bx.core.Place {
+        slug: .Some("dev"), ephemeral, sync: false, app_id: "org.example.App.Devel", ignored_dir: .None
+        config_dir: "$base/run/clean", stable_dir: "$base/stable", runtime_dir: "$base/run/sockets"
+    }
+}
+
+test "a separate instance starts with a copy of the settings and then keeps its own" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_seed")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = td.path().clone()
+        std.sys.Fs.make_dir_all("$base/stable/bookmarks/runs")?
+        std.sys.Fs.make_dir_all("$base/dotfiles")?
+        std.sys.write_text("$base/stable/settings.json", "first")?
+        std.sys.write_text("$base/stable/private.db", "x")?
+        std.sys.write_text("$base/stable/bookmarks/build.sh", "echo")?
+        std.sys.write_text("$base/stable/bookmarks/runs/tmp.sh", "echo")?
+        std.sys.write_text("$base/dotfiles/mine.toml", "name")?
+        std.sys.Fs.symlink("$base/dotfiles", "$base/stable/themes")?
+        std.sys.Fs.symlink("$base/nowhere", "$base/stable/keybindings.toml")?
+
+        let p = at(base, false)
+        bx.core.prepare(p, seed())?.release()
+        let dir = p.config_dir.clone()
+        assert std.sys.Fs.read_text("$dir/settings.json")? == "first" && std.sys.Fs.exists("$dir/bookmarks/build.sh")?
+        assert std.sys.Fs.lstat("$dir/themes")?.kind == .Dir && std.sys.Fs.exists("$dir/themes/mine.toml")?
+        assert !std.sys.Fs.exists("$dir/bookmarks/runs")? && !std.sys.Fs.exists("$dir/private.db")? && !std.sys.Fs.exists("$dir/keybindings.toml")?
+        assert std.sys.Fs.stat(dir)?.mode & 0o077 == 0
+
+        std.sys.write_text("$base/stable/settings.json", "second")?
+        bx.core.prepare(p, seed())?.release()
+        assert std.sys.Fs.read_text("$dir/settings.json")? == "first"
+        bx.core.prepare(bx.core.Place { sync: true, ..p }, seed())?.release()
+        assert std.sys.Fs.read_text("$dir/settings.json")? == "second"
+        assert (try bx.core.copy_settings("$base/stable", "$base/stable/bookmarks", seed())).is_err()
+    }
+}
+
+/// Starts a clean instance and says whether it found settings. Starts another one inside it if asked.
+priv fn settings_after_start(p: bx.core.Place, file: str, another: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hold = bx.core.prepare(p, seed())?
+    defer hold.release()
+    let found = std.sys.Fs.exists(file)?
+    std.sys.write_text(file, "running")?
+    if another && !settings_after_start(p, file, false)? { return true }
+    found
+}
+
+test "a clean instance starts empty, unless another is running or the user chose the folder" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_clean")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = td.path().clone()
+        std.sys.Fs.make_dir_all("$base/stable")?
+        std.sys.write_text("$base/stable/settings.json", "mine")?
+        let p = at(base, true)
+        let file = "${p.config_dir}/settings.json"
+        // Emptied when nobody uses it, and left alone while the outer one still runs.
+        assert !settings_after_start(p, file, true)? && !settings_after_start(p, file, false)?
+
+        let chosen = bx.core.Place { config_dir: "$base/chosen", ..p }
+        std.sys.Fs.make_dir_all(chosen.config_dir)?
+        std.sys.write_text("$base/chosen/keep", "x")?
+        bx.core.prepare(chosen, seed())?.release()
+        assert std.sys.Fs.exists("$base/chosen/keep")?
+    }
+}
+
+test "a saved file replaces the old one and is private" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("core_file")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${td.path()}/settings.json"
+        assert bx.core.read(path)? is .None && bx.core.stamp(path) is .None
+        bx.core.save(path, "one")?
+        let first = bx.core.stamp(path)
+        bx.core.save(path, "three")?
+        assert bx.core.read(path)? == .Some("three") && bx.core.stamp(path) != first
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+        assert std.sys.Fs.list(td.path())?.len() == 1
+        assert (try bx.core.save("${td.path()}/missing/a", "x")).is_err()
+    }
+}

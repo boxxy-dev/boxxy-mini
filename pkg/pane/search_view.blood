@@ -1,0 +1,72 @@
+/// Draws the search bar and what it found.
+namespace bx.pane
+
+priv const BAR_WIDTH: f32 = 390.0
+priv const CHOICES_WIDTH: f32 = 248.0
+priv const BAR_MARGIN: f32 = 10.0
+/// Found text shows through its color, the current match less.
+priv const FOUND_DARK: (f32, f32) = (0.5176471, 0.76862746)
+priv const FOUND_LIGHT: (f32, f32) = (0.54901963, 0.8)
+
+fn field_id(scope: ui.Id) -> ui.Id { scope.child("place").child("all").child("bar").child("query").child("text") }
+
+fn Pane.draw_matches<Msg>(p: Pane, mut v: ui.View<Msg>) {
+    let m = p.state.metrics
+    let (top, rows, cols) = (p.top(), p.state.term.rows(), p.state.term.cols())
+    let theme = colors_of(p.options)
+    let (plain, strong) = if p.options.dark { FOUND_DARK } else { FOUND_LIGHT }
+    let selected = p.state.term.selection()
+    let n: u64 = 0
+    for h in p.search.shown {
+        let is_current = if selected is .Some(s) { s.anchor == h.first && s.focus == h.last } else { false }
+        let c = if is_current { theme.active_match_bg } else { theme.match_bg }
+        let style = fill(bx.theme.Rgb { r: c.r, g: c.g, b: c.b }.color().alpha(if is_current { strong } else { plain }))
+        for row in std.num.max(h.first.abs_row, top)..std.num.min(h.last.abs_row + 1, top + rows) {
+            let from = if row == h.first.abs_row { h.first.col } else { 0 }
+            let to = std.num.min(if row == h.last.abs_row { h.last.col + 1 } else { cols }, cols)
+            if to <= from { continue }
+            block(mut v, "match$n", m.pad_x + from.to_f32() * m.cell_w, m.pad_y + (row - top).to_f32() * m.cell_h, (to - from).to_f32() * m.cell_w, m.cell_h, style)
+            n += 1
+        }
+    }
+}
+
+fn Pane.draw_search(p: Pane, k: bx.kit.Kit, mut v: ui.View<SearchEvent>) {
+    let s = p.search
+    // Only one pane of the window can be typed in, and gets these.
+    if s.typing && !p.dimmed {
+        let asks = p.vi.asks is .Some(_)
+        v.key(.Enter, ui.Mods {}, if asks { .Go } else { .Previous })
+        v.key(.Enter, ui.Mods { shift: true }, if asks { .Go } else { .Next })
+        v.key(.Char { ch: 103 }, ui.Mods { cmd: true }, .Previous)
+        v.key(.Char { ch: 103 }, ui.Mods { cmd: true, shift: true }, .Next)
+        v.key(.Escape, ui.Mods {}, .Close)
+    }
+    let most = std.f32.min(BAR_WIDTH, std.f32.max(p.width - 24.0, 200.0))
+    // The choices grow up from the bar, so both sit at the bottom of a box that ends there.
+    let place = ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: BAR_MARGIN } }
+    v.col("place", place) { mut v =>
+        v.col("all", ui.Box { w: .Fixed(most), gap: 6.0, align: .End }) { mut v =>
+            if s.choosing { p.draw_choices(k, most, mut v) }
+            let line = k.outline_of(.Popup)
+            v.row("bar", ui.Box { gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0 + line, 6.0 + line), style: v.style(k.surface(.Popup, 10.0)) }) { mut v =>
+                k.field(mut v, "query", bx.kit.Field { hint: match p.vi.asks { .None => "Search History", .Some(true) => "Search forward (/)", .Some(false) => "Search backward (?)" }, icon: .Some(.EditFind), below: k.tokens.popover, height: 28.0, invalid: s.invalid }, s.input, |move e| .Field(move e))
+                k.button(mut v, "previous", bx.kit.Button { label: "↑", size: .Compact, flush: true, name: "Previous Match" }, .Previous)
+                k.button(mut v, "next", bx.kit.Button { label: "↓", size: .Compact, flush: true, name: "Next Match" }, .Next)
+                k.button(mut v, "options", bx.kit.Button { label: "Aa", size: .Compact, flush: true, name: "Search Options", selected: s.choosing || s.match_case || s.words || s.by_pattern }, .Options)
+                k.button(mut v, "close", bx.kit.Button { label: "×", size: .Compact, tone: .Flat, name: "Close Search" }, .Close)
+            }
+            v.on_input_masked(ui.InputMask.of(.Down).with(.Up).with(.Move).with(.Wheel), |move _e| .Take)
+        }
+    }
+}
+
+priv fn Pane.draw_choices(p: Pane, k: bx.kit.Kit, most: f32, mut v: ui.View<SearchEvent>) {
+    let s = p.search
+    let line = k.outline_of(.Popup)
+    v.col("choices", ui.Box { w: .Fixed(std.f32.min(CHOICES_WIDTH, most)), gap: 4.0, pad: ui.Insets.all(8.0 + line), style: v.style(k.surface(.Popup, 8.0)) }) { mut v =>
+        k.check_row(mut v, "case", "Match Case", s.match_case, .Case)
+        k.check_row(mut v, "words", "Whole Words", s.words, .Words)
+        k.check_row(mut v, "regex", "Use Regular Expressions", s.by_pattern, .Regex)
+    }
+}

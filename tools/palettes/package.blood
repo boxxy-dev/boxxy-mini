@@ -1,0 +1,6 @@
+Package {
+    name: "bx.make_palettes"
+    entry: "bx.make_palettes.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [Dep { name: "toml", source: .Blood, caps: [] }]
+}

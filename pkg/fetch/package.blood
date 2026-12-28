@@ -1,0 +1,10 @@
+Package {
+    name: "bx.fetch"
+    caps: []
+    test_caps: [.Clock, .Env, .Fs, .Process, .Scheduler]
+    deps: [
+        Dep { name: "tar", source: .Blood, caps: [] }
+    ]
+    // No native code of its own. The C library reads the archives, and serves pages to the tests.
+    ffi: Ffi {}
+}

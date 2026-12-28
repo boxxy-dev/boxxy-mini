@@ -1,0 +1,55 @@
+/// A bar with a thumb to drag.
+namespace bx.kit
+
+pub struct Slider {
+    pub name: str
+    pub value: f32
+    pub min: f32 = 0.0
+    pub max: f32 = 100.0
+    pub step: f32 = 1.0
+    /// How far an arrow key goes.
+    pub key_step: f32 = 5.0
+    pub width: f32 = 200.0
+}
+
+/// `done` is false while the thumb is still held, which is too early to save the value.
+@derive(Copy, std.Eq, std.Show)
+pub struct Slid { pub value: f32, pub done: bool }
+
+priv const THUMB: ui.Size = ui.Size { w: 22.0, h: 20.0 }
+priv const BAR: f32 = 8.0
+priv const MIN_BAR: f32 = 2.0
+
+/// `value` as one the slider can have.
+pub fn Slider.fit(s: Slider, value: f32) -> f32 {
+    let steps = std.f32.round((value - s.min) / s.step)
+    std.num.clamp<f32>(s.min + steps * s.step, s.min, s.max)
+}
+
+/// The value where the middle of the thumb is at `x`, from the start of the slider.
+pub fn Slider.at(s: Slider, x: f32) -> f32 {
+    s.fit(s.min + (x - THUMB.w * 0.5) / (s.width - THUMB.w) * (s.max - s.min))
+}
+
+pub fn Kit.slider<Msg>(k: Kit, mut v: ui.View<Msg>, key: str, s: Slider, send: |Slid| -> Msg) {
+    let t = k.tokens
+    let room = s.width - THUMB.w
+    let left = room * ui.clamp01((s.value - s.min) / (s.max - s.min))
+    let ring = ui.Style { radius: SMALL_RADIUS, focus_for: v.scope_id().child(key) }
+    v.row(key, ui.Box { align: .Center, style: v.style(ring), ..ui.Box.fixed(s.width, THUMB.h) }) { mut v =>
+        let bar = ui.Style { radius: BAR * 0.5, border: .Some(paint(faded(t.ink, 0.75))), border_w: t.thin_border }
+        if left >= MIN_BAR { v.rect("left", ui.Box { style: v.style(ui.Style { bg: .Some(paint(t.accent)), ..bar }), ..ui.Box.fixed(left, BAR) }) }
+        let thumb = shaded(ui.Style { radius: SMALL_RADIUS, bg: .Some(paint(t.card_text)), border: .Some(paint(t.ink)), border_w: t.border }, t.lift(1.5, 2.0))
+        v.rect("thumb", ui.Box { style: v.style(thumb), ..ui.Box.fixed(THUMB.w, THUMB.h) })
+        if room - left >= MIN_BAR { v.rect("right", ui.Box { style: v.style(ui.Style { bg: .Some(paint(t.window)), ..bar }), ..ui.Box.fixed(room - left, BAR) }) }
+    }
+    v.on_drag(|e| .Some(send(Slid { value: s.at(e.x - e.rect.x), done: e.kind is .End | .Cancel })))
+    v.describe_click_label(s.name)
+    v.describe_range(s.value, s.min, s.max, true, true)
+    v.on_key(.Left, ui.Mods {}, send(Slid { value: s.fit(s.value - s.key_step), done: true }))
+    v.on_key(.Down, ui.Mods {}, send(Slid { value: s.fit(s.value - s.key_step), done: true }))
+    v.on_key(.Right, ui.Mods {}, send(Slid { value: s.fit(s.value + s.key_step), done: true }))
+    v.on_key(.Up, ui.Mods {}, send(Slid { value: s.fit(s.value + s.key_step), done: true }))
+    v.on_key(.Home, ui.Mods {}, send(Slid { value: s.fit(s.min), done: true }))
+    v.on_key(.End, ui.Mods {}, send(Slid { value: s.fit(s.max), done: true }))
+}

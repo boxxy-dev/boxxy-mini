@@ -1,0 +1,162 @@
+/// Draws the dialog: the sidebar with the search, the header, the page, and what opens over them.
+namespace bx.prefs_ui
+
+priv const WIDTH: f32 = 980.0
+/// More room above than below, so that the header bar of the window stays visible.
+priv const ABOVE: f32 = 68.0
+priv const BELOW: f32 = 44.0
+priv const SIDEBAR: f32 = 236.0
+priv const HEADER: f32 = 44.0
+priv const CONTENT: f32 = 640.0
+priv const LOGO: f32 = 128.0
+priv const QUESTION: f32 = 420.0
+
+/// The icons of the dialog, besides those of the widgets.
+pub fn wants() -> Vec<bx.icons.Want> {
+    let out: Vec<bx.icons.Want> = []
+    for icon in [bx.icons.Icon.FolderOpen, .DocumentEdit, .WindowClose, .Left, .UpArrowInAStar] { out.push(bx.icons.Want { icon, size: 16.0 }) }
+    for icon in [bx.icons.Icon.Right, .EditClear, .Plus, .ViewRefresh, .CrossSmall] { out.push(bx.icons.Want { icon, size: 14.0 }) }
+    for icon in [bx.icons.Icon.EditCopy, .ExternalLink, .ObjectSelect] { out.push(bx.icons.Want { icon, size: END }) }
+    out.push(CONFLICT)
+    out
+}
+
+fn dialog_id(scope: ui.Id) -> ui.Id { scope.child("prefs-middle").child("prefs") }
+
+fn search_field(scope: ui.Id) -> ui.Id { bx.kit.search_id(dialog_id(scope).child("parts").child("sidebar").child("top"), "search") }
+
+/// The area of the recorder that takes the keys.
+fn Prefs.capture_id(p: Prefs, scope: ui.Id) -> ui.Id { dialog_id(scope).child("parts").child("content").child(p.page_key()).child("page").child("press").child("capture") }
+
+/// Pages and the recorder keep how far they are scrolled apart from each other.
+priv fn Prefs.page_key(p: Prefs) -> str { "${if p.recorder is .Some(_) { "keys" } else { p.title(p.page) }}-${p.visit}" }
+
+/// Draw it last in the root of the window, a stack, also while it is closed.
+pub fn Prefs.draw_over(p: Prefs, k: bx.kit.Kit, mut v: ui.View<Event>) {
+    let t = k.tokens
+    let window = v.vp()
+    let look = bx.kit.Dialog { open: p.open, width: WIDTH, height: .Some(std.num.max<f32>(window.h - ABOVE - BELOW, 200.0)), surface: .DialogFrame, lower: (ABOVE - BELOW) * 0.5 }
+    let inside = std.num.min<f32>(WIDTH, window.w - 48.0) - 2.0 * k.outline_of(.DialogFrame) - SIDEBAR - t.chrome_border
+    k.dialog(mut v, "prefs", look, .Close) { mut v =>
+        v.row("parts", ui.Box { h: .Fill }) { mut v =>
+            p.sidebar(k, mut v)
+            line(k, mut v, "line", .Fixed(t.chrome_border), .Fill)
+            v.col("content", ui.Box { h: .Fill, style: v.style(k.surface(.DialogContent)) }) { mut v =>
+                p.header(k, mut v)
+                line(k, mut v, "line", .Fill, .Fixed(t.chrome_border))
+                let room = std.num.min<f32>(inside - 48.0, CONTENT)
+                k.scroll(mut v, p.page_key(), ui.Box { h: .Fill, pad: ui.Insets.xy((inside - room) * 0.5, 20.0) }) { mut v =>
+                    let gap = if p.recorder is .Some(_) { 16.0 } else { p.page.gap() }
+                    v.col("page", ui.Box { gap }) { mut v =>
+                        if p.recorder is .Some(r) { p.recorder_view(k, r, room, mut v) } else { p.page_view(k, room, mut v) }
+                    }
+                }
+            }
+        }
+    }
+    if p.open { p.popups(k, mut v) }
+    p.chooser.view(k, mut v)
+    p.question_view(k, mut v)
+}
+
+priv fn line(k: bx.kit.Kit, mut v: ui.View<Event>, key: str, w: ui.Sizing, h: ui.Sizing) { v.rect(key, ui.Box { w, h, style: v.style(ui.Style { bg: .Some(bx.kit.paint(k.tokens.ink)) }) }) }
+
+priv fn Prefs.sidebar(p: Prefs, k: bx.kit.Kit, mut v: ui.View<Event>) {
+    let look = v.style(k.surface(.DialogSidebar))
+    v.col("sidebar", ui.Box { w: .Fixed(SIDEBAR), h: .Fill, style: look }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(HEADER), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            k.search_field(mut v, "search", bx.kit.SearchField { hint: "Search preferences...", below: k.tokens.sidebar }, p.search, .ClearSearch, |move e| .Search(move e))
+        }
+        k.scroll(mut v, "pages", ui.Box { h: .Fill, gap: 2.0, pad: ui.Insets.xy(10.0, 4.0) }) { mut v =>
+            for page in p.hits { k.nav_item(mut v, p.title(page), p.title(page), page == p.page, .Show(page)) }
+        }
+        // Stays at the bottom while the pages scroll.
+        v.row("store", ui.Box { pad: ui.Insets { left: 12.0, top: 8.0, right: 12.0, bottom: 14.0 } }) { mut v =>
+            k.button(mut v, "open", bx.kit.Button { label: "Boxxy Store", icon: .Some(.UpArrowInAStar), tone: .Highlight, size: .Call, width: .Fill }, .Want(.BrowseStore))
+        }
+    }
+}
+
+priv fn Prefs.header(p: Prefs, k: bx.kit.Kit, mut v: ui.View<Event>) {
+    let ink = k.tokens.header_text
+    let recording = p.recorder is .Some(_)
+    // Both sides are as wide, so that the title is in the middle.
+    let side: ui.Sizing = .Fixed(if recording { 140.0 } else { 48.0 })
+    let title = if recording { "Set Shortcut" } else if p.hits.is_empty() { "No Results" } else { p.title(p.page) }
+    v.row("header", ui.Box { h: .Fixed(HEADER), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: v.style(k.surface(.Header)) }) { mut v =>
+        v.row("start", ui.Box { w: side }) { mut v =>
+            if recording { k.button(mut v, "back", bx.kit.Button { label: "Shortcuts", icon: .Some(.Left), in_header: .Some(ink), name: "Back to Shortcuts" }, .Record(.None)) }
+        }
+        k.line(mut v, "title", title, bx.theme.HEADING, ink, .Center)
+        v.row("end", ui.Box { w: side, justify: .End }) { mut v => k.button(mut v, "close", bx.kit.Button { icon: .Some(.WindowClose), size: .Header, in_header: .Some(ink), name: "Close" }, .Close) }
+    }
+}
+
+priv fn Prefs.page_view(p: Prefs, k: bx.kit.Kit, room: f32, mut v: ui.View<Event>) {
+    let t = k.tokens
+    let groups = p.groups()
+    if p.hits.is_empty() {
+        k.text(mut v, "none", "No settings match “${p.search.text.value.trim()}”", bx.theme.BODY, t.window_text.alpha(0.66))
+        return
+    }
+    if p.page == .About && !p.is_searching() {
+        v.col("logo", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(0.0, 12.0) }) { mut v =>
+            let size = ui.Size { w: LOGO, h: LOGO }
+            if p.logo is .Some(picture) { v.image("picture", size, picture) } else { v.spacer("picture", .Fixed(LOGO), .Fixed(LOGO)) }
+            k.text(mut v, "name", p.product.name, bx.theme.TITLE_1, t.window_text)
+        }
+    }
+    if p.page == .Shortcuts { p.shortcuts_top(k, mut v) }
+    for i in 0..groups.len() {
+        // A row without a group title above it keeps the same name while others are hidden.
+        v.col_ix(i, ui.Box { gap: 10.0 }) { mut v => p.group_view(k, groups[i], room, mut v) }
+    }
+    if groups.is_empty() { k.text(mut v, "none", "No shortcuts match “${p.filter.text.value.trim()}”", bx.theme.BODY, t.window_text.alpha(0.66)) }
+}
+
+priv fn Prefs.group_view(p: Prefs, k: bx.kit.Kit, g: Group, room: f32, mut v: ui.View<Event>) {
+    let t = k.tokens
+    if !g.title.is_empty() {
+        v.row("head", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+                k.text(mut v, "title", g.title, bx.theme.HEADING, t.window_text)
+                if !g.detail.is_empty() { k.text(mut v, "detail", g.detail, bx.theme.BODY, t.window_text.alpha(0.66)) }
+            }
+            if g.folder is .Some(f) { k.button(mut v, "folder", bx.kit.Button { icon: .Some(.FolderOpen), name: f.1.clone() }, f.0.clone()) }
+            if g.store is .Some(s) { k.button(mut v, "store", bx.kit.Button { label: s.1.clone(), icon: .Some(.UpArrowInAStar), tone: .Highlight }, s.0.clone()) }
+        }
+    }
+    k.list(mut v, "rows", g.rows.len(), t.window) { mut v, i => p.row_view(k, g.rows[i], room - 2.0 * t.border, mut v) }
+}
+
+/// What opens at a control of the page. It has to lie over the dialog.
+priv fn Prefs.popups(p: Prefs, k: bx.kit.Kit, mut v: ui.View<Event>) {
+    let shape: Option<u64> = .None
+    for i in 0..SHAPES.len() { if SHAPES[i].0 == p.settings.cursor_shape { shape = .Some(i) } }
+    k.choices(mut v, bx.kit.Choices { key: "prefs-shape" }, p.shape, shapes(), shape, |move e| .Shape(move e))
+    let trigger: Option<u64> = .None
+    for i in 0..TRIGGERS.len() { if TRIGGERS[i].0 == p.settings.image_preview_trigger { trigger = .Some(i) } }
+    k.choices(mut v, bx.kit.Choices { key: "prefs-trigger" }, p.trigger, triggers(), trigger, |move e| .Trigger(move e))
+    k.color_popup(mut v, "prefs-cursor", p.cursor, [], |move e| .CursorColor(move e))
+    k.color_popup(mut v, "prefs-accent", p.accent, [a.color for a in bx.theme.ACCENTS], |move e| .Accent(move e))
+}
+
+priv fn Prefs.question_view(p: Prefs, k: bx.kit.Kit, mut v: ui.View<Event>) {
+    let ink = k.tokens.popover_text
+    let name = p.product.short_name
+    let (title, text, yes) = match p.question.about {
+        .Theme { id, name: theme, dark } => ("Remove $theme?", if p.uses(id) {
+            "$theme is currently your active $name theme. Removing it will delete the theme from your themes folder and switch back to Boxxy ${if dark { "Dark" } else { "Light" }}."
+        } else { "Remove $theme from your local themes folder?" }, "Remove")
+        .Keys => ("Reset All Shortcuts?", "This will restore every customized or disabled shortcut back to $name's defaults.", "Reset All")
+        .Everything => ("Reset Everything?", "This will delete all settings and configuration. This action cannot be undone.", "Reset")
+    }
+    k.dialog(mut v, "prefs-question", bx.kit.Dialog { open: p.question.open, width: QUESTION, pad: ui.Insets.xy(20.0, 18.0), gap: 12.0 }, .Answer(false)) { mut v =>
+        k.text(mut v, "title", title, bx.theme.TITLE_2, ink)
+        k.text(mut v, "text", text, bx.theme.BODY, ink.alpha(0.82))
+        v.row("answers", ui.Box { gap: 10.0, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            k.button(mut v, "cancel", bx.kit.Button { label: "Cancel", size: .Call }, .Answer(false))
+            k.button(mut v, "yes", bx.kit.Button { label: yes, size: .Call, tone: .Destructive }, .Answer(true))
+        }
+    }
+}

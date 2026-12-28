@@ -1,0 +1,179 @@
+/// Draws the dialog: the tabs, the footer, the questions, and what both tabs share.
+namespace bx.store_ui
+
+priv const WIDTH: f32 = 1100.0
+/// The same gaps to the window as those of the preferences.
+priv const ABOVE: f32 = 68.0
+priv const BELOW: f32 = 44.0
+priv const SIDES: f32 = 18.0
+priv const QUESTION: f32 = 420.0
+const SMALL: bx.theme.Text = bx.theme.Text { size: bx.theme.BASE_SIZE * 0.78, weight: 700 }
+const QUIET: f32 = 0.7
+const CARD_RADIUS: f32 = 10.0
+priv const EMPTY: bx.icons.Want = bx.icons.Want { icon: .CheckRound, size: 42.0 }
+priv const TROUBLE: bx.icons.Want = bx.icons.Want { icon: .DialogWarning, size: 36.0 }
+/// The icon of a link.
+const LINK: bx.icons.Want = bx.icons.Want { icon: .ExternalLink, size: 14.0 }
+
+/// The icons of the dialog, besides those of the widgets.
+pub fn wants() -> Vec<bx.icons.Want> {
+    let out = [EMPTY, TROUBLE, LINK, MARK].to_vec()
+    for icon in [bx.icons.Icon.Appearance, .UpArrowInAStar, .ViewRefresh] { out.push(bx.icons.Want { icon, size: 16.0 }) }
+    out
+}
+
+priv fn dialog_id(scope: ui.Id) -> ui.Id { scope.child("store-middle").child("store") }
+
+fn search_field(scope: ui.Id) -> ui.Id { bx.kit.search_id(dialog_id(scope).child("body").child("toolbar"), "search") }
+
+/// Draw it last in the root of the window, a stack, also while it is closed.
+pub fn Store.draw_over(s: Store, k: bx.kit.Kit, mut v: ui.View<Event>) {
+    let window = v.vp()
+    let look = bx.kit.Dialog { open: s.open, width: WIDTH, height: .Some(std.num.max<f32>(window.h - ABOVE - BELOW, 200.0)), lower: (ABOVE - BELOW) * 0.5 }
+    let room = std.num.min<f32>(WIDTH, window.w - 48.0) - 2.0 * k.outline_of(.Dialog) - 2.0 * SIDES
+    k.dialog(mut v, "store", look, .Leave) { mut v =>
+        s.header(k, mut v)
+        v.col("body", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets { left: SIDES, top: 4.0, right: SIDES, bottom: 6.0 } }) { mut v =>
+            if !s.stock.notice.is_empty() {
+                k.notice(mut v, "notice", s.stock.notice) { mut v =>
+                    k.button(mut v, "retry", bx.kit.Button { label: "Retry", tone: .Flat, size: .Compact, disabled: s.stock.load == .Loading }, .Refresh)
+                }
+            }
+            if s.stock.load is .Failed(why) { s.failed(k, why, mut v) } else if s.tab == .Themes { s.themes_tab(k, room, mut v) } else { s.updates_tab(k, room, mut v) }
+        }
+        s.footer(k, mut v)
+    }
+    if s.open { k.choices(mut v, bx.kit.Choices { key: "store-modes", min_width: 130.0 }, s.modes, s.mode_choices(), .Some(s.mode), |move e| .Mode(move e)) }
+    s.question_view(k, mut v)
+}
+
+priv fn Store.header(s: Store, k: bx.kit.Kit, mut v: ui.View<Event>) {
+    let pending = s.stock.pending()
+    v.row("header", ui.Box { align: .Center, pad: ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 8.0 } }) { mut v =>
+        // As wide as the button at the end, which keeps the tabs in the middle.
+        v.spacer("start", .Fixed(40.0), .Fixed(1.0))
+        v.row("tabs", ui.Box { gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+            k.button(mut v, "themes", bx.kit.Button { label: "Themes", icon: .Some(.Appearance), selected: s.tab == .Themes }, .Show(.Themes))
+            v.describe_radio(s.tab == .Themes)
+            let is_new = pending > 0 && s.tab != .Updates
+            k.button(mut v, "updates", bx.kit.Button { label: if pending > 0 { "Asset Updates ($pending)" } else { "Asset Updates" }, icon: .Some(.UpArrowInAStar), selected: s.tab == .Updates, tone: if is_new { .Highlight } else { .Plain } }, .Show(.Updates))
+            v.describe_radio(s.tab == .Updates)
+        }
+        k.button(mut v, "refresh", bx.kit.Button { icon: .Some(.ViewRefresh), size: .Header, tone: .Flat, disabled: s.stock.load == .Loading, name: if s.tab == .Themes { "Refresh the themes of the store" } else { "Check again for updates" } }, .Refresh)
+    }
+}
+
+priv fn Store.footer(s: Store, k: bx.kit.Kit, mut v: ui.View<Event>) {
+    let c = Counts.of(s)
+    let batch = c.button()
+    v.row("footer", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets { left: SIDES, top: 6.0, right: SIDES, bottom: 14.0 } }) { mut v =>
+        v.row("left", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            if s.tab == .Themes {
+                link(k, mut v, "web", "Browse ${plain_address(s.web)}", .Want(.OpenAddress(s.web.clone())))
+                k.text(mut v, "dot", "•", bx.theme.CAPTION, k.tokens.popover_text.alpha(QUIET))
+                link(k, mut v, "folder", "Open Themes Folder", .Want(.OpenThemes))
+            } else { k.line(mut v, "hint", c.hint(), bx.theme.CAPTION, k.tokens.popover_text.alpha(QUIET)) }
+        }
+        let plain = s.plain_updates().len()
+        if s.tab == .Themes && plain >= 2 { k.button(mut v, "all", bx.kit.Button { label: "Update All ($plain)", size: .Call }, .UpdateAll) }
+        // Only one of the two buttons stands out.
+        k.button(mut v, "done", bx.kit.Button { label: "Done", size: .Call, tone: if s.tab == .Updates && batch is .Some(_) { .Plain } else { .Suggested } }, .Close)
+        if s.tab == .Updates && batch is .Some(b) { k.button(mut v, "batch", bx.kit.Button { label: b.0.clone(), size: .Call, tone: .Suggested, disabled: !b.1 }, .UpdateMarked) }
+    }
+}
+
+/// Such as `boxxy.dev/store/themes`.
+priv fn plain_address(web: str) -> str {
+    let out = web.replace("https://", "")
+    if out.ends_with("/") { out[..out.len() - 1].clone() } else { out }
+}
+
+priv fn link(k: bx.kit.Kit, mut v: ui.View<Event>, key: str, label: str, move msg: Event) {
+    let t = k.tokens
+    let look = ui.Style { radius: 6.0, hover_bg: .Some(bx.kit.paint(t.accent.alpha(0.16))), focus_ring_only: true, focus_for: v.scope_id().child(key) }
+    v.row(key, ui.Box { w: .Hug, pad: ui.Insets.xy(6.0, 2.0), style: v.style(look) }) { mut v => k.text(mut v, "label", label, bx.theme.CAPTION, t.accent) }
+    v.on_click(move msg)
+    v.describe_click_label(label)
+}
+
+/// How the parts of the dialog look that lie on it.
+fn card(k: bx.kit.Kit) -> ui.Style {
+    let t = k.tokens
+    ui.Style { radius: CARD_RADIUS, bg: .Some(bx.kit.paint(t.panel(t.window, t.popover))), border: .Some(bx.kit.paint(t.panel_border)), border_w: t.thin_border, clip_children: true }
+}
+
+/// A few words in the middle of the empty tab.
+fn message(k: bx.kit.Kit, mut v: ui.View<Event>, key: str, body: |mut ui.View<Event>| -> ()) {
+    v.col(key, ui.Box { h: .Fill, gap: 10.0, align: .Center, justify: .Center, pad: ui.Insets.xy(32.0, 16.0), style: v.style(card(k)) }) { mut v => body(mut v) }
+}
+
+fn waiting(k: bx.kit.Kit, mut v: ui.View<Event>, text: str) {
+    message(k, mut v, "waiting") { mut v =>
+        ui.kit.spinner(mut v, "spinner", 28.0, bx.kit.paint(k.tokens.accent))
+        k.text(mut v, "text", text, bx.theme.BODY, k.tokens.popover_text.alpha(QUIET), .Center)
+    }
+}
+
+/// Says that there is nothing to do.
+fn at_rest(k: bx.kit.Kit, mut v: ui.View<Event>, title: str, text: str) {
+    let ink = k.tokens.popover_text
+    message(k, mut v, "at-rest") { mut v =>
+        k.icon(mut v, "icon", EMPTY, ink.alpha(QUIET))
+        k.text(mut v, "title", title, bx.theme.TITLE_3, ink, .Center)
+        k.text(mut v, "text", text, bx.theme.CAPTION, ink.alpha(QUIET), .Center)
+    }
+}
+
+priv fn Store.failed(_s: Store, k: bx.kit.Kit, why: str, mut v: ui.View<Event>) {
+    let ink = k.tokens.popover_text
+    message(k, mut v, "failed") { mut v =>
+        k.icon(mut v, "icon", TROUBLE, ink)
+        k.text(mut v, "title", "Could Not Load the Store", bx.theme.TITLE_3, ink, .Center)
+        k.text(mut v, "text", why, bx.theme.BODY, ink.alpha(QUIET), .Center)
+        k.button(mut v, "again", bx.kit.Button { label: "Try Again", size: .Call }, .Refresh)
+    }
+}
+
+/// A small round label.
+fn pill(k: bx.kit.Kit, mut v: ui.View<Event>, key: str, label: str, fill: bx.theme.Color, ink: bx.theme.Color, edge: bx.theme.Color) {
+    let look = ui.Style { corners: .Capsule, bg: .Some(bx.kit.paint(fill)), border: .Some(bx.kit.paint(edge)), border_w: k.tokens.thin_border }
+    v.row(key, ui.Box { w: .Hug, pad: ui.Insets.xy(9.0, 2.0), style: v.style(look) }) { mut v => k.text(mut v, "text", label, SMALL, ink) }
+}
+
+/// The main colors of a theme in a square.
+fn quad(k: bx.kit.Kit, mut v: ui.View<Event>, t: bx.theme.Theme) {
+    let c = [t.colors.window, t.colors.accent, t.colors.secondary, t.colors.highlight]
+    v.col("quad", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+        for line in 0..2 { v.row_ix(line, ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+            for i in 0..2 { v.row_ix(i, ui.Box { w: .Hug }) { mut v => k.plain_dot(mut v, c[line * 2 + i].color(), 13.0) } }
+        } }
+    }
+}
+
+priv fn Store.question_view(s: Store, k: bx.kit.Kit, mut v: ui.View<Event>) {
+    let ink = k.tokens.popover_text
+    let (title, text, yes, tone) = match s.question.about {
+        .Remove(slug) => {
+            let name = s.name_of(slug)
+            let dark = if s.stock.item(slug) is .Some(i) { i.theme.dark } else { true }
+            ("Remove $name?", if s.stock.is_used(slug) {
+                "$name is currently your active ${s.app} theme. Removing it will delete the theme from your themes folder and switch back to Boxxy ${if dark { "Dark" } else { "Light" }}."
+            } else { "Remove $name from your local themes folder?" }, "Remove", bx.kit.Tone.Destructive)
+        }
+        .Replace(slugs) => {
+            let edited = [slug.clone() for slug in slugs if s.is_replacing(slug)]
+            let what = if edited.len() == 1 { s.name_of(edited[0]) } else { "${edited.len()} Themes" }
+            ("Overwrite Local Edits to $what?", "You have local modifications in THEME.toml. Updating will replace THEME.toml with the new Store version while preserving any overrides in custom.toml.", if slugs.len() == 1 { "Update Theme" } else { "Update All" }, bx.kit.Tone.Suggested)
+        }
+    }
+    k.dialog(mut v, "store-question", bx.kit.Dialog { open: s.question.open, width: QUESTION, pad: ui.Insets.xy(20.0, 18.0), gap: 12.0 }, .Answer(false)) { mut v =>
+        k.text(mut v, "title", title, bx.theme.TITLE_2, ink)
+        k.text(mut v, "text", text, bx.theme.BODY, ink.alpha(0.82))
+        v.row("answers", ui.Box { gap: 10.0, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            k.button(mut v, "cancel", bx.kit.Button { label: "Cancel", size: .Call }, .Answer(false))
+            k.button(mut v, "yes", bx.kit.Button { label: yes, size: .Call, tone }, .Answer(true))
+        }
+    }
+}
+
+priv fn Store.name_of(s: Store, slug: str) -> str { if s.stock.item(slug) is .Some(i) { i.theme.name.clone() } else { slug.clone() } }

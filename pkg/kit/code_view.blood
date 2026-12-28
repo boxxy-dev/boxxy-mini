@@ -1,0 +1,206 @@
+/// Draws the field for scripts, line by line: Blood's own fields have one line and one color.
+namespace bx.kit
+
+pub enum CodeInput {
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    Text(str)
+    Composing(str)
+    /// The left button on a line and a column. `field` gets the keyboard.
+    Press { line: f32, column: f32, clicks: u32, extend: bool, field: ui.Id }
+    Drag { line: f32, column: f32 }
+    LetGo
+    Focus(bool)
+    /// The wheel moves it sideways, in columns.
+    Sideways(f32)
+}
+
+/// What happened in the field, and how many lines and columns of it show.
+pub struct CodeEvent { what: CodeInput, lines: u64, columns: u64 }
+
+/// A part of a line that ends before the byte `end`.
+@derive(Copy, std.Eq, std.Show)
+pub struct CodeRun { pub end: u64, pub color: bx.theme.Color }
+
+pub struct CodeLook {
+    /// What screen readers call it.
+    pub name: str
+    pub size: ui.Size
+    pub face: u8 = ui.FACE_MONO
+    pub text_size: f32 = 16.0
+    pub back: bx.theme.Color
+    pub text: bx.theme.Color
+    /// Numbers of lines.
+    pub faint: bx.theme.Color
+    /// Only shown, without a caret.
+    pub still: bool = false
+}
+
+priv const CODE_PAD: f32 = 10.0
+priv const CODE_TOP: f32 = 8.0
+priv const NUMBER_PAD: f32 = 9.0
+priv const CARET: f32 = 1.5
+
+/// The id of the field that is drawn with `key` in `scope`, to give it the keyboard.
+pub fn code_id(scope: ui.Id, key: str) -> ui.Id { scope.child(key).child("lines") }
+
+fn Code.spot(c: Code, line: f32, column: f32) -> Spot {
+    if line < 0.0 { return Spot {} }
+    let at = line.to_u64()
+    if at >= c.lines.len() { return c.end() }
+    Spot { line: at, at: at_column(c.lines[at], column) }
+}
+
+/// Returns whether the text changed.
+pub fn Code.update<Msg>(mut c: Code, move e: CodeEvent, mut cmds: ui.Cmds<Msg>) -> bool {
+    let before = (c.past.len(), c.future.len(), c.moves)
+    let typed = false
+    match move e.what {
+        .Key { key, mods } => c.on_key(key, mods, std.num.max(e.lines, 2u64) - 1)
+        .Text(text) => {
+            c.composing = ""
+            c.insert(text, true)
+            typed = true
+        }
+        .Composing(text) => c.composing = move text
+        .Press { line, column, clicks, extend, field } => {
+            cmds.focus(field)
+            c.on_press(c.spot(line, column), clicks, extend)
+        }
+        .Drag { line, column } => if c.held {
+            let to = c.spot(line, column)
+            if to != c.caret { c.go(to, true) }
+        }
+        .LetGo => c.held = false
+        .Focus(on) => {
+            c.focused = on
+            if !on { c.composing = "" }
+        }
+        .Sideways(by) => c.sideways(by, e.columns)
+    }
+    if c.moves != before.2 { c.show_caret(e.columns) }
+    typed || c.past.len() != before.0 || c.future.len() != before.1 || c.typing
+}
+
+/// Scrolls in a script that is only shown.
+pub fn Code.look(mut c: Code, move e: CodeEvent) {
+    if e.what is .Sideways(by) { c.sideways(by, e.columns) }
+}
+
+priv fn Code.sideways(mut c: Code, by: f32, shown: u64) {
+    let widest: u64 = 0
+    for l in c.lines { widest = std.num.max(widest, columns(l, 0, l.len())) }
+    let most = if widest > shown { widest - shown + 1 } else { 0u64 }
+    c.left = std.num.clamp<f32>(c.left.to_f32() + by, 0.0, most.to_f32()).to_u64()
+}
+
+/// Scrolls sideways until the caret shows.
+priv fn Code.show_caret(mut c: Code, shown: u64) {
+    let at = columns(c.lines[c.caret.line], 0, c.caret.at)
+    if at < c.left { c.left = at - std.num.min(at, TAB) }
+    if shown > 0 && at >= c.left + shown { c.left = at + 1 - shown + std.num.min(TAB, shown - 1) }
+}
+
+/// `runs` has the colors of each line. What they leave out has the color of the text.
+pub fn Kit.code<Msg>(k: Kit, mut v: ui.View<Msg>, key: str, look: CodeLook, c: Code, runs: [Vec<CodeRun>], send: |move CodeEvent| -> Msg) {
+    let size = look.text_size * k.zoom
+    let high = std.f32.round(size * 1.4)
+    let font = ui.Font { line_height: high, trim_line_height: false, ..ui.Font.aligned(size, look.face, .Left) }
+    let wide = std.num.max<f32>(v.measure_text("0000000000", font) * 0.1, 1.0)
+    let gutter = std.f32.round(std.text.show(c.lines.len()).len().to_f32() * wide + 2.0 * NUMBER_PAD)
+    let start = gutter + 1.0 + CODE_PAD
+    let shown = std.num.max<f32>((look.size.w - start) / wide, 1.0).to_u64()
+    let page = std.num.max<f32>((look.size.h - CODE_TOP) / high, 1.0).to_u64()
+    let field = code_id(v.scope_id(), key)
+    let left = c.left.to_f32()
+    let (from, to) = c.range()
+    let ink = ui.Style { color: .Some(paint(look.text)), font }
+    let box = ui.Box { style: v.style(ui.Style { bg: .Some(paint(look.back)) }), ..ui.Box.fixed(look.size.w, look.size.h) }
+    k.scroll(mut v, key, box) { mut v =>
+        v.stack("lines", ui.Box { min_h: look.size.h }) { mut v =>
+            v.row("gutter", ui.Box { h: .Fill, pad: ui.Insets { left: gutter, top: 0.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v => bar(mut v, "line", .Fixed(1.0), .Fill, look.text.alpha(0.12)) }
+            v.col("rows", ui.Box { pad: ui.Insets { left: 0.0, top: CODE_TOP, right: 0.0, bottom: CODE_TOP, specified: true } }) { mut v =>
+                for i in 0..c.lines.len() {
+                    let line = c.lines[i]
+                    let current = i == c.caret.line && !look.still
+                    v.stack_ix(i, ui.Box { h: .Fixed(high), style: v.style(if current { ui.Style { bg: .Some(paint(look.text.alpha(0.08))) } } else { ui.Style {} }) }) { mut v =>
+                        if from != to && i >= from.line && i <= to.line {
+                            let a = if i == from.line { columns(line, 0, from.at) } else { 0u64 }
+                            // The end of a line shows as a small part more.
+                            let b = if i == to.line { columns(line, 0, to.at).to_f32() } else { columns(line, 0, line.len()).to_f32() + 0.5 }
+                            let x = std.num.max<f32>(a.to_f32() - left, 0.0)
+                            if b - left > x { mark(mut v, "selection", start + x * wide, (b - left - x) * wide, look.text.alpha(0.22)) }
+                        }
+                        v.row("number", ui.Box { pad: ui.Insets { left: NUMBER_PAD, top: 0.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                            v.text_box("text", "${i + 1}", .Fixed(gutter), .Fixed(high), v.style(ui.Style { color: .Some(paint(if current { look.text } else { look.faint })), font }))
+                        }
+                        let first = at_column(line, left)
+                        let at = first
+                        let n: u64 = 0
+                        while at < line.len() {
+                            let color = look.text
+                            let end = line.len()
+                            if i < runs.len() { for r in runs[i] { if r.end > at { end = std.num.min(r.end, line.len()); color = r.color; break } } }
+                            let x = columns(line, first, at)
+                            if x > shown { break }
+                            // Longer than what shows would end in dots.
+                            let stop = std.num.min(end, line.floor_char_boundary(at + (shown + 2) * 4))
+                            let text = line[at..stop].clone().replace("\t", INDENT)
+                            if !text.trim().is_empty() {
+                                v.row_at("part", n, ui.Box { pad: ui.Insets { left: start + x.to_f32() * wide, top: 0.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                                    v.text_box("text", text, .Fixed((columns(line, at, stop).to_f32() + 1.0) * wide), .Fixed(high), v.style(ui.Style { color: .Some(paint(color)), ..ink }))
+                                }
+                            }
+                            n += 1
+                            at = end
+                        }
+                        if current { k.caret(mut v, c, look, start + (columns(line, 0, c.caret.at).to_f32() - left) * wide, wide, high, ink) }
+                    }
+                }
+            }
+        }
+        v.on_input_masked(if look.still { ui.InputMask.of(.Wheel) } else { ui.InputMask.all() }, |move e| {
+            let line = (e.y - CODE_TOP) / high
+            let column = std.num.max<f32>((e.x - start) / wide + left, 0.0)
+            let what: CodeInput = match move e.kind {
+                .Down { button: .Left, clicks } => .Press { line, column, clicks, extend: e.mods.shift, field }
+                .Move => if c.held { .Drag { line, column } } else { return .Pass }
+                .Up { .. } | .Cancel => .LetGo
+                .Wheel { dx, dy, precise } => {
+                    let by = if e.mods.shift { dy } else { dx }
+                    if by == 0.0 || (!e.mods.shift && dx.abs() < dy.abs()) { return .Pass }
+                    .Sideways(if precise { by / wide } else { by * 3.0 })
+                }
+                .Key { key, .. } => if takes(key, e.mods) { .Key { key, mods: e.mods } } else { return .Pass }
+                .Text { text } => .Text(text.clone())
+                .Composing { text, .. } => .Composing(text.clone())
+                .Focus => .Focus(true)
+                .Blur => .Focus(false)
+                _ => return .Pass
+            }
+            .Send(send(CodeEvent { what: move what, lines: page, columns: shown }))
+        })
+        if !look.still { v.describe_click_label(look.name) }
+    }
+}
+
+/// A part of a line in a color.
+priv fn mark<Msg>(mut v: ui.View<Msg>, key: str, x: f32, w: f32, color: bx.theme.Color) {
+    v.row(key, ui.Box { h: .Fill, pad: ui.Insets { left: x, top: 0.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v => bar(mut v, "fill", .Fixed(w), .Fill, color) }
+}
+
+priv fn Kit.caret<Msg>(k: Kit, mut v: ui.View<Msg>, c: Code, look: CodeLook, x: f32, wide: f32, high: f32, ink: ui.Style) {
+    // Another box after each move, because each scrolls to itself only once.
+    v.rect("move${c.moves}", ui.Box { h: .Fill, style: v.style(ui.Style { reveal: true }) })
+    if !c.focused || x < 0.0 { return }
+    if c.composing.is_empty() {
+        mark(mut v, "caret", x, CARET, look.text)
+        return
+    }
+    let w = columns(c.composing, 0, c.composing.len()).to_f32() * wide
+    v.row("composing", ui.Box { pad: ui.Insets { left: x, top: 0.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+        v.col("box", ui.Box { style: v.style(ui.Style { bg: .Some(paint(look.back)) }), ..ui.Box.fixed(w, high) }) { mut v =>
+            v.text_box("text", c.composing, .Fixed(w + wide), .Fixed(high - CARET), v.style(ink))
+            bar(mut v, "line", .Fill, .Fixed(CARET), look.text)
+        }
+    }
+}

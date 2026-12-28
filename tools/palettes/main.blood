@@ -1,0 +1,110 @@
+/// Turns a folder of terminal palettes, one TOML file each, into the Blood source of `pkg/palettes`.
+namespace bx.make_palettes
+
+/// Rows per file, so that no file gets too long.
+priv const ROWS: u64 = 700
+priv const NAMES: [str; 8] = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
+
+priv enum Fault { Palette { name: str, why: str } }
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs } {
+        let (.Some(from), .Some(to)) = (std.sys.Env.arg(0), std.sys.Env.arg(1)) else {
+            std.sys.Stdio.eprintln("usage: palettes FOLDER_WITH_TOML_FILES OUTPUT_FOLDER")
+            return 2
+        }
+        try {
+            let count = generate(from, to)?
+            std.sys.Stdio.eprintln("palettes: $count written to $to")
+            0
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("palettes: $path: $kind")
+                1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("palettes: a file is not UTF-8")
+                1
+            }
+            Fault.Palette { name, why } => {
+                std.sys.Stdio.eprintln("palettes: $name: $why")
+                1
+            }
+        }
+    }
+}
+
+priv fn generate(from: str, to: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Fault } {
+    let rows: Vec<str> = []
+    // `list` sorts by file name, which is the order Boxxy shows.
+    for entry in std.sys.Fs.list(from)? {
+        if !entry.name.ends_with(".toml") { continue }
+        let name = entry.name[0..entry.name.len() - 5].clone()
+        rows.push(row(name, std.sys.Fs.read_text(std.path.join(from, entry.name))?)?)
+    }
+    std.sys.Fs.remove_tree(to)?
+    std.sys.Fs.make_dir_all(to)?
+    let parts = (rows.len() + ROWS - 1) / ROWS
+    for part in 0..parts {
+        let first = part * ROWS
+        let end = std.num.min(first + ROWS, rows.len())
+        std.sys.write_text(std.path.join(to, "part_${part + 1}.blood"), table(part + 1, rows.view_of()[first..end]))?
+    }
+    std.sys.write_text(std.path.join(to, "index.blood"), index(parts, rows.len()))?
+    rows.len()
+}
+
+priv const HEADER: str = "// Written by tools/palettes. Change that, not this file.\nnamespace bx.palettes\n\n"
+
+pub fn table(part: u64, rows: [str]) -> str {
+    let out = HEADER.clone()
+    out.push("priv const PART_$part: [Palette; ${rows.len()}] = [\n")
+    for r in rows { out.push("    $r\n") }
+    out.push("]\n")
+    out
+}
+
+pub fn index(parts: u64, count: u64) -> str {
+    let out = HEADER.clone()
+    out.push("pub const COUNT: u64 = $count\n")
+    out.push(reader(parts, "/// The palette at `i`, in the order of their names.", "at", "Palette", ""))
+    out.push(reader(parts, "/// Its name alone, which is cheaper.", "name_at", "str", ".name"))
+    out
+}
+
+priv fn reader(parts: u64, doc: str, name: str, result: str, field: str) -> str {
+    let out = "\n$doc\npub fn $name(i: u64) -> $result {\n"
+    for part in 1..parts {
+        out.push("    if i < ${part * ROWS} { return PART_$part[i - ${(part - 1) * ROWS}]$field.clone() }\n")
+    }
+    out.push("    PART_$parts[i - ${(parts - 1) * ROWS}]$field.clone()\n}\n")
+    out
+}
+
+/// One palette as a Blood literal. Colors a file leaves out are the ones Boxxy uses for them.
+pub fn row(name: str, text: str) -> str fails { Fault } {
+    let doc = toml.parse(text) ?? fail Fault.Palette { name: name.clone(), why: "is not TOML" }
+    let colors = doc.get_table("colors") ?? fail Fault.Palette { name: name.clone(), why: "has no [colors]" }
+    let primary = colors.get_table("primary") ?? fail Fault.Palette { name: name.clone(), why: "has no [colors.primary]" }
+    let foreground = color(name, .Some(primary.clone()), "foreground", "0xffffff")?
+    let out = "Palette { name: ${std.text.fmt_quoted(name)}, background: ${color(name, .Some(primary), "background", "0x000000")?}, foreground: $foreground"
+    out.push(", cursor: ${color(name, colors.get_table("cursor"), "cursor", foreground)?}, colors: [")
+    for group in ["normal", "bright"] {
+        let set = colors.get_table(group)
+        for key in NAMES {
+            if !out.ends_with("[") { out.push(", ") }
+            out.push(color(name, set, key, "0x000000")?)
+        }
+    }
+    out.push("] }")
+    out
+}
+
+priv fn color(name: str, table: Option<toml.Value>, key: str, missing: str) -> str fails { Fault } {
+    let .Some(t) = table else { return missing.clone() }
+    let .Some(value) = t.get_str(key) else { return missing.clone() }
+    let valid = value.len() == 7 && value.starts_with("#")
+    for i in 1..value.len() { if !std.text.is_ascii_hexdigit(value.byte(i)) { valid = false } }
+    if !valid { fail Fault.Palette { name: name.clone(), why: "$key is not a color: $value" } }
+    "0x${std.text.lower(value[1..7])}"
+}

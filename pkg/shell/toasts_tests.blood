@@ -1,0 +1,52 @@
+namespace bx.shell
+
+priv fn say(mut t: Toasts, text: str) { t.push(Message { text: text.clone() }) }
+priv fn text_of(t: Toasts) -> str { if t.shown() is .Some(s) { s.1.text.clone() } else { "" } }
+
+test "messages take turns, and each has its full time" {
+    let t = Toasts {}
+    say(mut t, "one")
+    say(mut t, "two")
+    assert !t.tick(0) && t.due() == .Some(3 * SECOND)
+    assert !t.tick(2 * SECOND) && text_of(t) == "one"
+    assert t.tick(3 * SECOND) && text_of(t) == "two"
+    assert t.due() == .Some(6 * SECOND)
+    assert t.tick(6 * SECOND) && t.shown() is .None && t.due() is .None
+    t.push(Message { title: "Update", text: "More to read" })
+    assert !t.tick(0) && t.due() == .Some(6 * SECOND)
+}
+
+test "time stands still under the pointer and behind a dialog" {
+    let t = Toasts {}
+    say(mut t, "one")
+    let _ = t.tick(0)
+    t.point(1, true)
+    assert !t.tick(50 * SECOND) && t.due() is .None
+    t.point(1, false)
+    assert !t.tick(50 * SECOND) && t.tick(53 * SECOND)
+    t.cover(true)
+    say(mut t, "two")
+    assert t.shown() is .None && !t.tick(90 * SECOND)
+    t.cover(false)
+    assert text_of(t) == "two"
+    assert !t.tick(100 * SECOND) && t.tick(103 * SECOND)
+}
+
+test "a newer message takes the place of its older one" {
+    let t = Toasts {}
+    t.push(Message { text: "old", key: "link" })
+    let _ = t.tick(0)
+    t.push(Message { text: "new", key: "link" })
+    assert text_of(t) == "new" && t.queue.len() == 1
+    assert !t.tick(3 * SECOND) && t.tick(6 * SECOND)
+}
+
+test "a message with a button waits for its answer, and lets the others go first" {
+    let t = Toasts {}
+    t.push(Message { text: "news", key: "update", action: "Details" })
+    assert !t.tick(0) && t.due() is .None && !t.tick(9_000 * SECOND) && text_of(t) == "news"
+    say(mut t, "one")
+    assert text_of(t) == "one" && !t.tick(0) && t.tick(3 * SECOND) && text_of(t) == "news" && t.has("update")
+    t.withdraw("update")
+    assert t.shown() is .None && !t.has("update")
+}

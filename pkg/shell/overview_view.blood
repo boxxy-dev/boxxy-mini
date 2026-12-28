@@ -1,0 +1,235 @@
+/// Draws the tab overview, and the tab on its way between the window and its card.
+namespace bx.shell
+
+/// The flight lasts as long as these, because its slow end is cut off, see `flight`. Text that creeps
+/// over its last pixels would flicker.
+priv const TO_CARD: motion.Spring = motion.Spring { duration: 0.22, bounce: 0.0 }
+priv const TO_WINDOW: motion.Spring = motion.Spring { duration: 0.18, bounce: 0.0 }
+priv const FLYING: motion.Token = motion.Token { enter: TO_CARD, exit: TO_WINDOW }
+priv const CUT: f32 = 0.015
+/// How small cards are before they have come up.
+priv const FAR: f32 = 0.9
+priv const CARD_RADIUS: f32 = 10.0
+priv const CARD_CLOSE: f32 = 18.0
+priv const CARD_TITLE: bx.theme.Text = bx.theme.Text { size: bx.theme.BASE_SIZE * 0.94, weight: 600 }
+const CARD_ICON: f32 = 12.0
+
+/// How much of the overview is there, from 0 to 1.
+fn Frame.flight<E, M>(f: Frame<E>, mut v: ui.View<Event<M>>) -> f32 {
+    let x = v.spring("overview", if f.overview.open { 1.0 } else { 0.0 }, FLYING)
+    std.num.clamp<f32>((x - CUT) / (1.0 - 2.0 * CUT), 0.0, 1.0)
+}
+
+fn between(a: f32, b: f32, at: f32) -> f32 { a + (b - a) * at }
+
+fn overview_id(root: ui.Id) -> ui.Id { root.child("overview") }
+
+fn tab_search_id(root: ui.Id) -> ui.Id { overview_id(root).child("all").child("body").child("search").child("field").child("text") }
+
+/// The overview over the whole window. `flies` means that the tab that shows is on its way, and its
+/// card empty.
+fn Frame.overview_view<E, M: std.Clone + std.Storable>(f: Frame<E>, at: f32, flies: bool, mut v: ui.View<Event<M>>) {
+    let t = f.kit.tokens
+    let found = f.found_tabs()
+    let g = f.grid(found.len())
+    v.stack("overview", ui.Box { h: .Fill }) { mut v =>
+        // Only the inner box fades, because the keyboard goes to nothing that can't be seen.
+        v.stack("all", ui.Box { h: .Fill, style: v.style(ui.Style { opacity: at, group_opacity: at < 1.0, ..fill(t.window) }) }) { mut v =>
+            f.overview_bar(mut v)
+            if f.overview.searching {
+                let width = std.num.clamp<f32>(f.width - 64.0, 260.0, 560.0)
+                over(mut v, "body", std.f32.round((f.width - width) * 0.5), HEADER + OVERVIEW_PAD) { mut v =>
+                    v.stack("search", ui.Box { w: .Fixed(width), h: .Fixed(SEARCH_HEIGHT) }) { mut v =>
+                        v.key(.Up, ui.Mods {}, .Overview(.Step(.Up)))
+                        v.key(.Down, ui.Mods {}, .Overview(.Step(.Down)))
+                        v.key(.Enter, ui.Mods {}, .Overview(.ChooseMarked))
+                        v.key(.Escape, ui.Mods {}, .Overview(.Leave))
+                        f.kit.field(mut v, "field", bx.kit.Field { hint: "Type to filter tabs…", icon: .Some(.EditFind), below: t.window }, f.overview.query, |move e| -> Event<M> { .Overview(.Field(move e)) })
+                    }
+                }
+            }
+            if found.is_empty() {
+                over(mut v, "none", 0.0, g.top + 48.0) { mut v => f.kit.text(mut v, "text", "No matching tabs", bx.theme.TITLE_2, t.window_text.alpha(0.6), .Center) }
+            }
+            over(mut v, "place", 0.0, g.top) { mut v => f.cards_view(g, found, at, flies, mut v) }
+            v.col("foot", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 14.0, specified: true }, style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
+                f.kit.button(mut v, "new", bx.kit.Button { label: "+ New Tab", tone: .Suggested, size: .Call }, .Overview(.NewTab))
+            }
+        }
+    }
+    let searching = f.overview.searching
+    v.on_input(|move e| match e.kind {
+        .Wheel { dy, precise, .. } => .Send(.Overview(.Scroll(dy * if precise { 1.0 } else { NOTCH })))
+        .Down { button: .Left, .. } => .Take
+        .Up { button: .Left } => .Send(.Overview(.Close))
+        .Text { text } => if text.trim().is_empty() && !searching { .Take } else { .Send(.Overview(.Type(text.clone()))) }
+        .Key { key, .. } => if e.mods == (ui.Mods {}) {
+            match key {
+                .Escape => .Send(.Overview(.Leave))
+                .Enter => .Send(.Overview(.ChooseMarked))
+                .Left => .Send(.Overview(.Step(.Left)))
+                .Right => .Send(.Overview(.Step(.Right)))
+                .Up => .Send(.Overview(.Step(.Up)))
+                .Down => .Send(.Overview(.Step(.Down)))
+                .Space => if searching { .Send(.Overview(.Type(" "))) } else { .Take }
+                _ => .Pass
+            }
+        } else if e.mods == (ui.Mods { cmd: true }) && (key == .Char { ch: 102 } || key == .Char { ch: 108 }) { if searching { .Take } else { .Send(.Overview(.Search)) } } else { .Pass }
+        _ => .Pass
+    })
+}
+
+/// The strip at the top: the search, how many tabs there are, and the way out.
+priv fn Frame.overview_bar<E, M>(f: Frame<E>, mut v: ui.View<Event<M>>) {
+    let t = f.kit.tokens
+    let count = f.tabs.items.len()
+    v.stack("strip", ui.Box { h: .Fixed(HEADER) }) { mut v =>
+        v.row("count", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            f.kit.text(mut v, "text", if count == 1 { "1 Tab" } else { "$count Tabs" }, bx.theme.Text { size: bx.theme.BASE_SIZE * 0.98, weight: 700 }, t.window_text)
+        }
+        v.row("buttons", ui.Box { h: .Fill, gap: GAP, align: .Center, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+            f.kit.button(mut v, "search", bx.kit.Button { icon: .Some(.EditFind), size: .Header, name: "Search Tabs", in_header: .Some(t.window_text), selected: f.overview.searching }, .Overview(.Search))
+            v.space()
+            f.badge_view(t, mut v)
+            f.kit.button(mut v, "close", bx.kit.Button { icon: .Some(.WindowClose), size: .Header, name: "Close Tabs Overview", in_header: .Some(t.window_text) }, .Overview(.Close))
+        }
+        grab(mut v)
+    }
+}
+
+priv fn Frame.cards_view<E, M>(f: Frame<E>, g: Grid, found: [u64], at: f32, flies: bool, mut v: ui.View<Event<M>>) {
+    let names = f.names()
+    let scroll = std.f32.round(f.overview.scroll * f.scale) / f.scale
+    scrolled(mut v, "cards", ui.Size { w: f.width, h: g.room }, 0.0, scroll) { mut v =>
+        for n in 0..found.len() {
+            let (x, y) = g.place(n)
+            if y + g.card.h + CARDS_PAD < scroll || y - CARDS_PAD > scroll + g.room { continue }
+            let i = found[n]
+            let is_empty = flies && i == f.tabs.active
+            let grown = if is_empty { 1.0 } else { between(FAR, 1.0, at) }
+            over(mut v, "card${f.tabs.items[i].id}", x, y) { mut v => f.card_view(g, i, names[i], n == f.overview.marked, is_empty, grown, mut v) }
+        }
+    }
+    if g.most() <= 0.0 { return }
+    let bar = f.kit.tokens.scroll
+    let (y, high) = g.bar(f.overview.scroll)
+    let is_held = f.overview.grip is .Some(_)
+    over(mut v, "bar", f.width - bar.width_hover - 2.0, y) { mut v =>
+        v.stack("grab", ui.Box { ..ui.Box.fixed(bar.width_hover, high) }) { mut v =>
+            over(mut v, "in", bar.width_hover - bar.width - 1.0, 0.0) { mut v =>
+                let look = ui.Style { radius: bar.radius, bg: .Some(bx.kit.paint(if is_held { bar.thumb_hover } else { bar.thumb })), hover_bg: .Some(bx.kit.paint(bar.thumb_hover)), inherit_hover: true }
+                v.rect("thumb", ui.Box { style: v.style(look), ..ui.Box.fixed(bar.width, high) })
+            }
+        }
+        v.on_input_masked(ui.InputMask.pointer(), |move e| match e.kind {
+            .Move => if is_held { .Send(.Overview(.Bar(move e))) } else { .Take }
+            .Down { button: .Left, .. } | .Up { .. } | .Cancel => .Send(.Overview(.Bar(move e)))
+            _ => .Pass
+        })
+    }
+}
+
+priv fn Frame.card_view<E, M>(f: Frame<E>, g: Grid, i: u64, name: bx.procs.Name, marked: bool, is_empty: bool, grown: f32, mut v: ui.View<Event<M>>) {
+    let t = f.kit.tokens
+    let id = f.tabs.items[i].id
+    let look = bx.kit.shaded(ui.Style { radius: CARD_RADIUS, scale: grown, border_w: g.border, border: .Some(bx.kit.paint(if marked { t.accent } else { t.ink })), ..fill(t.card) }, t.shadow_card)
+    v.stack("card", ui.Box { pad: ui.Insets.all(g.border), style: v.style(look), ..ui.Box.fixed(g.card.w, g.card.h) }) { mut v =>
+        let inner = ui.Style { radius: std.num.max<f32>(CARD_RADIUS - g.border, 0.0), clip_children: true }
+        v.col("inner", ui.Box { style: v.style(inner), ..ui.Box.fixed(g.preview.w, g.card.h - 2.0 * g.border) }) { mut v =>
+            v.stack("header", ui.Box { h: .Fixed(CARD_HEADER) }) { mut v => if !is_empty { f.card_header(i, name, mut v) } }
+            v.rect("line", ui.Box { h: .Fixed(g.line), style: v.style(fill(t.ink)) })
+            v.stack("preview", ui.Box { ..ui.Box.fixed(g.preview.w, g.preview.h) }) { mut v => if !is_empty { f.preview_view(i, g.preview.w, mut v) } }
+            v.rect("below", ui.Box { h: .Fixed(g.line), style: v.style(fill(t.ink)) })
+            v.row("footer", ui.Box { h: .Fixed(CARD_FOOTER), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                let dim = t.card_text.alpha(0.7)
+                f.kit.line(mut v, "folder", short_folder(f.tab_folder(i) ?? "", f.home), bx.theme.CAPTION, dim)
+                let panes = f.tabs.items[i].panes.panes().len()
+                if panes > 1 { f.kit.text(mut v, "panes", "$panes panes", bx.theme.CAPTION_HEADING, dim) }
+            }
+        }
+        // The terminal below must not get the pointer.
+        v.rect("press", ui.Box { style: v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: CARD_RADIUS }), ..ui.Box.fixed(g.preview.w, g.card.h - 2.0 * g.border) })
+        v.on_click(.Overview(.Choose(id)))
+        v.describe_click_label("Tab ${name.title}")
+        over(mut v, "beside", g.preview.w - 8.0 - CARD_CLOSE, (CARD_HEADER - CARD_CLOSE) * 0.5) { mut v =>
+            let button = v.scope_id().child("close")
+            let ink = if v.is_hovered(button) { t.danger.on } else if i == f.tabs.active { t.accent_text } else { t.card_text }
+            let round = ui.Style { radius: 4.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(bx.kit.paint(t.danger.fill)), focus_ring_only: true, focus_for: button }
+            v.row("close", ui.Box { align: .Center, justify: .Center, style: v.style(round), ..ui.Box.fixed(CARD_CLOSE, CARD_CLOSE) }) { mut v =>
+                if !is_empty { f.kit.icon(mut v, "icon", bx.icons.Want { icon: .CrossSmall, size: CROSS }, ink) }
+            }
+            v.on_click(.Overview(.CloseTab(id)))
+            v.describe_click_label("Close ${name.title}")
+        }
+    }
+    v.on_right_click(.Overview(.Menu(id)))
+}
+
+/// The title of a card. Its close button lies over it.
+priv fn Frame.card_header<E, M>(f: Frame<E>, i: u64, name: bx.procs.Name, mut v: ui.View<Event<M>>) {
+    let t = f.kit.tokens
+    let tab = f.tabs.items[i]
+    let (back, ink) = if i == f.tabs.active { (t.accent, t.accent_text) } else { (t.card, t.card_text) }
+    v.row("title", ui.Box { h: .Fill, gap: 5.0, align: .Center, pad: ui.Insets { left: 8.0, top: 0.0, right: 14.0 + CARD_CLOSE, bottom: 0.0, specified: true }, style: v.style(fill(back)) }) { mut v =>
+        if tab.color is .Some(c) {
+            v.rect("dot", ui.Box { style: v.style(ui.Style { corners: .Circle, ..bx.kit.edged(fill(c.rgb().color()), 1.0, bx.theme.Edge { top: t.ink, bottom: t.ink }) }), ..ui.Box.fixed(14.0, 14.0) })
+        }
+        if tab.bell is .Some(until) { f.kit.icon(mut v, "bell", bx.icons.Want { icon: .Bell, size: BELL, state: if until > f.now { 1 } else { 0 } }, ink) }
+        if icon_of(name.kind) is .Some(icon) { f.kit.icon(mut v, "icon", bx.icons.Want { icon, size: CARD_ICON }, ink) }
+        f.kit.line(mut v, "text", name.title, CARD_TITLE, ink)
+    }
+}
+
+/// A small picture of a tab, which shows what happens in it.
+priv fn Frame.preview_view<E, M>(f: Frame<E>, i: u64, width: f32, mut v: ui.View<Event<M>>) {
+    let l = layout(f)
+    let tree = f.tabs.items[i].panes
+    v.stack("small", ui.Box { style: v.style(ui.Style { scale: width / l.width, anchor_x: 0.0, anchor_y: 0.0, clip_children: true }), ..ui.Box.fixed(l.width, l.body) }) { mut v =>
+        if f.at(tree.active) is .Some(n) { v.rect("back", ui.Box { style: v.style(fill(f.live[n].pane.background().alpha(1.0))), ..ui.Box.fixed(l.width, l.body) }) }
+        f.wallpaper.view(mut v, ui.Size { w: l.width, h: l.body })
+        let (areas, lines) = tree.layout(l.width, l.body)
+        for (id, a) in areas {
+            let .Some(n) = f.at(id) else { continue }
+            over(mut v, "pane$id", a.x, a.y) { mut v => v.stack("in", ui.Box { ..ui.Box.fixed(a.w, a.h) }) { mut v => f.live[n].pane.draw_terminal(mut v, false) } }
+        }
+        for line in lines {
+            over(mut v, "line${line.id}", line.area.x, line.area.y) { mut v => v.rect("fill", ui.Box { style: v.style(fill(f.kit.tokens.window_text.alpha(LINE_ALPHA))), ..ui.Box.fixed(line.area.w, line.area.h) }) }
+        }
+    }
+}
+
+/// The tab that shows, between the window at 0 and its card at 1. Its panes have the same ids as in
+/// the window, so that the keyboard can go to them before they arrive.
+fn Frame.flying_view<E: bx.ext.Extension<M>, M: std.Clone + std.Storable>(f: Frame<E>, at: f32, mut v: ui.View<Event<M>>) {
+    let .Some(tab) = f.tabs.active_id() else { return }
+    let .Some((g, cx, cy)) = f.card_of(tab) else { return }
+    let l = layout(f)
+    let (px, py) = (cx + g.border, cy + g.border)
+    let x = between(l.left, px, at)
+    let w = between(l.width, g.preview.w, at)
+    let y = between(l.header, py + CARD_HEADER + g.line, at)
+    // The card can be scrolled out of the window. Blood then places it at the upper edge.
+    v.stack("content", ui.Box { h: .Fill }) { mut v =>
+        over(mut v, "column", x, y) { mut v =>
+            v.stack("terminal", ui.Box { style: v.style(ui.Style { scale: w / l.width, anchor_x: 0.0, anchor_y: 0.0, clip_children: true }), ..ui.Box.fixed(l.width, l.body) }) { mut v =>
+                f.wallpaper.view(mut v, ui.Size { w: l.width, h: l.body })
+                f.panes_view(l, mut v)
+            }
+        }
+    }
+    let top = between(0.0, py, at)
+    let high = between(l.header, CARD_HEADER + g.line, at)
+    if high <= 0.0 { return }
+    over(mut v, "flying", x, top) { mut v =>
+        v.stack("header", ui.Box { style: v.style(ui.Style { clip_children: true }), ..ui.Box.fixed(w, high) }) { mut v =>
+            if f.overview.open {
+                v.col("card", ui.Box { h: .Fixed(high) }) { mut v =>
+                    v.stack("header", ui.Box { h: .Fixed(std.num.max<f32>(high - g.line, 0.0)) }) { mut v => f.card_header(f.tabs.active, f.names()[f.tabs.active], mut v) }
+                    v.rect("line", ui.Box { h: .Fixed(g.line), style: v.style(fill(f.kit.tokens.ink)) })
+                }
+            } else {
+                v.col("bar", ui.Box { ..ui.Box.fixed(l.width, l.header) }) { mut v => f.header_view(l, mut v) }
+            }
+        }
+    }
+}

@@ -1,0 +1,46 @@
+namespace bx.make_icons.tests
+
+priv fn length(line: Vec<bx.make_icons.Pt>) -> f32 {
+    let sum: f32 = 0.0
+    for i in 1..line.len() { sum += std.f32.hypot(line[i].x - line[i - 1].x, line[i].y - line[i - 1].y) }
+    sum
+}
+
+test "paths become lines, one for each part" {
+    let lines = bx.make_icons.flatten("M 18 80 L 18 64 m 0 -4 v-16")
+    assert lines.len() == 2 && length(lines[0]) == 16.0 && lines[1][1] == bx.make_icons.Pt { x: 18.0, y: 44.0 }
+    let closed = bx.make_icons.flatten("M0 0h4v4h-4z")
+    assert closed.len() == 1 && length(closed[0]) == 16.0
+}
+
+test "curves and arcs keep their length" {
+    let circle = bx.make_icons.flatten("M 8 1.35 A 6.65 6.65 0 1 1 7.999 1.35")
+    assert (length(circle[0]) - 41.78).abs() < 0.2
+    let half = bx.make_icons.flatten("M0 0a1 1 0 012 0")
+    assert (length(half[0]) - 3.1416).abs() < 0.02
+    let bend = bx.make_icons.flatten("M0 0C0 1 1 2 2 2S4 3 4 4Q4 5 5 5T6 6")
+    assert bend.len() == 1 && bend[0][bend[0].len() - 1] == bx.make_icons.Pt { x: 6.0, y: 6.0 }
+}
+
+test "a broken path keeps what came before" {
+    assert bx.make_icons.flatten("M0 0L1 0L2").len() == 1 && bx.make_icons.flatten("").is_empty() && bx.make_icons.flatten("nonsense").is_empty()
+}
+
+test "names of icons become names of Blood" {
+    assert bx.make_icons.variant("edit-find") == "EditFind" && bx.make_icons.variant("3d-box") == "Box3d" && bx.make_icons.variant("git") == "Git"
+}
+
+test "only what is drawn is read" {
+    let text = "<svg width='16px'><metadata><path d='M0 0'/></metadata><g id='a' fill='#222222'><path style='stroke:#000;stroke-width:2' d='M1 1h2'></path></g></svg>"
+    let icon = bx.make_icons.read("x", text, false, true) ?? { assert false
+ return }
+    assert icon.view == "0 0 16 16"
+    assert icon.parts[0].markup == "<g fill='currentColor'><path stroke='currentColor' stroke-width='2' d='M1 1h2'/></g>"
+}
+
+test "states that draw nothing are left out" {
+    let text = "<svg viewBox='0 0 16 16' gpa:state-names='outline empty' gpa:state='1'><path d='M1 1h2' stroke='black' gpa:stroke='foreground' gpa:states='outline'/></svg>"
+    let icon = bx.make_icons.read("x", text, true, true) ?? { assert false
+ return }
+    assert icon.states.is_empty() && icon.parts.len() == 1 && icon.parts[0].states.is_empty()
+}

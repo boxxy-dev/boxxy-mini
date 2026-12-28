@@ -1,0 +1,354 @@
+/// Every widget on a page of its own, in all styles, to look at and to try out.
+namespace bx.mini
+
+@derive(Copy, std.Eq, std.Show)
+enum Page { Buttons, Lists, Fields, Dropdown, Search, Colors, Menu, Question, Dialog, Toast, Text, Icons, Script, Settings }
+
+const PAGES: [(Page, str); 14] = [
+    (.Buttons, "buttons"), (.Lists, "lists"), (.Fields, "fields"), (.Dropdown, "dropdown"), (.Search, "search"), (.Colors, "colors")
+    (.Menu, "menu"), (.Question, "question"), (.Dialog, "dialog"), (.Toast, "toast"), (.Text, "text"), (.Icons, "icons"), (.Script, "script"), (.Settings, "settings")
+]
+const STYLES: [(bx.theme.Style, str); 3] = [(.Tactile, "tactile"), (.Soft, "soft"), (.Glass, "glass")]
+priv const ACCENTS: [u32; 6] = [0x7ec868, 0x00acc1, 0xe57a62, 0xa78bfa, 0xff7eb6, 0xf59e0b]
+priv const FONTS: [str; 5] = ["Adwaita Mono", "Cascadia Code", "Fira Code", "JetBrains Mono", "Source Code Pro"]
+priv const SHEET: f32 = 24.0
+
+struct Gallery {
+    page: Page
+    theme: bx.theme.Theme
+    kit: bx.kit.Kit
+    /// Whether the icons have to be drawn, because there are none yet or the text got another color.
+    stale: bool = true
+    scale: f32 = 0.0
+    choice: u64 = 0
+    accent: u64 = 0
+    on: bool = true
+    amount: f32 = 65.0
+    font: u64 = 0
+    fonts: bx.kit.Dropdown
+    scheme: Option<u64> = .None
+    schemes: bx.kit.Dropdown
+    palettes: Vec<bx.kit.Choice> = []
+    find: bx.kit.Input = bx.kit.Input {}
+    name: bx.kit.Input = bx.kit.Input {}
+    command: bx.kit.Input = bx.kit.Input {}
+    color: bx.kit.ColorPicker
+    script: bx.kit.Code
+    open: bool = false
+    toast: bool = false
+}
+
+enum GalleryMsg {
+    Nothing
+    Show(Page)
+    Restyle(u64)
+    Dark(bool)
+    Choose(u64)
+    Accent(u64)
+    Turn(bool)
+    Slide(f32)
+    Fonts(bx.kit.DropdownEvent)
+    Schemes(bx.kit.DropdownEvent)
+    Find(bx.kit.FieldEvent)
+    Name(bx.kit.FieldEvent)
+    Command(bx.kit.FieldEvent)
+    Color(bx.kit.ColorEvent)
+    Script(bx.kit.CodeEvent)
+    Open(bool)
+    Toast(bool)
+}
+
+/// The scope that `draw` runs in.
+priv fn root() -> ui.Id { ui.key("root").child("all") }
+
+priv fn page_id() -> ui.Id { root().child("gallery").child("page") }
+
+priv fn kit_for(theme: bx.theme.Theme) -> bx.kit.Kit { bx.kit.Kit { tokens: theme.tokens(), fonts: FONT_SLOTS } }
+
+/// The page as its scene shows it, with its popup or dialog open.
+fn Gallery.new<Msg>(page: Page, theme: bx.theme.Theme, mut cmds: ui.Cmds<Msg>) -> Gallery {
+    let g = Gallery {
+        page, kit: kit_for(theme), theme: theme.clone()
+        color: bx.kit.ColorPicker.of(bx.theme.Rgb.from_u32(ACCENTS[4]))
+        script: bx.kit.Code.of("#!/bin/bash\necho \"Lines, a caret and a selection\"\n\nexit 0")
+        command: bx.kit.Input.of("ssh -p 2222 deploy@example.org")
+        fonts: bx.kit.Dropdown.new(), schemes: bx.kit.Dropdown.new(.Some(root().child("schemes")))
+    }
+    match page {
+        .Dropdown => g.update(.Fonts(.Toggle(page_id().child("font"))), mut cmds)
+        .Search => {
+            g.palettes = [bx.kit.Choice { label: bx.palettes.name_at(i) } for i in 0..bx.palettes.COUNT]
+            g.scheme = .Some(5)
+            g.update(.Schemes(.Toggle(page_id().child("scheme"))), mut cmds)
+        }
+        .Colors => g.update(.Color(.Toggle(page_id().child("color"))), mut cmds)
+        .Question | .Dialog | .Menu => g.open = true
+        .Toast => g.toast = true
+        .Script => g.script.select(bx.kit.Spot { line: 1, at: 6 }, bx.kit.Spot { line: 1, at: 11 })
+        _ => {}
+    }
+    g
+}
+
+priv fn font_choices() -> Vec<bx.kit.Choice> { [bx.kit.Choice { label: f.clone(), disabled: f == "Fira Code" } for f in FONTS] }
+
+fn Gallery.update<Msg>(mut g: Gallery, move msg: GalleryMsg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Nothing => {}
+        .Show(page) => {
+            let next = Gallery.new(page, g.theme, mut cmds)
+            g.icons_from(mut next)
+        }
+        .Restyle(i) => g.restyle(bx.theme.Theme { style: STYLES[i].0, ..g.theme.clone() })
+        .Dark(dark) => g.restyle(bx.theme.Theme { style: g.theme.style, ..if dark { bx.theme.boxxy_dark() } else { bx.theme.boxxy_light() } })
+        .Choose(i) => g.choice = i
+        .Accent(i) => g.accent = i
+        .Turn(on) => g.on = on
+        .Slide(value) => g.amount = value
+        .Fonts(e) => if g.fonts.update(move e, font_choices(), .Some(g.font), mut cmds) is .Some(i) { g.font = i }
+        .Schemes(e) => if g.schemes.update(move e, g.palettes, g.scheme, mut cmds) is .Some(i) { g.scheme = .Some(i) }
+        .Find(e) => g.find.update(move e, mut cmds)
+        .Name(e) => g.name.update(move e, mut cmds)
+        .Command(e) => g.command.update(move e, mut cmds)
+        .Script(e) => { let _ = g.script.update(move e, mut cmds) }
+        .Color(e) => { let _ = g.color.update(move e, mut cmds) }
+        .Open(open) => g.open = open
+        .Toast(shown) => g.toast = shown
+    }
+}
+
+/// Becomes `next`, but keeps the icons that are drawn already.
+priv fn Gallery.icons_from(mut g: Gallery, mut next: Gallery) {
+    std.mem.swap(mut g.kit.icons, mut next.kit.icons)
+    next.stale = g.stale
+    next.scale = g.scale
+    std.mem.swap(mut g, mut next)
+}
+
+priv fn Gallery.restyle(mut g: Gallery, move theme: bx.theme.Theme) {
+    g.kit.tokens = theme.tokens()
+    g.theme = move theme
+    g.stale = true
+}
+
+fn Gallery.load(mut g: Gallery, mut w: ui.Window, scale: f32) needs { ui.WindowHost } {
+    g.kit.icons.load(mut w, icons(), scale, g.kit.tokens.window_text.rgb().hex())
+    g.stale = false
+    g.scale = scale
+}
+
+/// Every size of an icon that the pages show.
+priv fn icons() -> Vec<bx.icons.Want> {
+    let out = bx.kit.wants()
+    for icon in bx.icons.ALL { out.push(bx.icons.Want { icon, size: SHEET }) }
+    for icon in [bx.icons.Icon.Box3d, .Settings, .EditCopy, .WindowNew, .Terminal] { out.push(bx.icons.Want { icon, size: 16.0 }) }
+    for icon in [bx.icons.Icon.EditCopy, .SplitHorizontal, .SplitVertical, .SplitMaximize, .SplitClose] { out.push(bx.icons.Want { icon, size: bx.kit.STRIP_ICON }) }
+    out
+}
+
+fn Gallery.draw(g: Gallery, mut v: ui.View<GalleryMsg>) {
+    let k = g.kit
+    let t = k.tokens
+    v.row("gallery", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(bx.kit.paint(t.window)) }) }) { mut v =>
+        v.col("pages", ui.Box { w: .Fixed(250.0), h: .Fill, gap: 6.0, pad: ui.Insets.all(12.0), style: v.style(k.surface(.Sidebar)) }) { mut v =>
+            for (page, name) in PAGES {
+                k.button(mut v, name, bx.kit.Button { label: name.clone(), width: .Fill, tone: if page == g.page { .Suggested } else { .Flat } }, .Show(page))
+            }
+            v.space()
+            let looks = [bx.kit.Segment { label: name.clone(), selected: style == g.theme.style } for (style, name) in STYLES]
+            k.strip(mut v, "styles", bx.kit.Strip { parts: move looks }, |i| .Restyle(i))
+            v.row("mode", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets.xy(2.0, 6.0) }) { mut v =>
+                k.toggle(mut v, "dark", "Dark", g.theme.dark, false, .Dark(!g.theme.dark))
+                k.text(mut v, "name", "Dark", bx.theme.BODY, k.tokens.window_text)
+            }
+        }
+        v.col("page", ui.Box { h: .Fill, gap: 18.0, pad: ui.Insets.all(24.0) }) { mut v => g.page_view(mut v) }
+    }
+    g.over(mut v)
+}
+
+priv fn Gallery.page_view(g: Gallery, mut v: ui.View<GalleryMsg>) {
+    let k = g.kit
+    match g.page {
+        .Buttons => g.buttons(mut v)
+        .Lists | .Menu | .Question | .Toast | .Dialog => g.lists(mut v)
+        .Fields => g.fields(mut v)
+        .Settings => g.settings(mut v)
+        .Dropdown => {
+            k.dropdown(mut v, "font", bx.kit.DropdownButton { label: FONTS[g.font], name: "Font", width: .Fixed(220.0) }, g.fonts.open is .Some(_), |move e| .Fonts(move e))
+            v.row("more", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets { left: 240.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                k.dropdown(mut v, "small", bx.kit.DropdownButton { label: "Compact", name: "Compact", compact: true }, false, |move _e| .Nothing)
+                k.dropdown(mut v, "flat", bx.kit.DropdownButton { label: "Flat", name: "Flat", flat: true }, false, |move _e| .Nothing)
+                k.dropdown(mut v, "empty", bx.kit.DropdownButton { label: "", name: "Empty" }, false, |move _e| .Nothing)
+                k.dropdown(mut v, "off", bx.kit.DropdownButton { label: "Disabled", name: "Disabled", disabled: true }, false, |move _e| .Nothing)
+            }
+        }
+        .Search => {
+            let label = if g.scheme is .Some(i) && i < g.palettes.len() { g.palettes[i].label.clone() } else { "" }
+            k.dropdown(mut v, "scheme", bx.kit.DropdownButton { label, name: "Color scheme", width: .Fixed(260.0) }, g.schemes.open is .Some(_), |move e| .Schemes(move e))
+        }
+        .Colors => {
+            v.row("dots", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                for i in 0..ACCENTS.len() { k.dot(mut v, "dot${i}", "Accent ${i}", bx.theme.Rgb.from_u32(ACCENTS[i]).color(), g.accent == i, .Accent(i)) }
+            }
+            v.spacer("room", .Fixed(260.0), .Fixed(1.0))
+            k.color_button(mut v, "color", "Accent color", g.color, false, |move e| .Color(move e))
+        }
+        .Text => {
+            let ink = k.tokens.window_text
+            for (name, size) in [
+                ("Title 1", bx.theme.TITLE_1), ("Title 2", bx.theme.TITLE_2), ("Title 3", bx.theme.TITLE_3), ("Title 4", bx.theme.TITLE_4), ("Heading", bx.theme.HEADING)
+                ("Body: the quick brown fox jumps over the lazy dog, 0123456789", bx.theme.BODY), ("Subtitle", bx.theme.SUBTITLE), ("Caption", bx.theme.CAPTION), ("Caption heading", bx.theme.CAPTION_HEADING)
+            ] { k.text(mut v, name, name, size, ink) }
+        }
+        .Script => g.scripts(mut v)
+        .Icons => for line in 0..(bx.icons.ALL.len() + 11) / 12 {
+            v.row_ix(line, ui.Box { gap: 28.0 }) { mut v =>
+                for i in line * 12..std.num.min(line * 12 + 12, bx.icons.ALL.len()) { k.icon(mut v, "icon${i}", bx.icons.Want { icon: bx.icons.ALL[i], size: SHEET }, k.tokens.window_text) }
+            }
+        }
+    }
+}
+
+priv fn Gallery.buttons(g: Gallery, mut v: ui.View<GalleryMsg>) {
+    let k = g.kit
+    v.row("tones", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        k.button(mut v, "plain", bx.kit.Button { label: "Default" }, .Nothing)
+        k.button(mut v, "suggested", bx.kit.Button { label: "Suggested", tone: .Suggested }, .Nothing)
+        k.button(mut v, "secondary", bx.kit.Button { label: "Okay", tone: .Secondary }, .Nothing)
+        k.button(mut v, "highlight", bx.kit.Button { label: "Store", icon: .Some(.Box3d), tone: .Highlight }, .Nothing)
+        k.button(mut v, "delete", bx.kit.Button { label: "Delete", tone: .Destructive, size: .Compact }, .Nothing)
+        k.button(mut v, "header", bx.kit.Button { icon: .Some(.Settings), size: .Header, name: "Settings" }, .Nothing)
+        k.button(mut v, "call", bx.kit.Button { label: "Apply", tone: .Suggested, size: .Call }, .Nothing)
+        k.button(mut v, "flat", bx.kit.Button { label: "Flat", tone: .Flat }, .Nothing)
+        k.button(mut v, "small", bx.kit.Button { icon: .Some(.EditCopy), size: .Icon, name: "Copy" }, .Nothing)
+    }
+    v.row("off", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        k.button(mut v, "plain", bx.kit.Button { label: "Default", disabled: true }, .Nothing)
+        k.button(mut v, "suggested", bx.kit.Button { label: "Suggested", tone: .Suggested, disabled: true }, .Nothing)
+        k.button(mut v, "delete", bx.kit.Button { label: "Delete", tone: .Destructive, disabled: true }, .Nothing)
+        k.button(mut v, "selected", bx.kit.Button { label: "Selected", selected: true }, .Nothing)
+        k.button(mut v, "bare", bx.kit.Button { icon: .Some(.Settings), size: .Header, name: "Settings", in_header: .Some(k.tokens.window_text) }, .Nothing)
+    }
+    v.row("strips", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+        let parts: Vec<bx.kit.Segment> = [
+            bx.kit.Segment { label: "Copy", icon: .Some(.EditCopy), selected: g.choice == 0 }, bx.kit.Segment { label: "Link", selected: g.choice == 1 }
+            bx.kit.Segment { label: "Split", icon: .Some(.SplitHorizontal), selected: g.choice == 2 }
+        ]
+        k.strip(mut v, "strip", bx.kit.Strip { parts }, |i| .Choose(i))
+        for i in 0..ACCENTS.len() { k.dot(mut v, "dot${i}", "Accent ${i}", bx.theme.Rgb.from_u32(ACCENTS[i]).color(), g.accent == i, .Accent(i)) }
+    }
+}
+
+priv fn Gallery.lists(g: Gallery, mut v: ui.View<GalleryMsg>) {
+    let k = g.kit
+    v.col("width", ui.Box { max_w: 560.0, gap: 18.0 }) { mut v => k.list(mut v, "list", 6, k.tokens.window) { mut v, i =>
+        match i {
+            0 => k.row(mut v, "Frosted Glass Backdrop", "Wayland blur and a translucent tint") { mut v => k.button(mut v, "do", bx.kit.Button { label: "Enabled", tone: .Suggested, size: .Compact }, .Nothing) }
+            1 => k.row_button(mut v, "Ask a Question", "This row is a button as a whole", .Open(true)) { mut v => k.icon(mut v, "go", bx.icons.Want { icon: .Down, size: 13.0 }, k.tokens.card_text) }
+            2 => k.row(mut v, "New Tab in Random Color", "") { mut v => k.toggle(mut v, "on", "New Tab in Random Color", g.on, false, .Turn(!g.on)) }
+            3 => k.row(mut v, "Follow the Terminal", "Not available with this theme") { mut v => k.toggle(mut v, "on", "Follow the Terminal", false, true, .Nothing) }
+            4 => k.row(mut v, "Background Tint", "Mix the color of the theme over the background") { mut v => k.slider(mut v, "tint", bx.kit.Slider { name: "Background Tint", value: g.amount }, |s| .Slide(s.value)) }
+            _ => k.row(mut v, "A title that is so long that it doesn't fit beside the button and goes on in a second line", "The same goes for the smaller line below it, which has more to say than there is room for") { mut v =>
+                k.button(mut v, "do", bx.kit.Button { label: "Show Toast" }, .Toast(true))
+            }
+        }
+    } }
+}
+
+priv fn Gallery.fields(g: Gallery, mut v: ui.View<GalleryMsg>) {
+    let k = g.kit
+    v.col("width", ui.Box { max_w: 440.0, gap: 18.0 }) { mut v =>
+        k.field(mut v, "find", bx.kit.Field { hint: "Search commands…", icon: .Some(.EditFind), below: k.tokens.window }, g.find, |move e| .Find(move e))
+        k.field(mut v, "wrong", bx.kit.Field { hint: "Not a number", below: k.tokens.window, invalid: true }, g.command, |move e| .Command(move e))
+        k.list(mut v, "list", 2, k.tokens.window) { mut v, i =>
+            if i == 0 { k.entry_row(mut v, bx.kit.Entry { title: "Name", hint: "Deploy" }, g.name, |move e| .Name(move e)) { _v => } } else {
+                k.entry_row(mut v, bx.kit.Entry { title: "Command", mono: true }, g.command, |move e| .Command(move e)) { mut v => k.row_action(mut v, "remove", .UserTrash, "Remove", true, .Nothing) }
+            }
+        }
+    }
+}
+
+priv fn Gallery.settings(g: Gallery, mut v: ui.View<GalleryMsg>) {
+    let k = g.kit
+    let t = k.tokens
+    v.col("width", ui.Box { max_w: 560.0, gap: 18.0 }) { mut v =>
+        v.col("pages", ui.Box { w: .Fixed(216.0), gap: 2.0 }) { mut v => for i in 0..3 { k.nav_item(mut v, "page$i", FONTS[i], i == g.accent, .Accent(i)) } }
+        k.list(mut v, "list", 3, t.window) { mut v, i =>
+            match i {
+                0 => k.row(mut v, "Style", "One of a few") { mut v => k.segments(mut v, "parts", [bx.kit.Segment { label: STYLES[n].1.clone(), selected: n == g.choice } for n in 0..3], |n| .Choose(n)) }
+                1 => k.row(mut v, "Padding", "px") { mut v => k.stepper(mut v, "stepper", "Padding", "${g.amount.to_i32()}", |up| .Slide(g.amount + if up { 1.0 } else { -1.0 })) }
+                _ => k.row(mut v, "Tags", "") { mut v =>
+                    k.tag(mut v, "plain", "Local", false)
+                    k.tag(mut v, "strong", "v1.0.0", true)
+                }
+            }
+        }
+        k.notice(mut v, "short", "Something is in the way.") { _v => }
+        k.notice(mut v, "long", "Something is in the way, and it takes more than one line to say what it is and what can be done.") { mut v => k.button(mut v, "do", bx.kit.Button { label: "Make Smart", size: .Compact }, .Nothing) }
+    }
+}
+
+priv fn Gallery.scripts(g: Gallery, mut v: ui.View<GalleryMsg>) {
+    let t = g.kit.tokens
+    let look = bx.kit.CodeLook { name: "Script", size: ui.Size { w: 560.0, h: 160.0 }, face: FONT_SLOTS.mono, back: t.card, text: t.card_text, faint: t.card_text.alpha(0.5) }
+    g.kit.code(mut v, "script", look, g.script, [], |move e| .Script(move e))
+    g.kit.code(mut v, "still", bx.kit.CodeLook { still: true, ..look }, g.script, [], |move e| .Script(move e))
+}
+
+priv fn Gallery.over(g: Gallery, mut v: ui.View<GalleryMsg>) {
+    let k = g.kit
+    g.kit.choices(mut v, bx.kit.Choices { key: "fonts", min_width: 220.0 }, g.fonts, font_choices(), .Some(g.font), |move e| .Fonts(move e))
+    g.kit.choices(mut v, bx.kit.Choices { key: "schemes", min_width: 260.0, search: "Search 889 palettes…" }, g.schemes, g.palettes, g.scheme, |move e| .Schemes(move e))
+    k.color_popup(mut v, "colors", g.color, [bx.theme.Rgb.from_u32(c) for c in ACCENTS], |move e| .Color(move e))
+    if g.page == .Menu && g.open { g.menus(mut v) }
+    k.dialog(mut v, "question", bx.kit.Dialog { open: g.open && g.page != .Menu && g.page != .Dialog, width: 548.0, pad: ui.Insets.xy(24.0, 22.0), gap: 16.0 }, .Open(false)) { mut v =>
+        k.question(mut v, "Close Window?", "Put active sessions in the background to continue them later without needing to resume, or terminate them.")
+        k.list(mut v, "list", 2, k.tokens.popover) { mut v, i => k.row(mut v, if i == 0 { "nvim" } else { "cargo build" }, "Process 471${i}") { _v => } }
+        v.row("answers", ui.Box { gap: 10.0 }) { mut v =>
+            k.button(mut v, "cancel", bx.kit.Button { label: "Cancel", width: .Fill }, .Open(false))
+            k.button(mut v, "end", bx.kit.Button { label: "Terminate All", width: .Fill, tone: .Destructive }, .Open(false))
+            k.button(mut v, "keep", bx.kit.Button { label: "Run in Background", width: .Fill, tone: .Suggested }, .Open(false))
+        }
+    }
+    let frame = bx.kit.Dialog { open: g.open && g.page == .Dialog, width: 700.0, height: .Some(420.0), surface: .DialogFrame }
+    k.dialog(mut v, "frame", frame, .Open(false)) { mut v => v.row("parts", ui.Box { h: .Fill }) { mut v =>
+        v.col("side", ui.Box { w: .Fixed(180.0), h: .Fill, gap: 6.0, pad: ui.Insets.all(12.0), style: v.style(k.surface(.DialogSidebar)) }) { mut v =>
+            for name in ["Terminal", "Themes", "Shortcuts", "Advanced"] { k.button(mut v, name, bx.kit.Button { label: name.clone(), width: .Fill, tone: if name == "Terminal" { .Suggested } else { .Flat } }, .Nothing) }
+        }
+        v.rect("edge", ui.Box { w: .Fixed(k.tokens.chrome_border), h: .Fill, style: v.style(ui.Style { bg: .Some(bx.kit.paint(k.tokens.ink)) }) })
+        v.col("content", ui.Box { h: .Fill, style: v.style(k.surface(.DialogContent)) }) { mut v =>
+            k.scroll(mut v, "scroll", ui.Box { h: .Fill, pad: ui.Insets.all(24.0) }) { mut v =>
+                k.list(mut v, "list", 12, k.tokens.window) { mut v, i => k.row(mut v, "Setting ${i + 1}", "Scrolls with its own bar") { mut v => k.toggle(mut v, "on", "Setting", i % 3 == 0, false, .Nothing) } }
+            }
+        }
+    } }
+    g.toasts(mut v)
+}
+
+priv fn Gallery.toasts(g: Gallery, mut v: ui.View<GalleryMsg>) {
+    if !g.toast { return }
+    let m = bx.kit.Toast { title: "Update", text: "The workspace is built in 14 seconds, without a single warning.", action: "View" }
+    g.kit.toast(mut v, "toast", m, |e| .Toast(e is .Over(_)))
+}
+
+priv fn Gallery.menus(g: Gallery, mut v: ui.View<GalleryMsg>) {
+    let k = g.kit
+    let place = ui.Float { anchor: ui.Id.none(), dx: 310.0, dy: 120.0 }
+    k.menu(mut v, "context", place, 230.0, .Open(false)) { mut v =>
+        k.strip(mut v, "copy", bx.kit.Strip { fill: true, parts: [bx.kit.Segment { label: "Copy", disabled: true }, bx.kit.Segment { label: "Copy Link", disabled: true }] }, |_i| .Open(false))
+        for name in ["Paste", "Select All", "Reset"] { k.menu_item(mut v, name, bx.kit.MenuItem { label: name.clone(), large: true }, .Open(false)) }
+        let splits: Vec<bx.kit.Segment> = [
+            bx.kit.Segment { icon: .Some(.SplitVertical), name: "Split Right" }, bx.kit.Segment { icon: .Some(.SplitHorizontal), name: "Split Down" }
+            bx.kit.Segment { icon: .Some(.SplitMaximize), name: "Maximize", disabled: true }, bx.kit.Segment { icon: .Some(.SplitClose), name: "Close" }
+        ]
+        k.strip(mut v, "splits", bx.kit.Strip { fill: true, parts: splits }, |_i| .Open(false))
+        for name in ["Open in Files", "Command Palette", "Preferences"] { k.menu_item(mut v, name, bx.kit.MenuItem { label: name.clone(), large: true }, .Open(false)) }
+    }
+    k.menu(mut v, "items", ui.Float { dx: 590.0, dy: 120.0, ..place }, bx.kit.MENU_WIDTH, .Open(false)) { mut v =>
+        k.menu_item(mut v, "new", bx.kit.MenuItem { label: "New Window", icon: .Some(.WindowNew), detail: "Ctrl+Shift+N" }, .Open(false))
+        k.menu_item(mut v, "rename", bx.kit.MenuItem { label: "Rename", icon: .Some(.DocumentEdit) }, .Open(false))
+        k.menu_line(mut v, "line")
+        k.menu_item(mut v, "delete", bx.kit.MenuItem { label: "Delete", icon: .Some(.UserTrash), dangerous: true }, .Open(false))
+    }
+}

@@ -1,0 +1,35 @@
+/// The built-in terminal color palettes. `COUNT` and `at` walk through all of them.
+namespace bx.palettes
+
+/// Colors are `0xRRGGBB`.
+pub struct Palette {
+    pub name: str
+    pub background: u32
+    pub foreground: u32
+    pub cursor: u32
+    /// The eight normal ANSI colors, then the eight bright ones.
+    pub colors: [u32; 16]
+}
+
+/// Finds a palette by the name in the settings. Upper and lower case, spaces and hyphens don't
+/// matter unless two names differ only in them. None for `System` and `none`.
+pub fn find(name: str) -> Option<Palette> {
+    let wanted = name.trim()
+    if wanted == "" || wanted == "System" || wanted == "system" || wanted == "none" { return .None }
+    for i in 0..COUNT { if name_at(i) == wanted { return .Some(at(i)) } }
+    for i in 0..COUNT { if std.text.eq_ignore_ascii_case(name_at(i), wanted) { return .Some(at(i)) } }
+    let loose = std.text.lower(wanted).replace("-", " ")
+    for i in 0..COUNT { if std.text.lower(name_at(i)).replace("-", " ") == loose { return .Some(at(i)) } }
+    .None
+}
+
+/// The positions of the palettes whose names contain `query`, or each of its words.
+pub fn search(query: str) -> Vec<u64> {
+    let whole = query.trim()
+    let words = [w.clone() for w in whole.replace("-", " ").split_whitespace()]
+    [i for i in 0..COUNT if has(name_at(i), whole) || (!words.is_empty() && has_all(name_at(i), words))]
+}
+
+priv fn has_all(name: str, words: [str]) -> bool { words.all({ w => has(name, w) }) }
+
+priv fn has(name: str, part: str) -> bool { (try std.text.find_fold_from(name, part, 0)).is_ok() }

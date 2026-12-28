@@ -1,0 +1,97 @@
+/// What pages of settings are made of, besides lists: a sidebar entry, steps, a choice between a few,
+/// small labels and warnings.
+namespace bx.kit
+
+priv const NAV: f32 = 36.0
+priv const PART: f32 = 26.0
+priv const TAG: bx.theme.Text = bx.theme.Text { size: bx.theme.BASE_SIZE * 0.78, weight: 700 }
+const PRESS_ICON: f32 = 14.0
+
+/// An entry of a sidebar that switches pages.
+pub fn Kit.nav_item<Msg>(k: Kit, mut v: ui.View<Msg>, key: str, label: str, selected: bool, move msg: Msg) {
+    let t = k.tokens
+    let base = ui.Style { radius: t.radius.lg, border_w: t.border, focus_ring_only: true, focus_for: v.scope_id().child(key) }
+    let look = if selected {
+        shaded(ui.Style { bg: .Some(paint(t.accent)), border: .Some(paint(t.control_border)), ..base }, t.shadow_control)
+    } else {
+        ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(paint(t.hover)), border: .Some(ui.Color.clear()), hover_border: .Some(paint(t.control_border)), ..base }
+    }
+    v.row(key, ui.Box { h: .Fixed(NAV), align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: v.style(look) }) { mut v =>
+        let text = if selected { bx.theme.HEADING } else { bx.theme.BODY }
+        let style = if selected { ui.Style { color: .Some(paint(t.accent_text)), font: k.font(text) } } else {
+            ui.Style { color: .Some(paint(t.sidebar_text)), hover_color: .Some(paint(t.hover_text)), inherit_hover: true, font: k.font(text) }
+        }
+        v.text_box("label", label, .Fill, .Fixed(k.line_of(text)), v.style(style))
+    }
+    finish(mut v, label, false, move msg)
+    v.describe(if selected { ui.CHECKED } else { 0 }, "")
+}
+
+/// A value with buttons that make it smaller and larger. `send` gets whether it is the second one.
+pub fn Kit.stepper<Msg>(k: Kit, mut v: ui.View<Msg>, key: str, name: str, value: str, send: |bool| -> Msg) {
+    v.row(key, ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        v.row("value", ui.Box { w: .Hug, min_w: 38.0, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v => k.text(mut v, "text", value, bx.theme.BODY, k.tokens.card_text) }
+        k.button(mut v, "less", Button { icon: .Some(.Minus), size: .Icon, name: "Decrease $name" }, send(false))
+        k.button(mut v, "more", Button { icon: .Some(.Plus), size: .Icon, name: "Increase $name" }, send(true))
+    }
+}
+
+/// A choice between a few in a groove. `pick` gets the number of the part.
+pub fn Kit.segments<Msg>(k: Kit, mut v: ui.View<Msg>, key: str, parts: [Segment], pick: |u64| -> Msg) {
+    let t = k.tokens
+    let groove = ui.Style { radius: 9.0, bg: .Some(paint(t.trough)), border: .Some(paint(t.control_border)), border_w: t.border }
+    v.row(key, ui.Box { w: .Hug, gap: 2.0, align: .Center, pad: ui.Insets.all(std.num.max<f32>(3.0, t.border)), style: v.style(groove) }) { mut v =>
+        for i in 0..parts.len() {
+            let on = parts[i].selected
+            let base = ui.Style { radius: SMALL_RADIUS, focus_ring_only: true, focus_for: v.id_at("part", i) }
+            let look = if on {
+                shaded(ui.Style { bg: .Some(paint(t.accent)), border: .Some(paint(t.control_border)), border_w: t.thin_border, ..base }, t.lift(1.0, 1.5))
+            } else {
+                ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(paint(t.window.mix(t.accent, 0.16))), ..base }
+            }
+            v.row_at("part", i, ui.Box { w: .Hug, min_h: PART, align: .Center, justify: .Center, pad: ui.Insets.xy(10.0, 3.0), style: v.style(look) }) { mut v =>
+                k.text(mut v, "label", parts[i].label, bx.theme.HEADING, if on { t.accent_text } else { t.card_text })
+            }
+            finish(mut v, parts[i].label, false, pick(i))
+            v.describe_radio(on)
+        }
+    }
+}
+
+/// A small label beside a title, such as a version. A `strong` one has the second color of the theme.
+pub fn Kit.tag<Msg>(k: Kit, mut v: ui.View<Msg>, key: str, label: str, strong: bool) {
+    let t = k.tokens
+    let look = ui.Style { radius: 5.0, bg: .Some(paint(if strong { t.secondary } else { t.trough })), border: .Some(paint(t.control_border)), border_w: t.thin_border }
+    v.row(key, ui.Box { w: .Hug, pad: ui.Insets.xy(7.0, 1.5), style: v.style(look) }) { mut v =>
+        k.text(mut v, "text", label, TAG, if strong { t.secondary_text } else { t.card_text })
+    }
+}
+
+/// A warning, with room for a button.
+@inline
+pub fn Kit.notice<Msg>(k: Kit, mut v: ui.View<Msg>, key: str, message: str, action: |mut ui.View<Msg>| -> ()) {
+    let t = k.tokens
+    let look = ui.Style { radius: 8.0, bg: .Some(paint(t.warning.fill.alpha(0.18))), border: .Some(paint(t.warning.fill.alpha(0.42))), border_w: 1.0 }
+    v.row(key, ui.Box { gap: 10.0, align: .Center, pad: ui.Insets.xy(12.0, 8.0), style: v.style(look) }) { mut v =>
+        k.icon(mut v, "icon", bx.icons.Want { icon: .DialogWarning, size: 16.0 }, t.warning.text)
+        v.col("words", ui.Box {}) { mut v => k.text(mut v, "text", message, bx.theme.SUBTITLE, t.window_text) }
+        v.row("action", ui.Box { w: .Hug }) { mut v => action(mut v) }
+    }
+}
+
+/// Splits boxes of these widths into lines that are `room` wide, for rows that wrap.
+pub fn lines_of(widths: [f32], gap: f32, room: f32) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let left: f32 = 0.0
+    for i in 0..widths.len() {
+        if out.is_empty() || widths[i] + gap > left {
+            out.push([i])
+            left = room - widths[i]
+        } else {
+            let last = out.len() - 1
+            out[last].push(i)
+            left -= widths[i] + gap
+        }
+    }
+    out
+}

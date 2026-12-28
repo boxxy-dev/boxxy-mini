@@ -1,0 +1,153 @@
+/// `+completions`: completions for four shells, from the same list as everything else.
+namespace bx.cli
+
+fn completions(about: About, shell: str) -> str {
+    let options = launch_options()
+    options.append_move(start_options())
+    match shell {
+        "zsh" => zsh(about.program, options)
+        "fish" => fish(about.program, options)
+        "nushell" => nushell(about.program, options)
+        _ => bash(about.program, options)
+    }
+}
+
+/// The program's name as part of a function's.
+priv fn ident(p: str) -> str { p.replace("-", "_") }
+
+/// All ways to write the options, with spaces between.
+priv fn words(all: [Opt]) -> str {
+    let out: Vec<str> = []
+    for o in all {
+        out.push("--${o.name}")
+        if !o.short.is_empty() { out.push("-${o.short}") }
+    }
+    std.text.join(out, " ")
+}
+
+/// The options with a value of `kind`, as a pattern of `case`.
+priv fn pattern(all: [Opt], kind: Kind) -> str { words([o.clone() for o in all if o.kind == kind]).replace(" ", "|") }
+
+priv fn names() -> str { std.text.join(["+${a.name}" for a in actions()], " ") }
+
+priv fn bash(p: str, options: [Opt]) -> str {
+    let f = ident(p)
+    let cases = ""
+    for a in actions() {
+        let what = [c.clone() for c in a.choices]
+        if a.name == HELP { for o in actions() { what.push("+${o.name}") } }
+        if a.name == NEW_WINDOW || a.name == NEW_TAB { continue }
+        if !a.options.is_empty() { what.push(words(a.options)) }
+        what.push("--help")
+        cases.push("        +${a.name}) COMPREPLY=($$(compgen -W \"${std.text.join(what, " ")}\" -- \"$$cur\")); return ;;\n")
+    }
+    "# Completions of $p for Bash. Put them into ~/.local/share/bash-completion/completions/$p
+_$f() {
+    local cur=\"$${COMP_WORDS[COMP_CWORD]}\" prev=\"$${COMP_WORDS[COMP_CWORD-1]}\" i
+    COMPREPLY=()
+    for ((i = 1; i < COMP_CWORD; i++)); do
+        case \"$${COMP_WORDS[i]}\" in
+            ${pattern(options, .Command)}|--)
+                if ((i + 1 == COMP_CWORD)); then COMPREPLY=($$(compgen -c -- \"$$cur\")); else compopt -o default; fi
+                return ;;
+        esac
+    done
+    case \"$$prev\" in
+        ${pattern(options, .Folder)}) compopt -o filenames; mapfile -t COMPREPLY < <(compgen -d -- \"$$cur\"); return ;;
+        ${pattern(options, .Text)}) return ;;
+    esac
+    case \"$${COMP_WORDS[1]}\" in
+$cases    esac
+    case \"$$cur\" in
+        +*) COMPREPLY=($$(compgen -W \"${names()}\" -- \"$$cur\")) ;;
+        -*) COMPREPLY=($$(compgen -W \"${words(options)}\" -- \"$$cur\")) ;;
+        *) compopt -o filenames; mapfile -t COMPREPLY < <(compgen -d -- \"$$cur\") ;;
+    esac
+}
+complete -F _$f $p
+"
+}
+
+/// Escapes for a text in single quotes.
+priv fn quoted(text: str) -> str { text.replace("'", "'\\''") }
+
+/// And for `_arguments`, where brackets and colons mean something.
+priv fn zsh_text(text: str) -> str { quoted(text).replace("[", "\\[").replace("]", "\\]").replace(":", "\\:") }
+
+priv fn zsh_option(o: Opt) -> str {
+    let text = zsh_text(o.help)
+    if o.kind == .Command { return "'(-)-${o.short}[$text]:*::${o.value}:_normal' '(-)--${o.name}[$text]:*::${o.value}:_normal'" }
+    let value = match o.kind { .Folder => ":${o.value}:_files -/", .Text => ":${o.value}:", _ => "" }
+    if o.short.is_empty() { return "'--${o.name}[$text]$value'" }
+    "'(-${o.short} --${o.name})'{-${o.short},--${o.name}}'[$text]$value'"
+}
+
+priv fn zsh(p: str, options: [Opt]) -> str {
+    let f = ident(p)
+    let list = ""
+    let cases = ""
+    for a in actions() {
+        list.push("        '+${a.name}:${quoted(a.help)}'\n")
+        if a.name == NEW_WINDOW || a.name == NEW_TAB { continue }
+        let parts = [zsh_option(o) for o in a.options]
+        parts.push("'(- *)'{-h,--help}'[Show help]'")
+        if !a.choices.is_empty() { parts.push("'1:${a.value}:(${std.text.join(a.choices, " ")})'") }
+        if a.name == HELP { parts.push("'1:${a.value}:(${names()})'") }
+        cases.push("        +${a.name}) shift words; ((CURRENT--)); _arguments -S ${std.text.join(parts, " ")}; return ;;\n")
+    }
+    let all = std.text.join(["        ${zsh_option(o)}" for o in options], " \\\n")
+    "#compdef $p
+# Completions of $p for Zsh. Put them into a folder of your $$fpath, as _$p
+
+_${f}_first() {
+    local -a actions=(
+$list    )
+    if [[ $$PREFIX == +* ]]; then _describe action actions; else _alternative 'folders:folder:_files -/' \"actions:action:(($${(j: :)$${(q)actions}}))\"; fi
+}
+
+_$f() {
+    case $$words[2] in
+$cases    esac
+    _arguments -S \\
+$all \\
+        '1: :_${f}_first'
+}
+
+if [[ $$funcstack[1] == _$p ]]; then _$f \"$$@\"; else compdef _$f $p; fi
+"
+}
+
+priv fn fish(p: str, options: [Opt]) -> str {
+    let out = "# Completions of $p for Fish. Put them into ~/.config/fish/completions/$p.fish\ncomplete -c $p -f\ncomplete -c $p -n 'not string match -q -- \"+*\" (commandline -opc)[2]' -a '(__fish_complete_directories)'\n"
+    for a in actions() { out.push("complete -c $p -n '__fish_is_first_arg' -a '+${a.name}' -d '${quoted(a.help)}'\n") }
+    for a in actions() {
+        let here = "-n 'contains -- +${a.name} (commandline -opc)[2]'"
+        for o in a.options { out.push("complete -c $p $here -l ${o.name} -d '${quoted(o.help)}'\n") }
+        if !a.choices.is_empty() { out.push("complete -c $p $here -a '${std.text.join(a.choices, " ")}'\n") }
+        if a.name == HELP { out.push("complete -c $p $here -a '${names()}'\n") }
+    }
+    for o in options {
+        let short = if o.short.is_empty() { "" } else { " -s ${o.short}" }
+        let value = match o.kind { .Flag => "", .Text => " -x", .Folder => " -x -a '(__fish_complete_directories)'", .Command => " -x -a '(__fish_complete_subcommand)'" }
+        out.push("complete -c $p -n 'not string match -q -- \"+*\" (commandline -opc)[2]'$short -l ${o.name}$value -d '${quoted(o.help)}'\n")
+    }
+    out
+}
+
+priv fn nushell(p: str, options: [Opt]) -> str {
+    let out = "# Completions of $p for Nushell. Save them and add `source` with their path to your config.nu\ndef \"nu-complete $p actions\" [] {\n    [\n"
+    for a in actions() { out.push("        { value: \"+${a.name}\", description: \"${a.help}\" }\n") }
+    out.push("    ]\n}\n\nexport extern \"$p\" [\n    action?: string@\"nu-complete $p actions\"  # An action, or the folder to start in\n")
+    for o in options {
+        let short = if o.short.is_empty() { "" } else { " (-${o.short})" }
+        let value = match o.kind { .Flag => "", .Folder => ": directory", _ => ": string" }
+        out.push("    --${o.name}$short$value  # ${o.help}\n")
+    }
+    let known = [o.name.clone() for o in options]
+    for a in actions() { for o in a.options { if !known.any({ k => k == o.name }) {
+        known.push(o.name.clone())
+        out.push("    --${o.name}  # ${o.help}\n")
+    } } }
+    out.push("    ...rest: any\n]\n")
+    out
+}

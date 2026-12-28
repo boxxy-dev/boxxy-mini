@@ -1,0 +1,81 @@
+namespace bx.vi
+
+priv fn started() -> Keys {
+    let k = Keys {}
+    k.start()
+    k
+}
+
+/// Presses the letters of `text` one after the other. What the last one does.
+priv fn type_all(mut k: Keys, text: str) -> Option<Action> {
+    let out: Option<Action> = .None
+    for c in text.chars() { out = k.press(.Char(c)) }
+    out
+}
+
+test "a count goes before a movement, and 0 alone is one itself" {
+    let k = started()
+    assert type_all(mut k, "12") is .None && k.label() == "VI NORMAL · 12"
+    assert type_all(mut k, "j") == .Some(.Move { motion: .Down, count: 12 }) && k.label() == "VI NORMAL"
+    assert type_all(mut k, "0") == .Some(.Move { motion: .First, count: 1 })
+    assert type_all(mut k, "10l") == .Some(.Move { motion: .Right, count: 10 })
+    assert type_all(mut k, "99999k") == .Some(.Move { motion: .Up, count: 9999 })
+}
+
+test "Escape takes back the typed keys, then the marking, then ends Vi mode" {
+    let k = started()
+    assert type_all(mut k, "v") == .Some(.Mark(.Letters)) && k.label() == "VI VISUAL"
+    assert type_all(mut k, "g") is .None && k.label() == "VI VISUAL · g"
+    assert k.press(.Escape) is .None && k.label() == "VI VISUAL"
+    assert k.press(.Escape) == .Some(.Unmark) && k.active && k.marking is .None
+    assert k.press(.Escape) == .Some(.Quit) && !k.active
+    assert type_all(mut k, "j") is .None
+}
+
+test "commands of two keys" {
+    let k = started()
+    assert type_all(mut k, "gg") == .Some(.Top) && type_all(mut k, "5gg") == .Some(.Line(5))
+    assert type_all(mut k, "G") == .Some(.Bottom) && type_all(mut k, "7G") == .Some(.Line(7))
+    assert type_all(mut k, "zz") == .Some(.Align(.Center)) && type_all(mut k, "zt") == .Some(.Align(.Top))
+    assert type_all(mut k, "[[") == .Some(.Prompt { forward: false, count: 1 })
+    assert type_all(mut k, "3]]") == .Some(.Prompt { forward: true, count: 3 })
+    assert type_all(mut k, "gx") == .Some(.Open) && type_all(mut k, "gq") is .None && k.label() == "VI NORMAL"
+}
+
+test "looking for a letter can be repeated both ways" {
+    let k = started()
+    assert type_all(mut k, ";") is .None && type_all(mut k, "2f") is .None && k.takes_letter()
+    assert type_all(mut k, "a") == .Some(.Find { sign: 'a', forward: true, till: false, count: 2 })
+    assert type_all(mut k, ";") == .Some(.Find { sign: 'a', forward: true, till: false, count: 1 })
+    assert type_all(mut k, ",") == .Some(.Find { sign: 'a', forward: false, till: false, count: 1 })
+    assert type_all(mut k, "T ") == .Some(.Find { sign: ' ', forward: false, till: true, count: 1 })
+}
+
+test "copying ends Vi mode" {
+    let k = started()
+    assert k.press(.Char('v'), true) == .Some(.Mark(.Block)) && k.label() == "VI BLOCK"
+    assert type_all(mut k, "V") == .Some(.Mark(.Lines)) && k.label() == "VI LINE"
+    assert type_all(mut k, "o") == .Some(.Swap)
+    assert type_all(mut k, "y") == .Some(.Yank) && !k.active
+    k.start()
+    assert type_all(mut k, "y") is .None && type_all(mut k, "y") == .Some(.YankLine) && !k.active
+}
+
+test "Ctrl scrolls, and Alt and Super do nothing" {
+    let k = started()
+    assert k.press(.Char('d'), true) == .Some(.Page { times: -1, half: true })
+    assert k.press(.Char('B'), true) == .Some(.Page { times: 1, half: false })
+    let _ = type_all(mut k, "3")
+    assert k.press(.Char('e'), true) == .Some(.Scroll(-3)) && k.label() == "VI NORMAL"
+    assert k.press(.Char('j'), false, true) is .None
+    assert k.press(.Char('c'), true) == .Some(.Quit)
+}
+
+test "n goes on in the way of the last search" {
+    let k = started()
+    assert type_all(mut k, "n") == .Some(.Again { forward: true })
+    assert type_all(mut k, "?") == .Some(.Search { forward: false })
+    assert type_all(mut k, "n") == .Some(.Again { forward: false }) && type_all(mut k, "N") == .Some(.Again { forward: true })
+    assert type_all(mut k, "n") == .Some(.Again { forward: false })
+    assert type_all(mut k, "*") == .Some(.Word { forward: true }) && type_all(mut k, "n") == .Some(.Again { forward: true })
+}

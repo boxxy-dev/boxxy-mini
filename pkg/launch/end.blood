@@ -1,0 +1,103 @@
+/// Ends a shell with everything it started.
+namespace bx.launch
+
+priv const SIGHUP: i32 = 1
+priv const SIGKILL: i32 = 9
+priv const SIGTERM: i32 = 15
+priv const SIGCONT: i32 = 18
+/// First the signal for a closed terminal, on which editors save their work, then the usual
+/// request to end, and then no choice. In milliseconds since the start.
+priv const TERM_AFTER: u64 = 1000
+priv const KILL_AFTER: u64 = 2000
+priv const GIVE_UP_AFTER: u64 = 3000
+priv const LONGEST_NAP: u64 = 50
+priv const MOST_DRAINED: u64 = 1_048_576
+
+/// How far the ending of one process has come.
+@derive(Copy)
+priv struct Told { id: bx.procs.Id, stage: u8, is_foreign: bool }
+
+/// A shell that is being ended. `Shells.step` drives it, so that nobody has to wait.
+pub struct Ending { priv shell: Shell, priv begun: u64, priv told: Vec<Told> }
+
+priv fn begin(move s: Shell) -> Ending needs { std.sys.Clock } { Ending { shell: move s, begun: std.sys.Clock.now(), told: [] } }
+
+/// The shell is only waited for at the very end. Until then its number can't go to another
+/// process, and neither can that of its session.
+priv fn step_here(mut e: Ending) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let waited = (std.sys.Clock.now() - e.begun) / 1_000_000
+    let stage: u8 = if waited >= KILL_AFTER { 3 } else if waited >= TERM_AFTER { 2 } else { 1 }
+    let left = bx.procs.family(bx.procs.all(), e.shell.id, [t.id for t in e.told])
+    let is_waiting = false
+    for p in left { if tell(mut e.told, p.id, stage) { is_waiting = true } }
+    !is_waiting || waited >= GIVE_UP_AFTER
+}
+
+priv fn finish_here(move e: Ending) -> i32 needs { std.os.Libc, pty.PtySys } {
+    let Ending { shell, .. } = move e
+    let Shell { pty: p, .. } = move shell
+    // Closing the terminal also reaches programs of other users, such as those under `sudo`.
+    match p.kill_and_close() {
+        .Exited(code) => code.to_i32()
+        .Signaled(signal) => 128 + signal.to_i32()
+        .Unknown => -1
+    }
+}
+
+priv fn end_here(move s: Shell) -> i32 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, pty.PtySys } {
+    let e = begin(move s)
+    let nap: u64 = 1
+    while !step_here(mut e) {
+        rest(mut e.shell, nap)
+        nap = std.num.min(nap * 2, LONGEST_NAP)
+    }
+    finish_here(move e)
+}
+
+/// Sends the signal of `stage` once. Returns false for a process that we may not end.
+priv fn tell(mut told: Vec<Told>, id: bx.procs.Id, stage: u8) -> bool needs { std.sys.Fs, std.sys.Process } {
+    for t in mut told {
+        if t.id != id { continue }
+        if t.stage < stage && !t.is_foreign {
+            t.stage = stage
+            t.is_foreign = !send(id, stage)
+        }
+        return !t.is_foreign
+    }
+    let is_foreign = !send(id, stage)
+    told.push(Told { id, stage, is_foreign })
+    !is_foreign
+}
+
+priv fn send(id: bx.procs.Id, stage: u8) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !bx.procs.is_running(id) { return true }
+    let signal = if stage == 1 { SIGHUP } else if stage == 2 { SIGTERM } else { SIGKILL }
+    try { std.sys.Process.kill(id.pid.to_u64(), signal)? } catch { std.os.Errno { code } => return code != std.os.EPERM }
+    // A stopped process reacts only once it goes on.
+    let _ = try std.sys.Process.kill(id.pid.to_u64(), SIGCONT)
+    true
+}
+
+/// Waits, and throws output away meanwhile, because programs can't end while they wait for
+/// someone to read it.
+priv fn rest(mut s: Shell, ms: u64) needs { std.sys.Clock, std.os.Libc, pty.PtySys } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    let junk = std.bytes.Bytes.new()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { return }
+        let left = std.time.nanos(until - now)
+        junk.clear()
+        let got = (try s.pty.read_within(mut junk, left)).ok() ?? 1
+        if got == 0 {
+            std.sys.Clock.sleep(left)
+            return
+        }
+    }
+}
+
+/// Throws away what is there, without waiting for more.
+priv fn drain(mut s: Shell) needs { std.os.Libc, pty.PtySys } {
+    let junk = std.bytes.Bytes.new()
+    while junk.len() < MOST_DRAINED { if (try s.read(mut junk)).ok() != .Some(.Some) { break } }
+}

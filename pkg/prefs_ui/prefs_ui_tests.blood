@@ -1,0 +1,377 @@
+namespace bx.prefs_ui
+
+priv struct Rig { w: ui.Scene<Event>, p: Prefs, shell: ui.FakeShell = ui.FakeShell {}, now: u64 = 0 }
+
+priv fn root() -> ui.Id { ui.key("root") }
+
+priv fn draw(p: Prefs, mut v: ui.View<Event>) {
+    let k = bx.kit.Kit { tokens: bx.theme.boxxy_dark().tokens() }
+    v.stack("root", ui.Box { h: .Fill }) { mut v => p.draw_over(k, mut v) }
+}
+
+priv fn hear(mut p: Prefs, move e: Event, move cmds: ui.Cmds<Event>) -> ui.Cmds<Event> {
+    let before = p.over(root())
+    let _ = p.update(move e, mut cmds)
+    // As the window does it.
+    if p.over(root()) is .Some(id) && before != .Some(id) { cmds.focus(id) }
+    cmds
+}
+
+priv fn product() -> Product { Product { name: "Boxxy Test", short_name: "Boxxy", version: "1.0", channel: "test", website: "https://example.com" } }
+
+priv fn theme(id: str, name: str, dark: bool) -> bx.theme.Theme {
+    bx.theme.Theme { id: id.clone(), name: name.clone(), dark, version: .Some("1.2.0"), author: "me", ..if dark { bx.theme.boxxy_dark() } else { bx.theme.boxxy_light() } }
+}
+
+priv fn some() -> Prefs {
+    let p = Prefs.new(product(), bx.settings.Settings {}, bx.keys.keymap(bx.keys.actions(), []))
+    p.set_themes([theme("cotton-candy", "Cotton Candy", false), theme("night", "Night", true)], true)
+    p
+}
+
+priv fn Rig.new(page: str) -> Rig {
+    let r = Rig { w: ui.Scene.open<Event>(8192, 1200.0, 900.0), p: some() }
+    r.p.show(page)
+    r.wait()
+    r
+}
+
+priv fn Rig.step(mut r: Rig) {
+    r.w.invalidate()
+    let _ = r.w.step_with(r.p, mut r.shell, ui.OutlineText {}, draw)
+}
+
+priv fn Rig.send(mut r: Rig, ev: ui.Input) {
+    r.w.input_with(mut r.p, ev, draw, hear)
+    r.step()
+}
+
+priv fn Rig.tell(mut r: Rig, move e: Event) {
+    let cmds = ui.Cmds.new<Event>()
+    let _ = r.p.update(move e, mut cmds)
+}
+
+/// Lets half a second pass, so that whatever opens comes to rest.
+priv fn Rig.wait(mut r: Rig) {
+    for _ in 0..30 {
+        r.now += 16_666_667
+        r.send(.Tick { now_ns: r.now })
+    }
+}
+
+priv fn Rig.asks(mut r: Rig) -> Vec<Ask> { std.mem.replace(mut r.p.asks, []) }
+
+priv fn Rig.keys(r: Rig, a: bx.keys.Action) -> Vec<str> { [c.text() for c in r.p.keymap.chords_for(a)] }
+
+/// Presses keys in the recorder.
+priv fn Rig.press(mut r: Rig, keys: str) {
+    if (try bx.keys.parse(keys)).ok() is .Some(c) && bx.kit.chord_of(c) is .Some(k) { r.tell(.Press { key: k.0, mods: k.1 }) }
+}
+
+priv fn Rig.record(mut r: Rig, what: RecorderEvent) { r.tell(.Recorder { what, back: ui.Id.none() }) }
+
+priv fn Rig.says(r: Rig, words: str) -> bool {
+    let .Some(rec) = r.p.recorder else { return false }
+    if rec.refused is .Some(c) { return (c.refusal() ?? "").contains(words) }
+    r.p.warnings(rec).any({ w => w.contains(words) })
+}
+
+test "what gets the keyboard is really there" {
+    let r = Rig.new("")
+    assert r.w.rect_of(search_field(root())) is .Some(_)
+    r.tell(.Show(.Shortcuts))
+    r.tell(.Record(.Some(.Copy)))
+    r.wait()
+    assert r.w.rect_of(r.p.capture_id(root())) is .Some(_) && r.p.over(root()) == .Some(r.p.capture_id(root()))
+    r.tell(.Record(.None))
+    r.tell(.OpenFonts)
+    r.wait()
+    assert r.w.rect_of(fonts_field(root())) is .Some(_)
+}
+
+test "it opens at a page, and every page can be drawn" {
+    for page in PAGES {
+        let r = Rig.new(page.id())
+        assert r.p.page == page && !r.p.groups().is_empty()
+    }
+    let r = Rig.new("nowhere")
+    assert r.p.page == .Terminal
+}
+
+test "a switch works at once and asks to be saved" {
+    let r = Rig.new("")
+    r.tell(.Flip(.DimPanes))
+    assert !r.p.settings.dim_inactive_panes && r.asks() == [.Apply { done: true }]
+    // What is behind the window can only be blurred where it shows.
+    r.tell(.Flip(.Glass))
+    assert r.p.settings.frosted_glass && r.p.settings.opacity == 0.8
+    r.tell(.Flip(.Glass))
+    assert r.p.settings.opacity == 1.0
+}
+
+test "numbers stay in their range" {
+    let r = Rig.new("")
+    for _ in 0..40 { r.tell(.Step { what: .Padding, up: true }) }
+    assert r.p.settings.padding == 60
+    for _ in 0..7 { r.tell(.Step { what: .LineSpacing, up: true }) }
+    assert r.p.settings.cell_height_scale == 1.7
+    for _ in 0..9 { r.tell(.Step { what: .LineSpacing, up: false }) }
+    assert r.p.settings.cell_height_scale == 1.0
+    for _ in 0..50 { r.tell(.Step { what: .PreviewWidth, up: false }) }
+    assert r.p.settings.preview_max_width == 90
+}
+
+test "the tint is saved when the thumb is let go, or the dialog closes" {
+    let r = Rig.new("")
+    r.tell(.Opacity(bx.kit.Slid { value: 55.0, done: false }))
+    assert r.p.settings.opacity == 0.55 && r.asks() == [.Apply { done: false }]
+    r.tell(.Close)
+    assert r.asks() == [.Apply { done: true }] && r.p.over(root()) is .None
+}
+
+test "a new background image shows through and takes the place of the old one" {
+    let r = Rig.new("")
+    r.p.set_image("/a.png")
+    assert r.p.settings.opacity == 0.8 && r.asks() == [.Apply { done: true }]
+    r.p.set_image("/b.png")
+    assert r.asks() == [.ForgetImage("/a.png"), .Apply { done: true }]
+    r.tell(.ClearImage)
+    assert r.p.settings.background_image_path is .None && r.p.settings.opacity == 1.0
+    assert r.asks() == [.ForgetImage("/b.png"), .Apply { done: true }]
+}
+
+test "the search finds rows by all words and leaves out pages without any" {
+    let p = some()
+    p.show()
+    p.set_search("BLUR gnome")
+    assert p.hits == [.Terminal] && p.groups().len() == 1 && p.groups()[0].rows.len() == 1
+    // The title of the page counts for its rows.
+    p.set_search("shortcuts new tab")
+    assert p.hits == [.Shortcuts] && p.page == .Shortcuts
+    p.set_search("tactile")
+    assert p.hits.contains(.Themes) && p.page == .Themes
+    p.set_search("zzz")
+    assert p.hits.is_empty() && p.page == .Themes
+    p.set_search("")
+    assert p.hits.len() == 6
+}
+
+test "nothing speaks of what this program can't do" {
+    let p = some()
+    for page in PAGES {
+        for g in p.contents(page) { for row in g.rows {
+            let text = std.text.lower("${g.title} ${g.detail} ${row.title} ${row.detail} ${row.words}")
+            for word in ["agent", "shader"] { assert !text.contains(word) || row.kind is .Shortcut(_) }
+        } }
+    }
+}
+
+test "a pattern that isn't one is not used, and goes away with the keyboard" {
+    let r = Rig.new("advanced")
+    let before = r.p.settings.custom_regex.clone()
+    r.tell(.Regex(.Focus(true)))
+    r.p.regex.text.set("(unclosed")
+    r.p.take_regex()
+    assert r.p.bad_regex && r.p.settings.custom_regex == before && r.asks().is_empty()
+    r.tell(.Regex(.Focus(false)))
+    assert !r.p.bad_regex && r.p.regex.text.value == before
+    r.tell(.Regex(.Focus(true)))
+    r.p.regex.text.set("/[a-z]+")
+    r.p.take_regex()
+    r.tell(.Regex(.Focus(false)))
+    assert r.p.settings.custom_regex == "/[a-z]+" && r.asks() == [.Apply { done: false }, .Apply { done: true }]
+    r.tell(.ResetRegex)
+    assert r.p.regex.text.value == bx.settings.PATH_REGEX
+}
+
+test "choosing a theme stops following the desktop" {
+    let r = Rig.new("themes")
+    r.tell(.Flip(.FollowSystem))
+    assert r.p.uses("boxxy-dark") && r.p.uses("boxxy-light")
+    r.tell(.Theme("night"))
+    assert !r.p.settings.follow_system_scheme && r.p.uses("night") && !r.p.uses("boxxy-dark")
+}
+
+test "a theme is removed only after a yes, and one in use falls back" {
+    let r = Rig.new("themes")
+    r.tell(.Theme("cotton-candy"))
+    r.tell(.AskTheme("cotton-candy"))
+    r.tell(.Answer(false))
+    assert r.asks() == [.Apply { done: true }] && r.p.themes.len() == 2
+    r.tell(.AskTheme("cotton-candy"))
+    r.tell(.Answer(true))
+    assert r.asks() == [.Apply { done: true }, .RemoveTheme("cotton-candy")]
+    assert r.p.settings.app_theme_id == "boxxy-light" && r.p.themes.len() == 1
+    r.tell(.AskTheme("night"))
+    r.tell(.Answer(true))
+    assert r.asks() == [.RemoveTheme("night")] && r.p.settings.app_theme_id == "boxxy-light"
+}
+
+test "an accent color can be chosen, mixed and dropped" {
+    let r = Rig.new("themes")
+    let blue = bx.theme.Rgb.from_u32(0x3584e4)
+    r.tell(.SetAccent(.Some(blue)))
+    assert r.p.settings.custom_accent_color == .Some(blue.hex()) && r.p.accent.color.rgb() == blue
+    r.tell(.Accent(.Toggle(ui.Id.none())))
+    r.tell(.Accent(.Hue(10.0)))
+    r.tell(.Accent(.Close))
+    assert r.asks() == [.Apply { done: true }, .Apply { done: false }, .Apply { done: true }]
+    r.tell(.SetAccent(.None))
+    assert r.p.settings.custom_accent_color is .None
+}
+
+test "resetting everything closes the dialog first" {
+    let r = Rig.new("advanced")
+    r.tell(.AskEverything)
+    r.wait()
+    assert r.p.over(root()) == .Some(ui.Id.none())
+    r.tell(.Answer(true))
+    assert !r.p.open && r.asks() == [.ResetEverything]
+}
+
+test "changes from elsewhere arrive, but not in a field that the user is in" {
+    let r = Rig.new("advanced")
+    r.tell(.Command(.Focus(true)))
+    r.p.set_settings(bx.settings.Settings { custom_command: "fish", padding: 4 })
+    assert r.p.settings.padding == 4 && r.p.command.text.value == ""
+    r.tell(.Command(.Focus(false)))
+    let q = Rig.new("advanced")
+    q.p.set_settings(bx.settings.Settings { custom_command: "fish" })
+    assert q.p.command.text.value == "fish"
+}
+
+test "a shortcut can be replaced, added, removed and reset" {
+    let r = Rig.new("shortcuts")
+    r.tell(.Record(.Some(.NewTab)))
+    r.press("Ctrl+Shift+N")
+    assert r.says("Already used by “New Window”")
+    r.record(.Save)
+    assert r.p.recorder is .None && r.asks() == [.Keys]
+    assert r.keys(.NewTab) == ["Ctrl+Shift+N"] && r.keys(.NewWindow).is_empty()
+
+    r.tell(.Record(.Some(.NewTab)))
+    r.press("F6")
+    r.record(.Add)
+    assert r.keys(.NewTab) == ["Ctrl+Shift+N", "F6"]
+
+    r.tell(.Record(.Some(.NewTab)))
+    r.record(.Remove(r.p.keymap.chords_for(.NewTab)[0]))
+    assert r.keys(.NewTab) == ["F6"] && r.p.recorder is .Some(_)
+    r.record(.Reset)
+    assert r.keys(.NewTab) == ["Ctrl+Shift+T"]
+
+    // Backspace first clears what was pressed, then disables the shortcut.
+    r.tell(.Record(.Some(.NewTab)))
+    r.press("Ctrl+Y")
+    r.press("Backspace")
+    assert r.p.recorder is .Some(rec) && rec.pending is .None
+    assert r.keys(.NewTab) == ["Ctrl+Shift+T"]
+    r.press("Backspace")
+    assert r.keys(.NewTab).is_empty() && r.p.recorder is .None
+
+    r.tell(.AskKeys)
+    assert r.keys(.NewTab).is_empty()
+    r.tell(.Answer(true))
+    assert r.keys(.NewWindow) == ["Ctrl+Shift+N"] && r.keys(.NewTab) == ["Ctrl+Shift+T"]
+}
+
+test "the recorder explains keys that it can't take, and what others cost" {
+    let r = Rig.new("shortcuts")
+    r.tell(.Record(.Some(.Copy)))
+    r.tell(.Typed)
+    assert r.p.recorder is .Some(rec) && rec.pending is .None && r.says("needed for typing")
+    r.press("Shift+PageUp")
+    assert r.says("scroll and select")
+    r.press("Super+C")
+    assert r.says("Your desktop usually keeps these keys")
+    r.press("Ctrl+C")
+    assert r.says("SIGINT")
+    r.record(.ToggleSmart)
+    assert !r.says("SIGINT")
+    r.press("Enter")
+    assert r.keys(.Copy) == ["performable:Ctrl+C"]
+    r.tell(.Record(.Some(.SwapUp)))
+    r.press("Escape")
+    assert r.p.recorder is .None && r.p.open
+}
+
+test "the recorder hears the keyboard, and Escape only leaves it" {
+    let r = Rig.new("shortcuts")
+    let cmds = ui.Cmds.new<Event>()
+    let _ = r.p.update(.Record(.Some(.NewTab)), mut cmds)
+    r.wait()
+    let c = r.w.rect_of(r.p.capture_id(root())) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    r.send(.Move { x: c.x + 20.0, y: c.y + 20.0 })
+    r.send(.Down { x: c.x + 20.0, y: c.y + 20.0 })
+    r.send(.Up { x: c.x + 20.0, y: c.y + 20.0 })
+    r.send(.Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true, shift: true } })
+    assert r.p.recorder is .Some(rec) && rec.pending is .Some(p) && p.text() == "Ctrl+Shift+K"
+    r.send(.Key { key: .Escape, mods: ui.Mods {} })
+    assert r.p.recorder is .None && r.p.open
+}
+
+test "the filter finds shortcuts by name and keys" {
+    let r = Rig.new("shortcuts")
+    r.p.filter.text.set("ctrl+shift+n")
+    let found = r.p.groups()
+    assert found.len() == 1 && found[0].rows.len() == 1 && found[0].rows[0].title == "New Window"
+    // It stays while a shortcut is set, and goes with the page.
+    r.tell(.Record(.Some(.NewWindow)))
+    r.tell(.Record(.None))
+    assert r.p.groups().len() == 1
+    r.p.filter.text.set("zzz")
+    assert r.p.groups().is_empty()
+    r.tell(.Show(.About))
+    r.tell(.Show(.Shortcuts))
+    assert r.p.groups().len() == 5
+    // The search of the dialog works alone.
+    r.p.set_search("vi mode")
+    assert r.p.groups().len() == 1
+}
+
+priv fn family(name: str, monospaced: bool) -> bx.desktop.Family { bx.desktop.Family { name: name.clone(), monospaced } }
+
+test "the font chooser starts at the font in use and changes nothing until Select" {
+    let r = Rig.new("")
+    r.p.settings.font_name = "fira code"
+    r.tell(.OpenFonts)
+    assert r.asks() == [.LoadFonts]
+    r.p.set_families([family("Cantarell", false), family("Fira Code", true), family("Hack", true), family("monospace", true)])
+    assert r.p.chooser.family == "Fira Code" && r.p.chooser.shown.len() == 3
+    r.tell(.Font(.Move(1)))
+    r.tell(.Font(.Move(5)))
+    r.tell(.Font(.Size(99)))
+    assert r.p.settings.font_name == "fira code"
+    r.tell(.Font(.Select))
+    assert r.p.settings.font_name == "Hack" && r.p.settings.font_size == 72 && !r.p.chooser.open
+    // A font that isn't monospaced still shows in the list.
+    r.p.settings.font_name = "Cantarell"
+    r.tell(.OpenFonts)
+    r.p.set_families([family("Cantarell", false), family("Hack", true)])
+    assert !r.p.chooser.monospaced && r.p.chooser.place() == .Some(1)
+    r.tell(.Font(.Cancel))
+    assert r.p.settings.font_name == "Cantarell"
+}
+
+test "an extension adds a page" {
+    let p = some()
+    p.extra = [ExtraPage { id: "plug", title: "Plug-ins", groups: [Group { title: "Sounds", rows: [Row { title: "Beep", kind: .Turn { on: true, event: .Want(.Extra("beep")) } }] }] }]
+    p.show("plug")
+    assert p.page == .Extra(0) && p.hits.len() == 7
+    p.set_search("beep")
+    assert p.hits == [.Extra(0)]
+}
+
+test "the store can be opened from every page, and the checks for updates be switched off" {
+    let store = dialog_id(root()).child("parts").child("sidebar").child("store").child("open")
+    for page in PAGES {
+        let r = Rig.new(page.id())
+        assert r.w.rect_of(store) is .Some(_)
+    }
+    let r = Rig.new("about")
+    r.tell(.Want(.BrowseStore))
+    r.tell(.Want(.CheckAssets))
+    assert r.asks() == [.BrowseStore, .CheckAssets]
+    r.tell(.Flip(.AssetChecks))
+    assert !r.p.settings.enable_asset_update_checks && r.asks() == [.Apply { done: true }]
+}

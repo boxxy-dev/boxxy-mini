@@ -1,0 +1,752 @@
+/// The app window: what it shows, what the user does in it, and what it asks of the app.
+namespace bx.shell
+
+/// The terminal in a pane.
+struct Live {
+    /// That of its pane.
+    id: u64
+    pane: bx.pane.Pane
+    /// Where its shell starts.
+    folder: Option<str> = .None
+    /// What runs in it.
+    runs: Program = Program {}
+    /// The program in the foreground.
+    program: Option<str> = .None
+    full_screen: bool = false
+    /// When to look for that program again. None while nothing happens in the terminal.
+    look_at: Option<u64> = .None
+    looked: u64 = 0
+    /// Its shell was started, or could not be.
+    started: bool = false
+}
+
+/// What runs in a new terminal instead of the user's shell.
+@derive(std.Eq, std.Show)
+pub struct Program {
+    /// A program with its arguments, or one line for the shell. Empty for the shell itself.
+    pub command: Vec<str> = []
+    /// Keep the pane with its output after everything in it ended.
+    pub hold: bool = false
+}
+
+pub struct Sidebar {
+    pub open: bool = false
+    pub width: f32 = 400.0
+    /// The id of the page that shows.
+    pub page: str = ""
+    /// When enough of it has slid in for its page to get the keyboard.
+    ready_at: u64 = 0
+}
+
+/// Blood gives the keyboard to nothing that is out of sight, as pages are when the sidebar starts to slide.
+const SLIDES_IN: u64 = 200_000_000
+
+/// The sidebar's edge in the user's hand: where the pointer started, and the width then.
+@derive(Copy)
+struct Resize { from: f32, width: f32 }
+
+/// The menu of a tab.
+struct TabMenu {
+    id: u64
+    title: bx.kit.Input
+    color: bx.kit.ColorPicker
+    picking: bool = false
+}
+
+/// What the pointer is over, as far as its shape depends on it.
+@derive(Copy, std.Eq)
+enum Over { Pane(u64), Edge, Handle, Line(bool), Other }
+
+/// What got the keyboard last.
+@derive(Copy, std.Eq)
+enum Told {
+    Nothing
+    Terminal(u64)
+    Search(u64)
+    Popup
+    /// The tab overview, and the field of its search.
+    Overview
+    TabSearch
+    /// A popup or dialog of the extension, and what in it gets the keyboard first.
+    Over(ui.Id)
+    /// A page wants the keyboard, but still slides in. Until then nothing has it.
+    Coming
+    /// What has the keyboard in a page of the sidebar.
+    Page(ui.Id)
+}
+
+/// Things for the app to do, because they need the window, files or other programs.
+@derive(std.Eq, std.Show)
+pub enum Ask {
+    /// The title bar was pressed.
+    Move
+    Minimize
+    Maximize
+    Open(bx.pane.Target)
+    /// Make the text of terminals larger or smaller, or as large as usual.
+    Zoom(Option<i32>)
+    /// Save `settings.hide_headerbar` and the width of the sidebar.
+    Save
+    /// Close the window. Nobody has to be asked anymore.
+    Close
+    /// Open another window, whose shell starts in this folder.
+    NewWindow(Option<str>)
+    /// Let the desktop carry the tab in the user's hand, so that other windows can take it. The answer
+    /// is `Frame.lift`.
+    Drag
+    /// Give this tab a window of its own.
+    MoveOut(u64)
+    /// Tell the user something from a program in a pane, outside of the window.
+    Notify { pane: u64, title: str, text: str }
+    /// What the user decided about a new version.
+    Update(UpdateChoice)
+    /// The user pressed the button of the message with this key, or closed it. Only for messages of others.
+    Answered { key: str, act: bool }
+}
+
+/// Everything about a window that doesn't need one to exist. `E` is what another program adds.
+pub struct Frame<E> {
+    pub kit: bx.kit.Kit
+    pub ext: E
+    pub tabs: Tabs = Tabs.new()
+    pub sidebar: Sidebar = Sidebar {}
+    pub toasts: Toasts = Toasts {}
+    pub asks: Vec<Ask> = []
+    /// Shown in the header bar, so that nobody takes this for the installed program.
+    pub badge: str = ""
+    pub buttons: bx.desktop.Buttons = bx.desktop.Buttons {}
+    /// What the desktop made of the window.
+    chrome: ui.ChromeState = ui.ChromeState {}
+    settings: bx.settings.Settings
+    dark: bool
+    keymap: bx.keys.Keymap
+    /// The user's home folder and the name of this computer, for the names of tabs.
+    home: str
+    host: str
+    live: Vec<Live> = []
+    next_pane: u64 = 1
+    /// Terminals of closed panes, until the window is there to free what they have.
+    gone: Vec<Live> = []
+    width: f32 = 0.0
+    height: f32 = 0.0
+    scale: f32 = 1.0
+    focused: bool = false
+    menu: Option<TabMenu> = .None
+    context: Option<ContextMenu> = .None
+    /// What `work` has to look into before it closes.
+    closing: Option<Scope> = .None
+    question: Question = Question {}
+    update_dialog: UpdateDialog = UpdateDialog {}
+    press: Option<Press> = .None
+    guest: Option<Guest> = .None
+    scroll: f32 = 0.0
+    overview: Overview = Overview {}
+    resize: Option<Resize> = .None
+    grip: Option<Grip> = .None
+    /// The pane whose handle shows.
+    lane: Option<u64> = .None
+    carry: Option<Carry> = .None
+    over: Over = .Other
+    /// A key that did something here. The terminal must not hear that it was let go.
+    taken: Option<ui.KeyIn> = .None
+    faces: bx.pane.Faces = bx.pane.Faces {}
+    wallpaper: bx.pane.Wallpaper = bx.pane.Wallpaper.none()
+    seed: u64
+    /// What the extension last said about the keyboard, see `listen`.
+    ext_over: Option<ui.Id> = .None
+    ext_page: Option<ui.Id> = .None
+    now: u64 = 0
+    told: Told = .Nothing
+    news: News = News {}
+}
+
+pub struct Start {
+    pub settings: bx.settings.Settings
+    pub dark: bool = true
+    pub keymap: bx.keys.Keymap
+    pub home: str = ""
+    pub host: str = ""
+    /// The id of the first pane. Tabs move between windows, so each window needs a range of its own.
+    pub first_pane: u64 = 1
+    /// Any number. The random colors of new tabs follow from it.
+    pub seed: u64 = 0
+}
+
+pub enum Event<M> {
+    Pane { id: u64, event: bx.pane.Event }
+    Tab { id: u64, input: ui.InputEvent }
+    NewTab
+    CloseTab(u64)
+    /// Wheel over the tabs, in points.
+    Scroll(f32)
+    /// The empty part of the title bar was pressed, once or twice.
+    Grab { clicks: u32 }
+    Minimize
+    Maximize
+    Close
+    Sidebar
+    Page(str)
+    Edge(ui.InputEvent)
+    /// The line between panes with this id, and the handle of a pane.
+    Line { id: u64, input: ui.InputEvent }
+    Handle(ui.InputEvent)
+    Menu(MenuEvent)
+    Context(ContextEvent)
+    Overview(OverviewEvent)
+    /// Whether to end what still runs.
+    Answer(bool)
+    /// A button of the dialog about a new version.
+    Update(UpdateChoice)
+    /// A shortcut that was pressed outside of the terminal.
+    Run(bx.keys.Action)
+    /// About the message that shows.
+    Toast(bx.kit.ToastEvent)
+    Window(ui.WindowInfo)
+    Wake
+    Ext(M)
+}
+
+pub enum MenuEvent {
+    Close
+    CloseTab
+    CloseOthers
+    MoveOut
+    Title(bx.kit.FieldEvent)
+    /// Enter in the field.
+    Rename
+    ClearTitle
+    Paint(Option<TabColor>)
+    /// Shows or hides the picker for a color of one's own.
+    Custom
+    Pick(bx.kit.ColorEvent)
+}
+
+pub fn Frame.new<E>(move kit: bx.kit.Kit, move ext: E, move s: Start) -> Frame<E> {
+    let sidebar = Sidebar { width: s.settings.sidebar_width.to_f32() }
+    Frame<E> { kit: move kit, ext: move ext, sidebar, settings: s.settings.clone(), dark: s.dark, keymap: move s.keymap, home: s.home.clone(), host: s.host.clone(), next_pane: s.first_pane, seed: s.seed }
+}
+
+/// How round the corners of a window are that floats on the desktop.
+pub const CORNER: u32 = 10
+
+/// How round the corners are now. They are square where the window touches the edge of the screen or
+/// another window, and where nothing could show behind them.
+pub fn Frame.corner<E>(f: Frame<E>) -> f32 {
+    let c = f.chrome
+    if c.own_titlebar && c.transparent && !c.maximized && !c.fullscreen && !c.tiled { CORNER.to_f32() } else { 0.0 }
+}
+
+/// Whether what is behind the window shows through some of it.
+pub fn Frame.is_see_through<E>(f: Frame<E>) -> bool { f.settings.opacity < 1.0 || f.kit.tokens.over_desktop }
+
+priv fn Frame.is_over_desktop<E>(f: Frame<E>) -> bool { f.chrome.blurred && f.kit.tokens.wants_desktop() }
+
+/// Takes over what the desktop made of the window. Returns whether that changed anything.
+pub fn Frame.set_chrome<E>(mut f: Frame<E>, chrome: ui.ChromeState) -> bool {
+    if f.chrome == chrome { return false }
+    f.chrome = chrome
+    f.kit.tokens.over_desktop = f.is_over_desktop()
+    f.arrange()
+    true
+}
+
+pub fn Frame.is_dark<E>(f: Frame<E>) -> bool { f.dark }
+
+pub fn Frame.hides_header<E>(f: Frame<E>) -> bool { f.settings.hide_headerbar }
+
+/// Changes the text of all terminals.
+pub fn Frame.set_font_size<E>(mut f: Frame<E>, size: u16) {
+    f.settings.font_size = size
+    for i in 0..f.live.len() { f.live[i].pane.configure(f.options()) }
+}
+
+/// Changes the colors of all terminals.
+pub fn Frame.set_palette<E>(mut f: Frame<E>, name: str) {
+    f.settings.palette = name.clone()
+    for i in 0..f.live.len() { f.live[i].pane.configure(f.options()) }
+}
+
+/// Changes the shortcuts.
+pub fn Frame.set_keymap<E>(mut f: Frame<E>, keymap: bx.keys.Keymap) { f.keymap = keymap.clone() }
+
+/// Whether another terminal shows than the one that has the keyboard, as after a shell ended. Any
+/// event, such as `Wake`, then moves it.
+pub fn Frame.needs_keys<E: bx.ext.Extension<M>, M>(mut f: Frame<E>, root: ui.Id) -> bool {
+    f.listen(root)
+    f.press is .None && f.carry is .None && f.wants_keys() != f.told
+}
+
+/// Asks the extension whether it wants the keyboard.
+priv fn Frame.listen<E: bx.ext.Extension<M>, M>(mut f: Frame<E>, root: ui.Id) {
+    f.ext_over = f.ext.over(root.child("ext"))
+    f.ext_page = .None
+    if f.sidebar.open && f.page_shown() is .Some(id) { f.ext_page = f.ext.page_keys(id, page_scope(root)) }
+}
+
+/// What the keyboard belongs to.
+priv fn Frame.wants_keys<E>(f: Frame<E>) -> Told {
+    if f.has_own_popup() { return .Popup }
+    if f.ext_over is .Some(id) { return .Over(id) }
+    if f.overview.open { return if f.overview.searching { .TabSearch } else { .Overview } }
+    if f.ext_page is .Some(id) { return if f.now < f.sidebar.ready_at { .Coming } else { .Page(id) } }
+    let .Some(i) = f.shown() else { return .Nothing }
+    if f.live[i].pane.is_typing_search() { .Search(f.live[i].id) } else { .Terminal(f.live[i].id) }
+}
+
+/// Whether something lies over the window that has to be answered first.
+priv fn Frame.has_popup<E>(f: Frame<E>) -> bool { f.has_own_popup() || f.ext_over is .Some(_) }
+
+priv fn Frame.has_own_popup<E>(f: Frame<E>) -> bool { (f.menu is .Some(_)) || (f.context is .Some(_)) || f.question.open || f.update_dialog.open }
+
+/// Whether the terminal that shows knows its size.
+pub fn Frame.is_ready<E>(f: Frame<E>) -> bool { if f.shown() is .Some(i) { f.live[i].pane.is_measured() } else { false } }
+
+/// Whether the window needs buttons of its own.
+fn Frame.draws_buttons<E>(f: Frame<E>) -> bool { f.chrome.own_titlebar && !f.chrome.fullscreen }
+
+fn Frame.options<E>(f: Frame<E>) -> bx.pane.Options { bx.pane.Options { settings: f.settings.clone(), dark: f.dark } }
+
+/// Takes over changed settings, another theme or another size of the desktop's text.
+pub fn Frame.configure<E>(mut f: Frame<E>, settings: bx.settings.Settings, theme: bx.theme.Theme, text_scale: f32) {
+    f.settings = settings.clone()
+    f.dark = theme.dark
+    f.kit.tokens = theme.tokens()
+    f.kit.tokens.over_desktop = f.is_over_desktop()
+    f.kit.zoom = text_scale
+    for i in 0..f.live.len() {
+        f.live[i].pane.configure(f.options())
+        f.live[i].pane.set_zoom(text_scale)
+    }
+    f.arrange()
+}
+
+fn Frame.at<E>(f: Frame<E>, id: u64) -> Option<u64> {
+    for i in 0..f.live.len() { if f.live[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The place in `live` of the terminal that has the keyboard.
+fn Frame.shown<E>(f: Frame<E>) -> Option<u64> { f.at(f.active_pane()?) }
+
+/// Opens a tab at the end and shows it. Without a `folder`, it starts where the current one is.
+pub fn Frame.open_tab<E>(mut f: Frame<E>, folder: Option<str> = .None, runs: Program = Program {}) -> u64 {
+    let from = if folder is .Some(_) { folder } else { f.next_folder() }
+    let color: Option<TabColor> = if f.settings.colored_tabs { .Some(f.tabs.fresh_color(f.seed)) } else { .None }
+    let id = f.tabs.add(f.add_pane(from, runs))
+    f.tabs.paint(id, color)
+    f.arrange()
+    f.reveal()
+    id
+}
+
+/// Closes a tab with all that runs in it, without asking.
+pub fn Frame.close_tab<E>(mut f: Frame<E>, id: u64) {
+    let .Some(at) = f.tabs.position(id) else { return }
+    let panes = f.tabs.items[at].panes.panes()
+    f.drop_tab(id)
+    for pane in panes { f.retire(pane) }
+    f.forget_question()
+    f.arrange()
+    f.reveal()
+}
+
+/// Takes a tab out of the header bar, and forgets what the user was doing with it.
+fn Frame.drop_tab<E>(mut f: Frame<E>, id: u64) {
+    let _ = f.tabs.remove(id)
+    if f.press is .Some(p) && p.id == id { f.press = .None }
+    if f.menu is .Some(m) && m.id == id { f.menu = .None }
+    f.grip = .None
+}
+
+/// For prepared screens: what would run in a tab, and the title that it would set.
+pub fn Frame.set_program<E>(mut f: Frame<E>, id: u64, program: str, title: str) {
+    let .Some(at) = f.tabs.position(id) else { return }
+    let .Some(i) = f.at(f.tabs.items[at].panes.active) else { return }
+    f.live[i].program = .Some(program.clone())
+    f.live[i].pane.title = title.clone()
+}
+
+/// For prepared screens: a tab in the user's hand, moved by some points.
+pub fn Frame.hold_tab<E>(mut f: Frame<E>, id: u64, by: f32, down: f32 = 0.0) {
+    let .Some(at) = f.tabs.position(id) else { return }
+    let l = layout(f)
+    let from = f.tab_left(l, at) + 40.0
+    let y = HEADER * 0.5
+    f.press = .Some(Press { id, grab: 40.0, from: (from, y), now: (from, y) })
+    f.drag(from + by, y + down)
+}
+
+/// The terminal that has the keyboard, for the app to talk to.
+pub fn Frame.with_terminal<E>(mut f: Frame<E>, body: |mut bx.pane.Pane| -> ()) { if f.shown() is .Some(i) { body(mut f.live[i].pane) } }
+
+/// Tells the terminals their size and which of them has the keyboard.
+fn Frame.arrange<E>(mut f: Frame<E>) {
+    let l = layout(f)
+    let listens = f.focused && !f.has_popup() && f.ext_page is .None && !f.overview.open
+    for t in 0..f.tabs.items.len() {
+        let tree = f.tabs.items[t].panes.clone()
+        for (id, a) in tree.areas(l.width, l.body) {
+            let .Some(i) = f.at(id) else { continue }
+            let is_active = id == tree.active
+            let (w, h) = if is_active && tree.maximized { (l.width, l.body) } else { (a.w, a.h) }
+            f.live[i].pane.place(w, h, f.scale, f.now)
+            f.live[i].pane.dimmed = f.settings.dim_inactive_panes && !is_active
+            f.live[i].pane.focus(listens && t == f.tabs.active && is_active && !f.live[i].pane.is_typing_search(), f.now)
+        }
+    }
+    f.scroll = f.fit_scroll(f.scroll)
+    f.fit_overview()
+}
+
+/// As far as the tabs can be scrolled.
+fn Frame.fit_scroll<E>(f: Frame<E>, to: f32) -> f32 {
+    let l = layout(f)
+    let all = f.places().to_f32() * (l.tab + l.gap) - l.gap
+    std.num.clamp<f32>(to, 0.0, std.num.max<f32>(all - l.shown, 0.0))
+}
+
+/// Scrolls to the tab that shows.
+pub fn Frame.reveal<E>(mut f: Frame<E>) {
+    let l = layout(f)
+    f.scroll = f.fit_scroll(scroll_to(f.place_of(f.tabs.active), f.scroll, l.tab, l.gap, l.shown))
+}
+
+/// The names of all tabs.
+pub fn Frame.names<E>(f: Frame<E>) -> Vec<bx.procs.Name> {
+    let all: Vec<bx.procs.Tab> = []
+    for tab in f.tabs.items {
+        let t = bx.procs.Tab { custom: tab.custom.clone() }
+        if f.at(tab.panes.active) is .Some(i) {
+            t.folder = f.folder_of(i)
+            t.title = if f.live[i].pane.title.is_empty() { .None } else { .Some(f.live[i].pane.title.clone()) }
+            t.program = f.live[i].program.clone()
+            t.full_screen = f.live[i].full_screen
+        }
+        all.push(move t)
+    }
+    bx.procs.name_tabs(all, f.settings.smart_tab_naming, f.home, f.host)
+}
+
+/// The name of the tab that shows, for the title of the window.
+pub fn Frame.title<E>(f: Frame<E>) -> Option<str> {
+    let names = f.names()
+    if f.tabs.active < names.len() { .Some(names[f.tabs.active].title.clone()) } else { .None }
+}
+
+/// The shape of the pointer.
+pub fn Frame.cursor<E>(f: Frame<E>) -> ui.PointerCursor {
+    if f.resize is .Some(_) { return .ResizeEW }
+    if f.has_popup() || f.overview.open { return .Default }
+    if f.carry is .Some(_) { return .Pointer }
+    if f.grip is .Some(g) { return if g.line.upright { .ResizeEW } else { .ResizeNS } }
+    match f.over {
+        .Edge => .ResizeEW
+        .Line(upright) => if upright { .ResizeEW } else { .ResizeNS }
+        .Handle => .Pointer
+        .Pane(id) => if f.at(id) is .Some(i) { f.live[i].pane.cursor() } else { .Default }
+        .Other => .Default
+    }
+}
+
+pub fn Frame.hides_pointer<E>(f: Frame<E>) -> bool { if f.over is .Pane(id) && f.at(id) is .Some(i) { f.live[i].pane.hides_pointer() } else { false } }
+
+/// `root` is where the view is drawn.
+pub fn Frame.update<E: bx.ext.Extension<M>, M>(mut f: Frame<E>, move e: Event<M>, root: ui.Id, mut cmds: ui.Cmds<Event<M>>) {
+    // The keyboard goes back to the terminal after everything that was only a click.
+    let returns = true
+    match move e {
+        .Pane { id, event } => {
+            // The buttons of the search bar give the keyboard back, its field keeps it.
+            returns = event is .Search(s) && !(s is .Field(_))
+            f.on_pane(id, move event)
+        }
+        .Tab { id, input } => returns = f.on_tab(id, move input)
+        .NewTab => { let _ = f.open_tab() }
+        .CloseTab(id) => f.request_close(.Tab(id))
+        .Scroll(by) => f.scroll = f.fit_scroll(f.scroll + by)
+        .Grab { clicks } => f.asks.push(if clicks == 2 { .Maximize } else { .Move })
+        .Minimize => f.asks.push(.Minimize)
+        .Maximize => f.asks.push(.Maximize)
+        .Close => f.request_close(.Window)
+        .Sidebar => f.toggle_sidebar()
+        .Page(id) => f.sidebar.page = move id
+        .Edge(i) => f.on_edge(move i)
+        .Line { id, input } => returns = f.on_line(id, move input)
+        .Handle(i) => returns = f.on_handle(move i)
+        .Menu(m) => f.on_menu(move m, mut cmds)
+        .Context(c) => f.on_context(c)
+        .Overview(o) => returns = f.on_overview(move o, mut cmds)
+        .Answer(yes) => f.answer(yes)
+        .Update(choice) => f.answer_update(choice)
+        .Run(a) => { let _ = f.act(a) }
+        .Toast(event) => if f.toasts.shown() is .Some(s) {
+            match event {
+                .Over(on) => {
+                    returns = false
+                    f.toasts.point(s.0, on)
+                }
+                .Act => {
+                    f.toasts.dismiss(s.0)
+                    if s.1.key == UPDATE_KEY { f.open_update() } else { f.asks.push(.Answered { key: s.1.key, act: true }) }
+                }
+                .Close => {
+                    f.toasts.dismiss(s.0)
+                    if !s.1.action.is_empty() && s.1.key != UPDATE_KEY { f.asks.push(.Answered { key: s.1.key, act: false }) }
+                }
+            }
+        }
+        .Window(info) => {
+            f.width = info.w
+            f.height = info.h
+            f.scale = info.scale
+            f.focused = info.focused
+            f.reveal()
+        }
+        .Wake => returns = false
+        .Ext(m) => {
+            let own = ui.Cmds.new<M>()
+            returns = f.ext.update(move m, mut own)
+            own.drain { move c => cmds.push(ui.Effect.map(move c, |move m: M| -> Event<M> { .Ext(move m) })) }
+        }
+    }
+    if f.tabs.items.is_empty() {
+        f.asks.push(.Close)
+        return
+    }
+    f.listen(root)
+    f.arrange()
+    // A tab or a pane in the user's hand needs the keyboard for Escape.
+    if f.press is .Some(_) || f.carry is .Some(_) { return }
+    let next = f.wants_keys()
+    // When the keyboard leaves a page, another field may have it already.
+    let is_new = next != f.told && !(f.told is .Page(_) && next is .Terminal(_) | .Search(_))
+    f.told = next
+    match next {
+        .Nothing => {}
+        // Or the terminal would get the Escape that closes it.
+        .Popup | .Coming => if is_new { cmds.focus(ui.Id.none()) }
+        .Over(id) => if is_new { cmds.focus(id) }
+        .Page(id) => if is_new { cmds.focus(id) }
+        .Overview => if is_new || returns { cmds.focus(overview_id(root)) }
+        .TabSearch => if is_new || returns { cmds.focus(tab_search_id(root)) }
+        .Terminal(id) => if is_new || returns { cmds.focus(bx.pane.screen_id(pane_id(root, id))) }
+        .Search(id) => if is_new || returns { cmds.focus(bx.pane.search_id(pane_id(root, id))) }
+    }
+}
+
+fn Frame.toggle_sidebar<E>(mut f: Frame<E>) {
+    f.sidebar.open = !f.sidebar.open
+    if f.sidebar.open { f.sidebar.ready_at = f.now + SLIDES_IN }
+}
+
+priv fn Frame.on_pane<E: bx.ext.Extension<M>, M>(mut f: Frame<E>, id: u64, move e: bx.pane.Event) {
+    if e is .Input(i) {
+        // It is on its way to its card.
+        if f.overview.open { return }
+        match i.kind {
+            .Move => {
+                f.over = .Pane(id)
+                f.hover_lane(id, .Some(i.y))
+            }
+            // The handle lies over the pane, so going there leaves the pane.
+            .Leave => {
+                f.over = .Other
+                f.hover_lane(id, if i.x >= 0.0 && i.x < i.rect.w { .Some(i.y) } else { .None })
+            }
+            .Down { .. } => if f.tabs.tab_with(id) is .Some(at) { let _ = f.tabs.items[at].panes.focus(id) }
+            _ => {}
+        }
+        if i.kind is .Key { key, .. } && f.on_key(key, i.mods) {
+            f.taken = .Some(key)
+            return
+        }
+        if i.kind is .KeyUp { key } && f.taken == .Some(key) {
+            f.taken = .None
+            return
+        }
+    }
+    if f.at(id) is .Some(i) {
+        f.live[i].pane.update(move e, f.now)
+        f.take_notices(i)
+    }
+}
+
+/// Runs the shortcut that was pressed in the terminal. False if there is none, and the terminal gets
+/// the key.
+priv fn Frame.on_key<E: bx.ext.Extension<M>, M>(mut f: Frame<E>, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    let .Some(k) = bx.kit.key_of(key) else { return false }
+    let can_copy = false
+    let mode: bx.keys.Mode = .Normal
+    f.with_terminal() { mut p =>
+        can_copy = p.can_copy()
+        mode = if p.is_searching() { .Search } else if p.is_vi() { .Vi } else { .Normal }
+    }
+    let is_split = f.tabs.shown_panes() is .Some(p) && p.is_split()
+    let action = f.keymap.resolve(k, .None, bx.kit.mods_of(mods), .Terminal(mode), { a => match a { .Copy => can_copy, .ToggleMaximize | .EqualizeSplits => is_split, _ => true } })
+    if action is .Some(a) { f.act(a) } else { false }
+}
+
+/// Does what a shortcut or a command stands for, here or in the extension. False if neither can.
+pub fn Frame.act<E: bx.ext.Extension<M>, M>(mut f: Frame<E>, a: bx.keys.Action) -> bool { f.run(a) || f.ext.run(a, f.keymap) }
+
+/// Does what a shortcut stands for in the window itself.
+pub fn Frame.run<E>(mut f: Frame<E>, a: bx.keys.Action) -> bool {
+    match a {
+        .NewTab => { let _ = f.open_tab() }
+        .NewWindow => f.asks.push(.NewWindow(f.next_folder()))
+        .CloseTab => if f.tabs.active_id() is .Some(id) { f.request_close(.Tab(id)) }
+        .ClosePane => if f.active_pane() is .Some(id) { f.request_close(.Pane(id)) }
+        .SplitRight => { let _ = f.split(.Right) }
+        .SplitDown => { let _ = f.split(.Down) }
+        .ToggleMaximize => f.toggle_maximize()
+        .EqualizeSplits | .FocusUp | .FocusDown | .FocusLeft | .FocusRight | .SwapUp | .SwapDown | .SwapLeft | .SwapRight => f.change_panes(a)
+        .Search => f.with_terminal() { mut p => if p.is_searching() { p.close_search() } else { p.open_search() } }
+        .ToggleViMode => f.with_terminal() { mut p => p.toggle_vi() }
+        .NextTab => f.tabs.step(false)
+        .PrevTab => f.tabs.step(true)
+        .SwitchTab(n) => { let _ = f.tabs.select(n.to_u64() - 1) }
+        .ToggleSidebar => f.toggle_sidebar()
+        .TabOverview => if f.overview.open { f.close_overview() } else { f.open_overview() }
+        .ToggleHeader => f.toggle_header()
+        .ZoomIn => f.asks.push(.Zoom(.Some(1)))
+        .ZoomOut => f.asks.push(.Zoom(.Some(-1)))
+        .ResetZoom => f.asks.push(.Zoom(.None))
+        .Copy => f.with_terminal() { mut p => let _ = p.copy_text() }
+        .Paste => f.with_terminal() { mut p => p.paste_clipboard() }
+        .SelectAll => f.with_terminal() { mut p => p.select_all() }
+        .PrevPrompt => {
+            let now = f.now
+            f.with_terminal() { mut p => p.jump_prompt(true, now) }
+        }
+        .NextPrompt => {
+            let now = f.now
+            f.with_terminal() { mut p => p.jump_prompt(false, now) }
+        }
+        .ClearScrollback => f.with_terminal() { mut p => p.clear() }
+        .OpenInFiles => if f.shown() is .Some(i) { f.open_files(i) }
+        .ResetTerminal => f.with_terminal() { mut p => p.reset() }
+        _ => return false
+    }
+    f.reveal()
+    true
+}
+
+priv fn Frame.toggle_header<E>(mut f: Frame<E>) {
+    f.settings.hide_headerbar = !f.settings.hide_headerbar
+    f.asks.push(.Save)
+    let text = "Header bar visible"
+    if f.settings.hide_headerbar {
+        let way_back = if f.keymap.label(.TabOverview) is .Some(keys) { "press $keys or right-click" } else { "right-click" }
+        text = "Header bar hidden — $way_back for Tabs Overview"
+    }
+    f.toasts.push(Message { text, key: "switch" })
+}
+
+/// Opens the folder of a terminal in the file manager.
+fn Frame.open_files<E>(mut f: Frame<E>, i: u64) { f.asks.push(.Open(.Path(f.folder_of(i) ?? f.home.clone()))) }
+
+/// The scope that the pages of the extension are drawn in. `root` is where the window is.
+pub fn page_scope(root: ui.Id) -> ui.Id { root.child("side").child("dock").child("sidebar").child("page") }
+
+/// The page that the sidebar shows: the chosen one, or else the first.
+fn Frame.page_shown<E: bx.ext.Extension<M>, M>(f: Frame<E>) -> Option<str> {
+    let pages = f.ext.pages()
+    for p in pages { if p.id == f.sidebar.page { return .Some(p.id.clone()) } }
+    if pages.is_empty() { .None } else { .Some(pages[0].id.clone()) }
+}
+
+/// Opens the sidebar on a page.
+pub fn Frame.show_page<E>(mut f: Frame<E>, id: str) {
+    if !f.sidebar.open { f.toggle_sidebar() }
+    f.sidebar.page = id.clone()
+    f.reveal()
+}
+
+priv fn Frame.change_panes<E>(mut f: Frame<E>, a: bx.keys.Action) {
+    if f.tabs.items.is_empty() { return }
+    let l = layout(f)
+    let (w, h, at) = (l.width, l.body, f.tabs.active)
+    match a {
+        .EqualizeSplits => f.tabs.items[at].panes.equalize()
+        .FocusUp => { let _ = f.tabs.items[at].panes.focus_side(.Up, w, h) }
+        .FocusDown => { let _ = f.tabs.items[at].panes.focus_side(.Down, w, h) }
+        .FocusLeft => { let _ = f.tabs.items[at].panes.focus_side(.Left, w, h) }
+        .FocusRight => { let _ = f.tabs.items[at].panes.focus_side(.Right, w, h) }
+        .SwapUp => { let _ = f.tabs.items[at].panes.swap_side(.Up, w, h) }
+        .SwapDown => { let _ = f.tabs.items[at].panes.swap_side(.Down, w, h) }
+        .SwapLeft => { let _ = f.tabs.items[at].panes.swap_side(.Left, w, h) }
+        .SwapRight => { let _ = f.tabs.items[at].panes.swap_side(.Right, w, h) }
+        _ => {}
+    }
+    f.arrange()
+}
+
+priv fn Frame.on_edge<E>(mut f: Frame<E>, move i: ui.InputEvent) {
+    let x = i.rect.x + i.x
+    match i.kind {
+        .Down { button: .Left, .. } => f.resize = .Some(Resize { from: x, width: layout(f).sidebar })
+        .Move => {
+            f.over = .Edge
+            if f.resize is .Some(r) {
+                let steps = std.f32.trunc((x - r.from) / SIDEBAR_STEP)
+                // A press that doesn't move keeps the saved width, also where a narrow window has less room.
+                if steps != 0.0 || layout(f).sidebar != r.width { f.sidebar.width = fit_sidebar(r.width + steps * SIDEBAR_STEP, layout(f).sidebar_most) }
+            }
+        }
+        .Up { .. } => {
+            f.resize = .None
+            let width = std.f32.round(f.sidebar.width).to_i32()
+            if width != f.settings.sidebar_width {
+                f.settings.sidebar_width = width
+                f.asks.push(.Save)
+            }
+        }
+        .Cancel => {
+            if f.resize is .Some(r) { f.sidebar.width = r.width }
+            f.resize = .None
+        }
+        .Leave => f.over = .Other
+        _ => {}
+    }
+}
+
+/// Opens the menu of a tab, on request with the picker for its color.
+pub fn Frame.open_menu<E>(mut f: Frame<E>, id: u64, picking: bool = false) {
+    let .Some(at) = f.tabs.position(id) else { return }
+    let tab = f.tabs.items[at].clone()
+    let start = if tab.color is .Some(c) { c } else { TabColor.Blue }
+    f.menu = .Some(TabMenu { id, title: bx.kit.Input.of(tab.custom ?? ""), color: bx.kit.ColorPicker.of(start.rgb()), picking })
+}
+
+priv fn Frame.on_menu<E, M>(mut f: Frame<E>, move e: MenuEvent, mut cmds: ui.Cmds<Event<M>>) {
+    let menu = move f.menu
+    f.menu = .None
+    let .Some(m) = move menu else { return }
+    let stays = false
+    match move e {
+        .Close => {}
+        .CloseTab => f.request_close(.Tab(m.id))
+        .CloseOthers => f.request_close(.Others(m.id))
+        .MoveOut => if f.tabs.items.len() > 1 { f.asks.push(.MoveOut(m.id)) }
+        .Title(t) => {
+            stays = true
+            m.title.update(move t, mut cmds)
+        }
+        .Rename => f.tabs.rename(m.id, m.title.text.value)
+        .ClearTitle => {
+            stays = true
+            m.title = bx.kit.Input.of("")
+            f.tabs.rename(m.id, "")
+        }
+        .Paint(c) => f.tabs.paint(m.id, c)
+        .Custom => {
+            stays = true
+            m.picking = !m.picking
+        }
+        .Pick(c) => {
+            stays = true
+            if m.color.update(move c, mut cmds) is .Some(own) { f.tabs.paint(m.id, .Some(.Custom(own))) }
+        }
+    }
+    if stays { f.menu = .Some(move m) }
+}

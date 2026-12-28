@@ -1,0 +1,308 @@
+namespace bx.pane
+
+/// A pane whose cells are ten by twenty points, without a border.
+fn a_pane(cols: u64, rows: u64) -> Pane {
+    let p = Pane.new(Options { settings: bx.settings.Settings { padding: 0 } })
+    p.stale = false
+    p.state.set_metrics(ui.terminal.CellMetrics { cell_w: 10.0, cell_h: 20.0, ascent: 15.0, descent: 4.0, pad_x: 0.0, pad_y: 0.0, scale_factor: 1.0 }, 14.0)
+    p.place(cols.to_f32() * 10.0, rows.to_f32() * 20.0, 1.0, 0)
+    p.focus(true, 0)
+    p.unsent.clear()
+    p
+}
+
+priv const SHIFT: ui.Mods = ui.Mods { shift: true }
+priv const CTRL: ui.Mods = ui.Mods { cmd: true }
+priv const ALT: ui.Mods = ui.Mods { opt: true }
+priv const NONE: ui.Mods = ui.Mods {}
+priv const MS: u64 = 1_000_000
+
+priv fn tell(mut p: Pane, move kind: ui.InputKind, x: f32, y: f32, mods: ui.Mods, now: u64 = 0) {
+    p.update(.Input(ui.InputEvent { kind, x, y, rect: ui.Rect { x: 0.0, y: 0.0, w: p.width, h: p.height }, mods, time_ns: now }), now)
+}
+
+priv fn press(mut p: Pane, x: f32, y: f32, mods: ui.Mods, clicks: u32 = 1) { tell(mut p, .Down { button: .Left, clicks }, x, y, mods) }
+priv fn move_to(mut p: Pane, x: f32, y: f32, mods: ui.Mods) { tell(mut p, .Move, x, y, mods) }
+priv fn let_go(mut p: Pane, x: f32, y: f32, mods: ui.Mods) { tell(mut p, .Up { button: .Left }, x, y, mods) }
+priv fn key(mut p: Pane, k: ui.KeyIn, mods: ui.Mods) { tell(mut p, .Key { key: k, repeat: false }, 0.0, 0.0, mods) }
+priv fn wheel(mut p: Pane, dy: f32, precise: bool, mods: ui.Mods) { tell(mut p, .Wheel { dx: 0.0, dy, precise }, 5.0, 5.0, mods) }
+
+priv fn sent(mut p: Pane) -> str {
+    let out = std.text.from_utf8_lossy(p.unsent.view_of())
+    p.unsent.clear()
+    out
+}
+
+/// What goes to the clipboard at the next `work`.
+priv fn copied(mut p: Pane) -> Option<str> {
+    let last: Option<str> = .None
+    for t in p.tasks { if t is .Copy(text) { last = .Some(text.clone()) } }
+    p.tasks.clear()
+    last
+}
+
+priv fn with_history() -> Pane {
+    let p = a_pane(40, 6)
+    for i in 10..24 { p.show("history-line-$i alpha beta\r\n", 0) }
+    p.show("first visible words here\r\nblock-A1 block-B1\r\nblock-A2 block-B2\r\n\x1b]133;A;cl=line\x07$$ \x1b]133;B\x07echo hello", 0)
+    let _ = sent(mut p)
+    p
+}
+
+test "dragging, Shift, two and three clicks and Alt select" {
+    let p = with_history()
+    press(mut p, 62.0, 50.0, NONE)
+    move_to(mut p, 128.0, 50.0, NONE)
+    let_go(mut p, 128.0, 50.0, NONE)
+    assert copied(mut p) == .Some("visible")
+    press(mut p, 188.0, 50.0, SHIFT)
+    let_go(mut p, 188.0, 50.0, SHIFT)
+    assert copied(mut p) == .Some("visible words")
+    press(mut p, 152.0, 50.0, NONE, 2)
+    let_go(mut p, 152.0, 50.0, NONE)
+    assert copied(mut p) == .Some("words")
+    press(mut p, 152.0, 50.0, NONE, 3)
+    let_go(mut p, 152.0, 50.0, NONE)
+    assert std.text.trim_end(copied(mut p) ?? "") == "first visible words here"
+    press(mut p, 2.0, 70.0, ALT)
+    move_to(mut p, 78.0, 90.0, ALT)
+    let_go(mut p, 78.0, 90.0, ALT)
+    assert copied(mut p) == .Some("block-A1\nblock-A2")
+}
+
+test "a drag back and one across lines take the same text" {
+    let p = with_history()
+    press(mut p, 128.0, 50.0, NONE)
+    move_to(mut p, 62.0, 50.0, NONE)
+    let_go(mut p, 62.0, 50.0, NONE)
+    assert copied(mut p) == .Some("visible")
+    press(mut p, 191.0, 50.0, NONE)
+    move_to(mut p, 81.0, 70.0, NONE)
+    let_go(mut p, 81.0, 70.0, NONE)
+    assert copied(mut p) == .Some(" here\nblock-A1")
+}
+
+test "a click that hardly moves selects nothing" {
+    let p = with_history()
+    press(mut p, 62.0, 50.0, NONE)
+    move_to(mut p, 64.0, 51.0, NONE)
+    let_go(mut p, 64.0, 51.0, NONE)
+    assert copied(mut p) is .None && p.state.term.selection() is .None
+}
+
+test "a click moves the shell's cursor" {
+    let p = with_history()
+    press(mut p, 72.0, 110.0, NONE)
+    let_go(mut p, 72.0, 110.0, NONE)
+    assert sent(mut p) == "\x1b[D\x1b[D\x1b[D\x1b[D\x1b[D"
+    press(mut p, 5.0, 50.0, NONE)
+    let_go(mut p, 5.0, 50.0, NONE)
+    assert sent(mut p) == ""
+}
+
+test "dragging to an edge scrolls until the button is let go" {
+    let p = with_history()
+    press(mut p, 42.0, 70.0, NONE)
+    move_to(mut p, 42.0, 1.0, NONE)
+    let at = p.pointer.edge_at
+    let before = p.state.term.viewport_offset()
+    assert before > 0 && at == .Some(25 * MS) && p.next_wake(0) is .Some(_)
+    p.run_timers(25 * MS)
+    assert p.state.term.viewport_offset() > before
+    tell(mut p, .Up { button: .Left }, 42.0, 1.0, NONE, 30 * MS)
+    assert p.pointer.edge_at is .None && copied(mut p) is .Some(_)
+}
+
+test "output while selecting keeps the text where the selection began" {
+    let p = with_history()
+    press(mut p, 2.0, 70.0, NONE)
+    move_to(mut p, 78.0, 70.0, NONE)
+    p.show("\r\nmore\r\nand more", 0)
+    move_to(mut p, 78.0, 30.0, NONE)
+    let_go(mut p, 78.0, 30.0, NONE)
+    assert copied(mut p) == .Some("block-A1")
+}
+
+test "a program with the mouse gets reports, and what it marks can be copied" {
+    let p = a_pane(40, 6)
+    p.show("\r\n\r\n\r\n\r\n\r\n\x1b[?1002;1006h\x1b[7mTUI_SELECTED\x1b[0m normal", 0)
+    press(mut p, 2.0, 110.0, NONE)
+    move_to(mut p, 3.0, 110.0, NONE)
+    move_to(mut p, 112.0, 110.0, NONE)
+    move_to(mut p, 113.0, 110.0, NONE)
+    let_go(mut p, 112.0, 110.0, NONE)
+    assert sent(mut p) == "\x1b[<0;1;6M\x1b[<32;12;6M\x1b[<0;12;6m"
+    assert copied(mut p) is .None && p.copy_text() && copied(mut p) == .Some("TUI_SELECTED")
+    press(mut p, 2.0, 110.0, SHIFT)
+    move_to(mut p, 32.0, 110.0, SHIFT)
+    let_go(mut p, 32.0, 110.0, SHIFT)
+    assert sent(mut p) == "" && copied(mut p) == .Some("TUI")
+}
+
+test "Shift and arrows change a selection, and Escape removes it first" {
+    let p = with_history()
+    p.show("\r\nselect me now", 0)
+    press(mut p, 2.0, 110.0, NONE)
+    move_to(mut p, 58.0, 110.0, NONE)
+    let_go(mut p, 58.0, 110.0, NONE)
+    for _ in 0..3 { key(mut p, .Right, SHIFT) }
+    let _ = copied(mut p)
+    assert p.copy_text() && copied(mut p) == .Some("select me") && sent(mut p) == ""
+    key(mut p, .Escape, NONE)
+    assert !p.can_copy() && sent(mut p) == ""
+    key(mut p, .Escape, NONE)
+    assert sent(mut p) == "\x1b"
+}
+
+test "Ctrl, Shift and Page Up go from command to command" {
+    let p = a_pane(48, 5)
+    p.show("\x1b]133;A\x07$$ \x1b]133;B\x07first\r\n\x1b]133;C\x07", 0)
+    for i in 0..6 { p.show("output-$i\r\n", 0) }
+    p.show("\x1b]133;D;0\x07\x1b]133;A\x07$$ \x1b]133;B\x07second\r\n\x1b]133;C\x07", 0)
+    for i in 0..6 { p.show("more-$i\r\n", 0) }
+    let both = ui.Mods { cmd: true, shift: true }
+    key(mut p, .PageUp, both)
+    let second = p.state.term.viewport_offset()
+    assert second > 0
+    key(mut p, .PageUp, both)
+    assert p.state.term.viewport_offset() > second
+    key(mut p, .PageDown, both)
+    assert p.state.term.viewport_offset() == second
+    key(mut p, .PageDown, both)
+    assert p.state.term.viewport_offset() == 0
+}
+
+test "keys and text reach the program" {
+    let p = a_pane(20, 3)
+    tell(mut p, .Text { text: "ü" }, 0.0, 0.0, NONE)
+    key(mut p, .Char { ch: 99 }, CTRL)
+    key(mut p, .Space, NONE)
+    key(mut p, .Enter, NONE)
+    key(mut p, .Up, NONE)
+    assert sent(mut p) == "ü\x03 \r\x1b[A"
+    tell(mut p, .Composing { text: "にほん", caret: 9 }, 0.0, 0.0, NONE)
+    assert sent(mut p) == ""
+    tell(mut p, .Text { text: "日本" }, 0.0, 0.0, NONE)
+    assert sent(mut p) == "日本"
+}
+
+test "a pasted text is wrapped when the program asks for it" {
+    let p = a_pane(20, 3)
+    p.paste("echo hi\n")
+    assert sent(mut p) == "echo hi\r"
+    p.show("\x1b[?2004h", 0)
+    p.paste("echo hi\n")
+    assert sent(mut p) == "\x1b[200~echo hi\n\x1b[201~"
+}
+
+test "the wheel scrolls history, small steps add up and a turn starts again" {
+    let p = with_history()
+    p.options.settings.invert_scroll = false
+    wheel(mut p, -24.0, false, NONE)
+    assert p.state.term.viewport_offset() == 3
+    wheel(mut p, -12.0, true, NONE)
+    assert p.state.term.viewport_offset() == 3
+    wheel(mut p, -12.0, true, NONE)
+    assert p.state.term.viewport_offset() == 4
+    wheel(mut p, 20.0, true, NONE)
+    assert p.state.term.viewport_offset() == 3
+    p.options.settings.invert_scroll = true
+    wheel(mut p, -24.0, false, NONE)
+    assert p.state.term.viewport_offset() == 0
+}
+
+test "the wheel sends arrows to a full-screen program and reports to one with the mouse" {
+    let p = a_pane(20, 3)
+    p.show("\x1b[?1049h", 0)
+    wheel(mut p, -24.0, false, NONE)
+    assert sent(mut p) == "\x1b[A\x1b[A\x1b[A"
+    p.show("\x1b[?1000;1006h", 0)
+    wheel(mut p, 24.0, false, NONE)
+    assert sent(mut p) == "\x1b[<65;1;1M"
+}
+
+test "Ctrl and the wheel ask for larger or smaller text, in whole steps" {
+    let p = a_pane(20, 3)
+    wheel(mut p, -24.0, false, CTRL)
+    assert p.notices == [.Zoom(1)]
+    p.notices.clear()
+    wheel(mut p, 30.0, true, CTRL)
+    assert p.notices.is_empty()
+    wheel(mut p, 30.0, true, CTRL)
+    assert p.notices == [.Zoom(-1)]
+    wheel(mut p, -30.0, true, CTRL)
+    assert p.notices.len() == 1
+}
+
+test "a program's copy goes to the clipboard once, and only with the focus" {
+    let p = a_pane(20, 3)
+    p.show("\x1b]52;c;aGVsbG8=\x07", 0)
+    assert copied(mut p) == .Some("hello")
+    p.pasted = .Some("hello")
+    p.show("\x1b]52;c;aGVsbG8=\x07", 0)
+    assert copied(mut p) is .None
+    p.pasted = .None
+    p.focus(false, 0)
+    p.show("\x1b]52;c;aGVsbG8=\x07", 0)
+    assert copied(mut p) is .None && p.yanked == .Some("hello")
+    p.show("\x1b]52;c;?\x07", 0)
+    assert p.tasks.len() == 1
+}
+
+test "the app hears of titles, folders, commands, progress and the bell" {
+    let p = a_pane(20, 3)
+    p.show("\x1b]0;hello\x07\x1b]7;file://host/tmp/a%20b\x07\x07", 0)
+    assert p.title == "hello" && p.folder == .Some("/tmp/a b") && p.notices == [.Title("hello"), .Folder("/tmp/a b"), .Bell]
+    p.notices.clear()
+    p.show("\x1b]133;C\x07", 5)
+    assert p.busy
+    p.show("\x1b]133;D;3\x07", 12)
+    assert !p.busy && p.notices == [.Started, .Finished { code: .Some(3), took: 7 }]
+    p.notices.clear()
+    p.show("\x1b]9;4;1;40\x07\x1b]9;4;1;40\x07\x1b[?1049h", 12)
+    assert p.progress.amount == 0.4 && p.notices == [.Progress, .FullScreen(true)]
+}
+
+test "Ctrl shows links, and a click opens one" {
+    let p = a_pane(40, 3)
+    p.show("see https://example.com now", 0)
+    move_to(mut p, 65.0, 10.0, NONE)
+    assert p.hover is .None && p.cursor() is .Text
+    tell(mut p, .Mods, 0.0, 0.0, CTRL)
+    assert p.hover is .Some(_) && p.cursor() is .Pointer
+    press(mut p, 65.0, 10.0, CTRL)
+    let_go(mut p, 65.0, 10.0, CTRL)
+    assert p.tasks.len() == 1
+    tell(mut p, .Mods, 0.0, 0.0, NONE)
+    assert p.hover is .None
+}
+
+test "nothing runs at rest" {
+    let p = with_history()
+    p.options.settings.cursor_blinking = false
+    p.configure(p.options.clone())
+    p.scroll(.Delta(2), 0)
+    let now: u64 = 0
+    let turns: u64 = 0
+    while p.next_wake(now) is .Some(at) {
+        now = at
+        p.run_timers(now)
+        turns += 1
+        assert turns < 100
+    }
+    assert p.bar.until is .None && now < 10 * SECOND
+}
+
+test "a new size shows itself for a second, but not the first one" {
+    let p = a_pane(20, 3)
+    assert p.pill_until is .None
+    p.place(300.0, 80.0, 1.0, 5)
+    assert p.pill_until == .Some(5 + SECOND)
+    let bar = with_history()
+    assert !bar.is_bar_shown()
+    bar.options.settings.hide_scrollbars = false
+    assert !bar.is_bar_shown()
+    bar.scroll(.Top, 0)
+    let (top, _, _) = bar.thumb()
+    assert bar.is_bar_shown() && top == 0.0
+}

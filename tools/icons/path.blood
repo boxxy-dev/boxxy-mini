@@ -1,0 +1,201 @@
+/// Turns SVG path data into straight pieces, so that the app can draw a part of a path or follow it
+/// without knowing about curves.
+namespace bx.make_icons
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Pt { x: f32, y: f32 }
+
+priv const CUBIC_STEPS: u64 = 16
+priv const QUAD_STEPS: u64 = 12
+priv const TAU: f32 = 6.2831855
+
+/// Reads commands, numbers and arc flags, which may stand next to each other without a space.
+priv struct Reader { text: str, at: u64 = 0 }
+
+priv fn Reader.skip(mut r: Reader) {
+    while r.at < r.text.len() && (std.text.is_ascii_space(r.text.byte(r.at)) || r.text.byte(r.at) == ',') { r.at += 1 }
+}
+
+priv fn Reader.digits(mut r: Reader) {
+    while r.at < r.text.len() && std.text.is_ascii_digit(r.text.byte(r.at)) { r.at += 1 }
+}
+
+priv fn Reader.sign(mut r: Reader) {
+    if r.at < r.text.len() && (r.text.byte(r.at) == '-' || r.text.byte(r.at) == '+') { r.at += 1 }
+}
+
+priv fn Reader.command(mut r: Reader, before: u8) -> Option<u8> {
+    r.skip()
+    if r.at >= r.text.len() { return .None }
+    let b = r.text.byte(r.at)
+    if std.text.is_ascii_alpha(b) {
+        r.at += 1
+        return .Some(b)
+    }
+    if before == ' ' { .None } else { .Some(before) }
+}
+
+priv fn Reader.number(mut r: Reader) -> Option<f32> {
+    r.skip()
+    let start = r.at
+    r.sign()
+    r.digits()
+    if r.at < r.text.len() && r.text.byte(r.at) == '.' {
+        r.at += 1
+        r.digits()
+    }
+    if r.at < r.text.len() && (r.text.byte(r.at) == 'e' || r.text.byte(r.at) == 'E') {
+        r.at += 1
+        r.sign()
+        r.digits()
+    }
+    let value = std.num.parse_f64(r.text[start..r.at]) ?? return .None
+    .Some(value.to_f32())
+}
+
+priv fn Reader.flag(mut r: Reader) -> Option<bool> {
+    r.skip()
+    if r.at >= r.text.len() { return .None }
+    let b = r.text.byte(r.at)
+    r.at += 1
+    if b == '0' { .Some(false) } else if b == '1' { .Some(true) } else { .None }
+}
+
+priv fn Reader.point(mut r: Reader, from: Pt) -> Option<Pt> {
+    let x = r.number()?
+    let y = r.number()?
+    .Some(Pt { x: from.x + x, y: from.y + y })
+}
+
+/// The points of each part of the path `d`. Reading stops at the first mistake.
+pub fn flatten(d: str) -> Vec<Vec<Pt>> {
+    let out: Vec<Vec<Pt>> = []
+    let line: Vec<Pt> = []
+    let r = Reader { text: d.clone() }
+    let _ = walk(mut r, mut out, mut line)
+    if line.len() > 1 { out.push(move line) }
+    out
+}
+
+priv fn walk(mut r: Reader, mut out: Vec<Vec<Pt>>, mut line: Vec<Pt>) -> Option<()> {
+    let at = Pt { x: 0.0, y: 0.0 }
+    let start = at
+    // The last control point, which `S` and `T` mirror.
+    let control: Option<Pt> = .None
+    let last = ' '
+    loop {
+        let given = r.command(last)?
+        let command = std.text.ascii_upper(given)
+        let from = if command == given { Pt { x: 0.0, y: 0.0 } } else { at }
+        let mirrored = if control is .Some(c) { Pt { x: 2.0 * at.x - c.x, y: 2.0 * at.y - c.y } } else { at }
+        let next_control: Option<Pt> = .None
+        last = given
+        match command {
+            'M' => {
+                at = r.point(from)?
+                start = at
+                if line.len() > 1 { out.push(line.clone()) }
+                line.clear()
+                line.push(at)
+                last = if command == given { 'L' } else { 'l' }
+            }
+            'L' => {
+                at = r.point(from)?
+                line.push(at)
+            }
+            'H' => {
+                at = Pt { x: from.x + r.number()?, y: at.y }
+                line.push(at)
+            }
+            'V' => {
+                at = Pt { x: at.x, y: from.y + r.number()? }
+                line.push(at)
+            }
+            'C' | 'S' => {
+                let a = if command == 'C' { r.point(from)? } else { mirrored }
+                let b = r.point(from)?
+                let end = r.point(from)?
+                cubic(mut line, at, a, b, end)
+                at = end
+                next_control = .Some(b)
+            }
+            'Q' | 'T' => {
+                let a = if command == 'Q' { r.point(from)? } else { mirrored }
+                let end = r.point(from)?
+                quad(mut line, at, a, end)
+                at = end
+                next_control = .Some(a)
+            }
+            'A' => {
+                let (rx, ry, turn) = (r.number()?, r.number()?, r.number()?)
+                let (large, sweep) = (r.flag()?, r.flag()?)
+                let end = r.point(from)?
+                arc(mut line, at, Arc { rx, ry, turn, large, sweep }, end)
+                at = end
+            }
+            'Z' => {
+                at = start
+                line.push(at)
+                if line.len() > 1 { out.push(line.clone()) }
+                line.clear()
+                line.push(at)
+                last = ' '
+            }
+            _ => return .None
+        }
+        control = next_control
+    }
+}
+
+priv fn cubic(mut out: Vec<Pt>, p0: Pt, p1: Pt, p2: Pt, p3: Pt) {
+    for i in 1..=CUBIC_STEPS {
+        let t = i.to_f32() / CUBIC_STEPS.to_f32()
+        let m = 1.0 - t
+        let (a, b, c, d) = (m * m * m, 3.0 * m * m * t, 3.0 * m * t * t, t * t * t)
+        out.push(Pt { x: a * p0.x + b * p1.x + c * p2.x + d * p3.x, y: a * p0.y + b * p1.y + c * p2.y + d * p3.y })
+    }
+}
+
+priv fn quad(mut out: Vec<Pt>, p0: Pt, p1: Pt, p2: Pt) {
+    for i in 1..=QUAD_STEPS {
+        let t = i.to_f32() / QUAD_STEPS.to_f32()
+        let m = 1.0 - t
+        let (a, b, c) = (m * m, 2.0 * m * t, t * t)
+        out.push(Pt { x: a * p0.x + b * p1.x + c * p2.x, y: a * p0.y + b * p1.y + c * p2.y })
+    }
+}
+
+@derive(Copy)
+priv struct Arc { rx: f32, ry: f32, turn: f32, large: bool, sweep: bool }
+
+/// The arc from `p0` to `p1`, by the formulas in appendix B.2.4 of SVG 2.
+priv fn arc(mut out: Vec<Pt>, p0: Pt, a: Arc, p1: Pt) {
+    let (rx, ry) = (a.rx.abs(), a.ry.abs())
+    if rx < 0.00001 || ry < 0.00001 {
+        out.push(p1)
+        return
+    }
+    let (sin, cos) = std.f32.sin_cos(a.turn * TAU / 360.0)
+    let (hx, hy) = ((p0.x - p1.x) * 0.5, (p0.y - p1.y) * 0.5)
+    let (x, y) = (cos * hx + sin * hy, cos * hy - sin * hx)
+    let size = x * x / (rx * rx) + y * y / (ry * ry)
+    if size > 1.0 {
+        rx *= std.f32.sqrt(size)
+        ry *= std.f32.sqrt(size)
+    }
+    let part = rx * rx * y * y + ry * ry * x * x
+    let k = std.f32.sqrt(std.num.max<f32>(rx * rx * ry * ry - part, 0.0) / std.num.max<f32>(part, 0.000000001))
+    if a.large == a.sweep { k = 0.0 - k }
+    let (cx, cy) = (k * rx * y / ry, 0.0 - k * ry * x / rx)
+    let mid = Pt { x: cos * cx - sin * cy + (p0.x + p1.x) * 0.5, y: sin * cx + cos * cy + (p0.y + p1.y) * 0.5 }
+    let from = std.f32.atan2((y - cy) / ry, (x - cx) / rx)
+    let by = std.f32.atan2((0.0 - y - cy) / ry, (0.0 - x - cx) / rx) - from
+    if a.sweep && by < 0.0 { by += TAU }
+    if !a.sweep && by > 0.0 { by -= TAU }
+    let steps = std.num.clamp((by.abs() / (TAU / 36.0)).to_u64() + 1, 8, 72)
+    for i in 1..steps {
+        let (s, c) = std.f32.sin_cos(from + by * i.to_f32() / steps.to_f32())
+        out.push(Pt { x: cos * rx * c - sin * ry * s + mid.x, y: sin * rx * c + cos * ry * s + mid.y })
+    }
+    out.push(p1)
+}

@@ -1,0 +1,105 @@
+/// What the large parts of a window are made of. Widgets name the surface they are, and only this
+/// file decides how it looks in each style.
+namespace bx.theme
+
+/// A part of the window that others are drawn on.
+@derive(Copy, std.Eq, std.Show)
+pub enum Surface {
+    Sidebar
+    /// The sidebar of a dialog, in a `DialogFrame`.
+    DialogSidebar
+    /// The rest of such a dialog.
+    DialogContent
+    /// The header bar of a dialog. That of the main window may continue the terminal instead, see
+    /// `Tokens.with_header_like`.
+    Header
+    /// Menus, suggestions, search bars and other small cards over the content.
+    Popup
+    /// Dialogs and questions.
+    Dialog
+    /// A dialog whose parts fill themselves.
+    DialogFrame
+    /// Short messages at the bottom of the window.
+    Toast
+    /// A button that floats over scrolling content.
+    FloatingButton
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Outline { pub width: f32, pub edge: Edge }
+
+/// Blur of what is behind a see-through fill, in points, and how much livelier its colors get.
+@derive(Copy, std.Eq, std.Show)
+pub struct Blur { pub size: f32, pub saturation: f32 }
+
+@derive(Copy, std.Eq, std.Show)
+pub struct SurfaceLook {
+    pub fill: Color
+    pub outline: Option<Outline> = .None
+    pub shadow: Option<Shadow> = .None
+    pub blur: Option<Blur> = .None
+}
+
+priv const BLUR: Blur = Blur { size: 22.0, saturation: 1.6 }
+/// How opaque glass is where its text allows it. Light glass turns gray over a dark terminal unless
+/// it is milkier, and dialogs have more text than menus.
+priv const GLASS_POPUP: Pair = Pair { dark: 0.60, light: 0.82 }
+priv const GLASS_SIDEBAR: Pair = Pair { dark: 0.55, light: 0.70 }
+priv const GLASS_DIALOG: Pair = Pair { dark: 0.76, light: 0.93 }
+priv const GLASS_CONTENT: Pair = Pair { dark: 0.84, light: 0.94 }
+priv const GLASS_LIGHT: Pair = Pair { dark: 0.34, light: 0.95 }
+priv const GLASS_SHADE: Pair = Pair { dark: 0.40, light: 0.16 }
+
+pub fn Tokens.surface(t: Tokens, which: Surface) -> SurfaceLook {
+    let solid = match which {
+        .Sidebar | .DialogSidebar => SurfaceLook { fill: t.sidebar }
+        .DialogContent => SurfaceLook { fill: t.window }
+        .Header => SurfaceLook { fill: t.header }
+        .Popup | .Dialog => raised(t, t.popover, t.shadow_popover)
+        .DialogFrame => raised(t, t.window, t.shadow_popover)
+        .Toast => raised(t, t.popover, t.shadow_card)
+        .FloatingButton => raised(t, t.popover, t.shadow_control)
+    }
+    if t.style != .Glass { return solid }
+    let look = solid
+    if solid.outline is .Some(o) { look.outline = .Some(Outline { edge: glass_edge(GLASS_LIGHT, GLASS_SHADE, t.dark), ..o }) }
+    if !(if which == .Sidebar { t.over_desktop } else { t.can_blur }) { return look }
+    look.fill = match which {
+        .Sidebar | .DialogSidebar => see_through(solid.fill, t.sidebar_text, GLASS_SIDEBAR)
+        .DialogContent => see_through(solid.fill, t.window_text, GLASS_CONTENT)
+        .Header => see_through(solid.fill, t.header_text, GLASS_CONTENT)
+        .Dialog => see_through(solid.fill, t.popover_text, GLASS_DIALOG)
+        .DialogFrame => TRANSPARENT
+        .Popup | .Toast | .FloatingButton => see_through(solid.fill, t.popover_text, GLASS_POPUP)
+    }
+    // Only the parts that lie on others blur, so that nothing is blurred twice.
+    if solid.outline is .Some(_) { look.blur = .Some(BLUR) }
+    look
+}
+
+priv fn raised(t: Tokens, fill: Color, shadow: Shadow) -> SurfaceLook {
+    SurfaceLook { fill, outline: .Some(Outline { width: t.border, edge: Edge { top: t.ink, bottom: t.ink } }), shadow: .Some(shadow) }
+}
+
+/// What dims the window behind a dialog. Glass gets less, because it would blur the dimmed colors.
+pub fn Tokens.dialog_dim(t: Tokens) -> Color {
+    Rgb { r: 0, g: 0, b: 6 }.color().alpha(if !t.dark { 0.14 } else if t.blurs_dialogs() { 0.26 } else { 0.50 })
+}
+
+/// How a small picture of a theme is drawn, such as those in Preferences. `x` and `y` are the
+/// tactile offset of its shadow and `width` that of its outline. Nothing is blurred in one, so glass
+/// only lets the colors behind it through.
+pub struct Preview { pub popover: Color, pub sidebar: Edge, pub outline: f32, pub shadow: Shadow }
+
+pub fn Tokens.preview(t: Tokens, width: f32, x: f32, y: f32) -> Preview {
+    let soft = Shadow { x: 0.0, y: y * 0.5, blur: y * 2.0, color: t.shadow.alpha(0.2) }
+    let solid = Edge { top: t.sidebar, bottom: t.sidebar }
+    match t.style {
+        .Tactile => Preview { popover: t.popover, sidebar: solid, outline: width, shadow: hard(x, y, t.shadow) }
+        .Soft => Preview { popover: t.popover, sidebar: solid, outline: 1.0, shadow: soft }
+        .Glass => Preview {
+            popover: t.popover.alpha(0.6), outline: 1.0, shadow: soft
+            sidebar: Edge { top: t.sidebar.mix(t.secondary, 0.45), bottom: t.sidebar.mix(t.highlight, 0.30) }
+        }
+    }
+}

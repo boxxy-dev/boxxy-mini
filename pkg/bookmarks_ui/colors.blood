@@ -1,0 +1,162 @@
+/// The colors of a script: those of the terminal's palette, or of the app theme without one.
+namespace bx.bookmarks_ui
+
+/// Comments closer to the background than this are drawn as faint text instead.
+priv const LEAST_CONTRAST: f32 = 1.8
+/// A point is a 72nd of an inch, which has 96 pixels.
+const PX_PER_PT: f32 = 1.3333334
+
+/// How scripts look: as in the terminal.
+pub struct Look {
+    /// The name of the palette in the settings.
+    pub palette: str = ""
+    pub face: u8 = ui.FACE_MONO
+    /// In points.
+    pub size: u16 = 12
+}
+
+@derive(Copy)
+struct Colors {
+    back: bx.theme.Color, text: bx.theme.Color, comment: bx.theme.Color, words: bx.theme.Color, number: bx.theme.Color
+    keyword: bx.theme.Color, function: bx.theme.Color, builtin: bx.theme.Color, constant: bx.theme.Color
+    /// The `{{{variables}}}`.
+    variable: bx.theme.Color
+}
+
+fn colors_of(palette: str, t: bx.theme.Tokens) -> Colors {
+    let .Some(p) = bx.palettes.find(palette) else {
+        return Colors {
+            back: t.window, text: t.window_text, comment: t.window_text.alpha(0.5), words: t.success.text, number: t.highlight_readable
+            keyword: t.accent, function: t.secondary_readable, builtin: t.secondary_readable, constant: t.highlight_readable, variable: t.highlight_readable
+        }
+    }
+    let (back, text) = (solid(p.background), solid(p.foreground))
+    let faint = solid(p.colors[8])
+    Colors {
+        back, text, comment: if bx.theme.contrast(faint, back) < LEAST_CONTRAST { text.alpha(0.55) } else { faint }
+        words: solid(p.colors[2]), number: solid(p.colors[3]), keyword: solid(p.colors[5]), function: solid(p.colors[2])
+        builtin: solid(p.colors[6]), constant: solid(p.colors[5]), variable: solid(p.colors[3])
+    }
+}
+
+priv fn solid(c: u32) -> bx.theme.Color { bx.theme.Rgb.from_u32(c).color() }
+
+fn Colors.look(c: Colors, name: str, size: ui.Size, look: Look, zoom: i32) -> bx.kit.CodeLook {
+    let points = std.num.clamp<f32>(look.size.to_f32() + zoom.to_f32(), 4.0, 72.0)
+    bx.kit.CodeLook { name: name.clone(), size, face: look.face, text_size: points * PX_PER_PT, back: c.back, text: c.text, faint: c.comment }
+}
+
+priv fn Colors.of_tone(c: Colors, tone: syntax.Tone) -> bx.theme.Color {
+    match tone {
+        .Comment => c.comment
+        .StringLit => c.words
+        .Number => c.number
+        .Keyword => c.keyword
+        .Function => c.function
+        .Type => c.builtin
+        .Constant => c.constant
+        _ => c.text
+    }
+}
+
+/// Words of the shell after which another command starts.
+priv fn goes_on(word: str) -> bool { word is "do" | "then" | "else" | "if" | "elif" | "while" | "until" | "time" | "!" }
+/// Words of the shell that aren't commands.
+priv fn is_syntax(word: str) -> bool { word is "for" | "in" | "done" | "fi" | "case" | "esac" | "select" | "function" | "coproc" | "[[" | "]]" | "{" | "}" }
+
+/// Spaces, `;|&()` and quotes.
+priv fn ends_word(c: u8) -> bool { c is 32 | 9 | 59 | 124 | 38 | 40 | 41 | 34 | 39 }
+
+/// Where the commands of a shell line are: the first word of each part, unless it belongs to the
+/// language itself. The lexer only knows some by name.
+priv fn commands(line: str, spans: [syntax.Span]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let starts = true
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        if c == ' ' || c == '\t' {
+            i += 1
+            continue
+        }
+        if c == ';' || c == '|' || c == '&' || c == '(' || c == ')' {
+            starts = c != ')'
+            i += 1
+            continue
+        }
+        let quoted = false
+        for s in spans { if (s.tone == .StringLit || s.tone == .Comment) && i >= s.start && i < s.end {
+            i = s.end
+            quoted = true
+        } }
+        if quoted {
+            starts = false
+            continue
+        }
+        let from = i
+        let assigns = false
+        while i < line.len() && !ends_word(line.byte(i)) {
+            if line.byte(i) == '=' { assigns = true }
+            i += 1
+        }
+        if i == from { i += 1 }
+        if !starts || assigns { continue }
+        let word = line[from..i]
+        if goes_on(word) { continue }
+        starts = false
+        if !is_syntax(word) && !word.starts_with("$$") && !word.starts_with("{{{") { out.push((from, i)) }
+    }
+    out
+}
+
+/// The colors of each line.
+fn Colors.runs(c: Colors, language: bx.bookmarks.Language, lines: [str]) -> Vec<Vec<bx.kit.CodeRun>> {
+    let lexer = syntax.start(if language == .Python { "python" } else { "bash" })
+    let out: Vec<Vec<bx.kit.CodeRun>> = []
+    for line in lines {
+        let spans: Vec<syntax.Span> = []
+        syntax.lex_line(mut lexer, line, mut spans)
+        let runs: Vec<bx.kit.CodeRun> = []
+        let variables = bx.bookmarks.variables(line)
+        let done: u64 = 0
+        let words = if language == .Python { [] } else { commands(line, spans) }
+        let next: u64 = 0
+        for s in spans {
+            // Shells have no numbers, only words.
+            let color = if language != .Python && s.tone == .Number { c.text } else { c.of_tone(s.tone) }
+            while next < words.len() && words[next].0 < s.end {
+                let (from, to) = words[next]
+                next += 1
+                if from < done { continue }
+                c.add(mut runs, mut done, from, c.text, variables)
+                c.add(mut runs, mut done, to, c.function, variables)
+            }
+            if s.start > done { c.add(mut runs, mut done, s.start, c.text, variables) }
+            if s.end > done { c.add(mut runs, mut done, s.end, color, variables) }
+        }
+        while next < words.len() {
+            let (from, to) = words[next]
+            next += 1
+            if from < done { continue }
+            c.add(mut runs, mut done, from, c.text, variables)
+            c.add(mut runs, mut done, to, c.function, variables)
+        }
+        c.add(mut runs, mut done, line.len(), c.text, variables)
+        out.push(move runs)
+    }
+    out
+}
+
+/// Adds a part that ends at `end`, but for the variables in it.
+priv fn Colors.add(c: Colors, mut runs: Vec<bx.kit.CodeRun>, mut done: u64, end: u64, color: bx.theme.Color, variables: [bx.bookmarks.Variable]) {
+    for v in variables {
+        if v.to <= done || v.from >= end { continue }
+        if v.from > done { runs.push(bx.kit.CodeRun { end: v.from, color }) }
+        runs.push(bx.kit.CodeRun { end: v.to, color: c.variable })
+        done = v.to
+    }
+    if done < end {
+        runs.push(bx.kit.CodeRun { end, color })
+        done = end
+    }
+}

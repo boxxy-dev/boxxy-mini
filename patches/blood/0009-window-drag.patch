@@ -1,0 +1,506 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Boxxy Mini <boxxy@localhost>
+Date: Thu, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH] ui.linux: drag between windows on Wayland
+
+---
+ pkg/ui/linux/shell_linux.h     |   1 +
+ pkg/ui/linux/wayland_linux.c   | 173 ++++++++++++++++++++++++++++++---
+ pkg/ui/linux/wayland_stubs.c   |   4 +
+ pkg/ui/linux_shell_tests.blood | 103 ++++++++++++++++++++
+ pkg/ui/window/chrome.blood     |  40 ++++++++
+ 5 files changed, 310 insertions(+), 11 deletions(-)
+
+diff --git a/pkg/ui/linux/shell_linux.h b/pkg/ui/linux/shell_linux.h
+index e976245..87b436c 100644
+--- a/pkg/ui/linux/shell_linux.h
++++ b/pkg/ui/linux/shell_linux.h
+@@ -362,6 +362,7 @@ UI_LINUX_INTERNAL void     wayland_clear_remap_backoff(LinuxShell *s);
+ UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s);
+ UI_LINUX_INTERNAL uint64_t wayland_chrome_request(LinuxShell *s, uint64_t request);
+ UI_LINUX_INTERNAL uint64_t wayland_chrome_state(const LinuxShell *s);
++UI_LINUX_INTERNAL uint64_t wayland_drag_state(const LinuxShell *s);
+ UI_LINUX_INTERNAL void     wayland_set_title(LinuxShell *s);
+ UI_LINUX_INTERNAL uint64_t wayland_set_cursor(LinuxShell *s, uint32_t kind);
+ UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMetrics *out);
+diff --git a/pkg/ui/linux/wayland_linux.c b/pkg/ui/linux/wayland_linux.c
+index 12e6b79..b3baf26 100644
+--- a/pkg/ui/linux/wayland_linux.c
++++ b/pkg/ui/linux/wayland_linux.c
+@@ -88,6 +88,10 @@ uint64_t blood_linux_chrome_state(uint64_t handle) {
+     BORROW_SHELL(s, handle);
+     return s && !s->dead && s->kind == UI_SURFACE_WAYLAND ? wayland_chrome_state(s) : 0;
+ }
++uint64_t blood_linux_drag_state(uint64_t handle) {
++    BORROW_SHELL(s, handle);
++    return s && !s->dead && s->kind == UI_SURFACE_WAYLAND ? wayland_drag_state(s) : 0;
++}
+ #endif
+ 
+ #define WL_CLIP_MAX                   (4u * 1024u * 1024u)
+@@ -105,6 +109,8 @@ typedef struct WlClipOffer {
+     char                  mime[WL_CLIP_MIME_CAP];
+     int                   rank;
+     uint64_t              self_token;
++
++    bool                  is_drag; // of ui.begin_window_drag
+ } WlClipOffer;
+ 
+ typedef struct WlClipState {
+@@ -121,6 +127,8 @@ typedef struct WlClipState {
+     char                           sel_mime[WL_CLIP_MIME_CAP];
+     int                            sel_rank;
+     struct wl_data_offer          *dnd_offer;
++    bool                           drag_here;
++    uint32_t                       drag_action;
+     WlClipOffer                    pending_offers[WL_CLIP_PENDING_CAP];
+     uint32_t                       last_serial;
+     bool                           has_serial;
+@@ -150,6 +158,38 @@ static WlClipState *wl_clip_find_locked(const LinuxShell *s) {
+     return NULL;
+ }
+ 
++// Phases match ui.DragPhase.
++enum { DRAG_NONE, DRAG_ACTIVE, DRAG_DROPPED, DRAG_OUTSIDE, DRAG_CANCELLED };
++// A drag that ends this soon after it left a window was given up there: the compositor makes it leave first.
++#define WL_DRAG_LEAVE_NS 50000000uLL
++
++// The one drag between windows of this process. Each window has a connection of its own, so the
++// compositor carries an offer that only this process knows from one to the other. All windows are
++// served by the UI thread.
++static struct {
++    uint32_t               phase;
++    const LinuxShell      *from;
++    const LinuxShell      *over;
++    struct wl_data_source *src;
++    double                 x, y;
++    uint64_t               left_ns;
++    char                   mime[WL_CLIP_MIME_CAP];
++} g_wl_drag;
++
++static void wl_drag_drop_source(void) {
++    if (g_wl_drag.src) wl_data_source_destroy(g_wl_drag.src);
++    g_wl_drag.src = NULL;
++}
++
++// Before the connection of a window goes away.
++static void wl_drag_forget(const LinuxShell *s) {
++    if (g_wl_drag.over == s) g_wl_drag.over = NULL;
++    if (g_wl_drag.from != s) return;
++    wl_drag_drop_source();
++    g_wl_drag.from = NULL;
++    if (g_wl_drag.phase == DRAG_ACTIVE) g_wl_drag.phase = DRAG_CANCELLED;
++}
++
+ static WlClipState *wl_clip_find(const LinuxShell *s) {
+     if (!s) return NULL;
+     pthread_mutex_lock(&g_wl_clip_mu);
+@@ -211,6 +251,7 @@ static WlClipState *wl_clip_acquire(LinuxShell *s) {
+ 
+ static void wl_clip_release(const LinuxShell *s) {
+     if (!s) return;
++    wl_drag_forget(s);
+     pthread_mutex_lock(&g_wl_clip_mu);
+     for (uint32_t i = 0u; i < UI_MAX_WINDOWS; i++) {
+         if (g_wl_clip[i].owner == s) {
+@@ -386,6 +427,7 @@ static void wl_clip_offer_ev(void *d, struct wl_data_offer *offer, const char *m
+     uint64_t tok = wl_clip_parse_self_mime(mime);
+     for (uint32_t i = 0u; i < WL_CLIP_PENDING_CAP; i++) {
+         if (cs->pending_offers[i].offer == offer) {
++            if (g_wl_drag.phase == DRAG_ACTIVE && strcmp(mime, g_wl_drag.mime) == 0) cs->pending_offers[i].is_drag = true;
+             if (tok != 0uLL) cs->pending_offers[i].self_token = tok;
+             else wl_clip_record_mime(
+                 cs->pending_offers[i].mime, WL_CLIP_MIME_CAP, &cs->pending_offers[i].rank, mime
+@@ -399,7 +441,10 @@ static void wl_clip_offer_ev(void *d, struct wl_data_offer *offer, const char *m
+     }
+ }
+ static void wl_clip_offer_src_actions(void *d, struct wl_data_offer *o, uint32_t a) { (void)d; (void)o; (void)a; }
+-static void wl_clip_offer_action(void *d, struct wl_data_offer *o, uint32_t a) { (void)d; (void)o; (void)a; }
++static void wl_clip_offer_action(void *d, struct wl_data_offer *o, uint32_t a) {
++    WlClipState *cs = (WlClipState *)d;
++    if (cs && cs->dnd_offer == o) cs->drag_action = a;
++}
+ static const struct wl_data_offer_listener wl_clip_offer_l = {
+     .offer = wl_clip_offer_ev,
+     .source_actions = wl_clip_offer_src_actions,
+@@ -440,16 +485,34 @@ static void wl_clip_dd_offer(void *d, struct wl_data_device *dev, struct wl_data
+     wl_data_offer_add_listener(id, &wl_clip_offer_l, cs);
+ }
+ 
++// Nothing in the window is under the pointer during a drag, but the app has to look.
++static void wl_drag_wake(const LinuxShell *s) { push_point((LinuxShell *)s, EV_MOVE, 0u, -1.0, -1.0); }
++
++static void wl_drag_at(WlClipState *cs, wl_fixed_t x, wl_fixed_t y) {
++    double us = (double)ui_scale_of(cs->owner);
++    g_wl_drag.over = cs->owner;
++    g_wl_drag.x = wl_fixed_to_double(x) / us;
++    g_wl_drag.y = wl_fixed_to_double(y) / us;
++    wl_drag_wake(cs->owner);
++}
++
+ static void wl_clip_dd_enter(void *d, struct wl_data_device *dev, uint32_t ser, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *id) {
+-    (void)dev; (void)sf; (void)x; (void)y;
++    (void)dev;
+     WlClipState *cs = (WlClipState *)d;
+     if (!cs) { if (id) wl_data_offer_destroy(id); return; }
+     if (cs->dnd_offer && cs->dnd_offer != id) wl_data_offer_destroy(cs->dnd_offer);
+     cs->dnd_offer = id;
+-    if (id) {
+-        (void)wl_clip_take_pending(cs, id, NULL, NULL, NULL);
+-        wl_data_offer_accept(id, ser, NULL);
++    cs->drag_action = 0u;
++    cs->drag_here = false;
++    if (!id) return;
++    for (uint32_t i = 0u; i < WL_CLIP_PENDING_CAP; i++) {
++        if (cs->pending_offers[i].offer == id) cs->drag_here = cs->pending_offers[i].is_drag && sf == cs->owner->wl_surf;
+     }
++    (void)wl_clip_take_pending(cs, id, NULL, NULL, NULL);
++    wl_data_offer_accept(id, ser, cs->drag_here ? g_wl_drag.mime : NULL);
++    if (!cs->drag_here) return;
++    wl_data_offer_set_actions(id, WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE, WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE);
++    wl_drag_at(cs, x, y);
+ }
+ 
+ static void wl_clip_dd_leave(void *d, struct wl_data_device *dev) {
+@@ -459,11 +522,30 @@ static void wl_clip_dd_leave(void *d, struct wl_data_device *dev) {
+         wl_data_offer_destroy(cs->dnd_offer);
+         cs->dnd_offer = NULL;
+     }
++    if (!cs || !cs->drag_here) return;
++    cs->drag_here = false;
++    if (g_wl_drag.over != cs->owner) return;
++    g_wl_drag.over = NULL;
++    g_wl_drag.left_ns = mono_ns();
++    wl_drag_wake(cs->owner);
+ }
+ static void wl_clip_dd_motion(void *d, struct wl_data_device *dev, uint32_t tm, wl_fixed_t x, wl_fixed_t y) {
+-    (void)d; (void)dev; (void)tm; (void)x; (void)y;
++    (void)dev; (void)tm;
++    WlClipState *cs = (WlClipState *)d;
++    if (cs && cs->drag_here) wl_drag_at(cs, x, y);
++}
++static void wl_clip_dd_drop(void *d, struct wl_data_device *dev) {
++    (void)dev;
++    WlClipState *cs = (WlClipState *)d;
++    if (!cs || !cs->drag_here || g_wl_drag.phase != DRAG_ACTIVE) return;
++    cs->drag_here = false;
++    g_wl_drag.phase = DRAG_DROPPED;
++    // Without an action, finishing is a protocol error.
++    if (cs->drag_action) wl_data_offer_finish(cs->dnd_offer);
++    wl_data_offer_destroy(cs->dnd_offer);
++    cs->dnd_offer = NULL;
++    wl_drag_wake(cs->owner);
+ }
+-static void wl_clip_dd_drop(void *d, struct wl_data_device *dev) { (void)d; (void)dev; }
+ 
+ static void wl_clip_dd_selection(void *d, struct wl_data_device *dev, struct wl_data_offer *id) {
+     (void)dev;
+@@ -716,6 +798,34 @@ static const struct wl_data_source_listener wl_clip_ds_l = {
+     .action = wl_clip_ds_action,
+ };
+ 
++static void wl_drag_src_send(void *d, struct wl_data_source *src, const char *mime, int32_t fd) {
++    (void)d; (void)src; (void)mime;
++    if (fd >= 0) close(fd);
++}
++static void wl_drag_src_cancelled(void *d, struct wl_data_source *src) {
++    (void)d;
++    if (g_wl_drag.src != src) { wl_data_source_destroy(src); return; }
++    if (g_wl_drag.phase == DRAG_ACTIVE) {
++        bool given_up = g_wl_drag.over || mono_ns() - g_wl_drag.left_ns < WL_DRAG_LEAVE_NS;
++        g_wl_drag.phase = given_up ? DRAG_CANCELLED : DRAG_OUTSIDE;
++        g_wl_drag.over = NULL;
++        wl_drag_wake(g_wl_drag.from);
++    }
++    wl_drag_drop_source();
++}
++static void wl_drag_src_finished(void *d, struct wl_data_source *src) {
++    (void)d;
++    if (g_wl_drag.src == src) wl_drag_drop_source();
++}
++static const struct wl_data_source_listener wl_drag_src_l = {
++    .target = wl_clip_ds_target,
++    .send = wl_drag_src_send,
++    .cancelled = wl_drag_src_cancelled,
++    .dnd_drop_performed = wl_clip_ds_dnd_drop,
++    .dnd_finished = wl_drag_src_finished,
++    .action = wl_clip_ds_action,
++};
++
+ static void wl_clip_ensure_device(LinuxShell *s) {
+     if (!s || !s->wl_seat) return;
+     WlClipState *cs = wl_clip_find(s);
+@@ -929,14 +1039,45 @@ static uint64_t hide_pointer(LinuxShell *s) {
+     return 1;
+ }
+ 
+-// The compositor takes the pointer for the move and never reports the release, so every press
++// The compositor takes the pointer for a move or a drag and never reports the release, so every press
+ // ends here, outside the window, where it clicks nothing.
+-static void chrome_start_move(LinuxShell *s) {
++static void end_presses(LinuxShell *s) {
+     s->move_armed = false;
+     for (uint32_t btn = UI_BUTTON_LEFT; btn <= UI_BUTTON_MIDDLE; btn++) {
+         if (s->ptr_buttons & (1u << btn)) push_point(s, EV_UP, xkb_mods(s->xkb_st) | (btn << UI_BUTTON_SHIFT), -1.0, -1.0);
+     }
+     s->ptr_buttons = 0u;
++}
++
++static uint64_t begin_drag(LinuxShell *s) {
++    static uint32_t drags;
++    WlClipState *cs = wl_clip_find(s);
++    if (s->dead || !s->wl_surf || !(s->ptr_buttons & (1u << UI_BUTTON_LEFT)) || g_wl_drag.phase == DRAG_ACTIVE) return 0;
++    if (!cs || !cs->dev || cs->mgr_ver < WL_DATA_SOURCE_SET_ACTIONS_SINCE_VERSION) return 0;
++    wl_drag_drop_source();
++    struct wl_data_source *src = wl_data_device_manager_create_data_source(cs->mgr);
++    if (!src) return 0;
++    g_wl_drag.phase = DRAG_ACTIVE;
++    g_wl_drag.from = s;
++    // A pointer that is outside already never leaves.
++    bool inside = s->ptr_x >= 0.0 && s->ptr_y >= 0.0 && s->ptr_x < (double)s->w_pt && s->ptr_y < (double)s->h_pt;
++    g_wl_drag.over = inside ? s : NULL;
++    g_wl_drag.src = src;
++    g_wl_drag.x = s->ptr_x;
++    g_wl_drag.y = s->ptr_y;
++    g_wl_drag.left_ns = 0uLL;
++    snprintf(g_wl_drag.mime, sizeof(g_wl_drag.mime), "application/x-blood-drag-%lx-%x-%llx", (unsigned long)getpid(), ++drags, (unsigned long long)mono_ns());
++    wl_data_source_add_listener(src, &wl_drag_src_l, NULL);
++    wl_data_source_offer(src, g_wl_drag.mime);
++    wl_data_source_set_actions(src, WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE);
++    wl_data_device_start_drag(cs->dev, src, s->wl_surf, NULL, s->press_serial);
++    end_presses(s);
++    if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) { shell_die(s); return 0; }
++    return 1;
++}
++
++static void chrome_start_move(LinuxShell *s) {
++    end_presses(s);
+     xdg_toplevel_move(s->xdg_top, s->wl_seat, s->press_serial);
+     if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) shell_die(s);
+ }
+@@ -1509,7 +1650,7 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
+     } else if (strcmp(iface, wl_data_device_manager_interface.name) == 0) {
+         WlClipState *cs = wl_clip_find(s);
+         if (cs && !cs->mgr) {
+-            uint32_t bind_ver = ver < 2u ? ver : 2u;
++            uint32_t bind_ver = ver < 3u ? ver : 3u;
+             cs->mgr = wl_registry_bind(reg, name, &wl_data_device_manager_interface, bind_ver);
+             if (cs->mgr) {
+                 cs->mgr_ver = bind_ver;
+@@ -1947,10 +2088,12 @@ static uint64_t set_blur(LinuxShell *s, bool on) {
+     return 1;
+ }
+ 
+-// Requests match ui.begin_window_move, ui.minimize_window, ui.toggle_maximized and ui.set_window_blur.
++// Requests match ui.begin_window_move, ui.minimize_window, ui.toggle_maximized, ui.hide_pointer,
++// ui.set_window_blur and ui.begin_window_drag.
+ UI_LINUX_INTERNAL uint64_t wayland_chrome_request(LinuxShell *s, uint64_t request) {
+     if (!s->dead && request == 4u) return hide_pointer(s);
+     if (request == 5u || request == 6u) return set_blur(s, request == 5u);
++    if (request == 7u) return begin_drag(s);
+     if (s->dead || !s->xdg_top || !s->own_titlebar) return 0;
+     switch (request) {
+         case 1u:
+@@ -1971,6 +2114,14 @@ UI_LINUX_INTERNAL uint64_t wayland_chrome_request(LinuxShell *s, uint64_t reques
+     return 1;
+ }
+ 
++// The phase, whether the pointer is over this window, and where in 1/16 points: see ui.window_drag.
++UI_LINUX_INTERNAL uint64_t wayland_drag_state(const LinuxShell *s) {
++    if (g_wl_drag.over != s) return g_wl_drag.phase;
++    uint64_t x = (uint64_t)llround(fmax(g_wl_drag.x, 0.0) * 16.0) & 0xfffffffuLL;
++    uint64_t y = (uint64_t)llround(fmax(g_wl_drag.y, 0.0) * 16.0) & 0xfffffffuLL;
++    return g_wl_drag.phase | 8u | x << 8 | y << 36;
++}
++
+ // Bits match ui.ChromeState.
+ UI_LINUX_INTERNAL uint64_t wayland_chrome_state(const LinuxShell *s) {
+     return (s->own_titlebar && s->xdg_top ? 1u : 0u) | (s->acked_max ? 2u : 0u) |
+diff --git a/pkg/ui/linux/wayland_stubs.c b/pkg/ui/linux/wayland_stubs.c
+index 0e1dc38..3100839 100644
+--- a/pkg/ui/linux/wayland_stubs.c
++++ b/pkg/ui/linux/wayland_stubs.c
+@@ -25,4 +25,8 @@ uint64_t blood_linux_chrome_state(uint64_t handle) {
+     (void)handle;
+     return 0;
+ }
++uint64_t blood_linux_drag_state(uint64_t handle) {
++    (void)handle;
++    return 0;
++}
+ #endif
+diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
+index 7bf92ba..3c4f752 100644
+--- a/pkg/ui/linux_shell_tests.blood
++++ b/pkg/ui/linux_shell_tests.blood
+@@ -7514,6 +7514,109 @@ int main(void) {
+     }
+ }
+ 
++test "a drag between Wayland windows tells where it is and how it ended" {
++    if std.os.target_os() != 0 { return }
++    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
++        // No compositor answers: every event is made here.
++        let probe = r##"#include "pkg/ui/linux/shell_linux.c"
++#include <assert.h>
++#include <sys/socket.h>
++
++void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
++
++static LinuxShell a = { .kind = UI_SURFACE_WAYLAND, .w_pt = 600u, .h_pt = 400u, .ui_scale = 1.0f, .mu = PTHREAD_MUTEX_INITIALIZER, .wake_fds = { -1, -1 } };
++static LinuxShell b = { .kind = UI_SURFACE_WAYLAND, .w_pt = 600u, .h_pt = 400u, .ui_scale = 2.0f, .mu = PTHREAD_MUTEX_INITIALIZER, .wake_fds = { -1, -1 } };
++
++static void open_shell(LinuxShell *s) {
++    int sv[2];
++    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
++    ui_shell_core_init(&s->core, true);
++    s->wl_dpy = wl_display_connect_to_fd(sv[0]);
++    s->wl_reg = wl_display_get_registry(s->wl_dpy);
++    s->wl_comp = wl_registry_bind(s->wl_reg, 1, &wl_compositor_interface, 4);
++    s->wl_seat = wl_registry_bind(s->wl_reg, 3, &wl_seat_interface, 5);
++    s->wl_ptr = wl_seat_get_pointer(s->wl_seat);
++    s->wl_surf = wl_compositor_create_surface(s->wl_comp);
++    WlClipState *cs = wl_clip_acquire(s);
++    cs->mgr = wl_registry_bind(s->wl_reg, 4, &wl_data_device_manager_interface, 3);
++    cs->mgr_ver = 3u;
++    wl_clip_ensure_device(s);
++}
++static void press(LinuxShell *s) { ptr_button(s, s->wl_ptr, 7u, 0u, 0x110u, WL_POINTER_BUTTON_STATE_PRESSED); }
++// The compositor offers what is dragged to a window as the pointer comes in.
++static struct wl_data_offer *enter(LinuxShell *s, const char *mime, int x, int y) {
++    WlClipState *cs = wl_clip_find(s);
++    struct wl_data_offer *id = (struct wl_data_offer *)wl_proxy_create((struct wl_proxy *)cs->dev, &wl_data_offer_interface);
++    wl_clip_dd_offer(cs, cs->dev, id);
++    wl_clip_offer_ev(cs, id, mime);
++    wl_clip_dd_enter(cs, cs->dev, 9u, s->wl_surf, wl_fixed_from_int(x), wl_fixed_from_int(y), id);
++    return id;
++}
++static uint64_t at(uint64_t phase, uint64_t x, uint64_t y) { return phase | 8u | (x * 16u) << 8 | (y * 16u) << 36; }
++
++int main(void) {
++    open_shell(&a);
++    open_shell(&b);
++    WlClipState *ca = wl_clip_find(&a), *cb = wl_clip_find(&b);
++
++    // It needs the button, and ends the press outside the window.
++    assert(wayland_chrome_request(&a, 7u) == 0 && wayland_drag_state(&a) == DRAG_NONE);
++    press(&a);
++    a.head = a.tail;
++    assert(wayland_chrome_request(&a, 7u) == 1 && a.ptr_buttons == 0u);
++    assert(a.inbox[a.head % INBOX_CAP].kind == EV_UP && a.inbox[a.head % INBOX_CAP].a == -16);
++    press(&b);
++    assert(wayland_chrome_request(&b, 7u) == 0);
++
++    // The window below the pointer knows where it is, and something foreign is not ours.
++    enter(&a, g_wl_drag.mime, 30, 20);
++    assert(wayland_drag_state(&a) == at(DRAG_ACTIVE, 30, 20) && wayland_drag_state(&b) == DRAG_ACTIVE);
++    wl_clip_dd_leave(ca, ca->dev);
++    assert(wayland_drag_state(&a) == DRAG_ACTIVE);
++    enter(&b, "text/plain", 1, 1);
++    assert(!cb->drag_here && wayland_drag_state(&b) == DRAG_ACTIVE);
++    wl_clip_dd_leave(cb, cb->dev);
++    struct wl_data_offer *id = enter(&b, g_wl_drag.mime, 100, 40);
++    wl_clip_offer_action(cb, id, WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE);
++    b.head = b.tail;
++    wl_clip_dd_motion(cb, cb->dev, 0u, wl_fixed_from_int(120), wl_fixed_from_int(60));
++    assert(wayland_drag_state(&b) == at(DRAG_ACTIVE, 60, 30) && b.head != b.tail);
++    wl_clip_dd_drop(cb, cb->dev);
++    assert(wayland_drag_state(&b) == at(DRAG_DROPPED, 60, 30) && wayland_drag_state(&a) == DRAG_DROPPED);
++    wl_drag_src_finished(NULL, g_wl_drag.src);
++    assert(!g_wl_drag.src && !cb->dnd_offer);
++
++    // Over a window it was given up, also if it has just left it. Anywhere else it was let go outside.
++    for (int i = 0; i < 3; i++) {
++        press(&a);
++        assert(wayland_chrome_request(&a, 7u) == 1);
++        enter(&b, g_wl_drag.mime, 1, 1);
++        if (i > 0) wl_clip_dd_leave(cb, cb->dev);
++        if (i > 1) g_wl_drag.left_ns -= WL_DRAG_LEAVE_NS;
++        wl_drag_src_cancelled(NULL, g_wl_drag.src);
++        assert(wayland_drag_state(&a) == (i > 1 ? DRAG_OUTSIDE : DRAG_CANCELLED) && !g_wl_drag.src);
++    }
++
++    // It can start outside of the window, where the button took the pointer.
++    press(&a);
++    ptr_motion(&a, a.wl_ptr, 0u, wl_fixed_from_int(40), wl_fixed_from_int(-9));
++    assert(wayland_chrome_request(&a, 7u) == 1 && wayland_drag_state(&a) == DRAG_ACTIVE);
++    wl_drag_src_cancelled(NULL, g_wl_drag.src);
++    assert(wayland_drag_state(&a) == DRAG_OUTSIDE);
++    a.ptr_x = a.ptr_y = 5.0;
++
++    // The window that it came from can close.
++    press(&a);
++    assert(wayland_chrome_request(&a, 7u) == 1);
++    wl_clip_release(&a);
++    assert(wayland_drag_state(&b) == DRAG_CANCELLED && !g_wl_drag.src);
++    return 0;
++}
++"##
++        assert run_wayland_probe(probe)?
++    }
++}
++
+ test "a Wayland window with its own title bar moves, resizes, minimizes and maximizes, and blurs inside its corners" {
+     if std.os.target_os() != 0 { return }
+     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+diff --git a/pkg/ui/window/chrome.blood b/pkg/ui/window/chrome.blood
+index 9469bdc..17f5e17 100644
+--- a/pkg/ui/window/chrome.blood
++++ b/pkg/ui/window/chrome.blood
+@@ -34,6 +34,7 @@ pub extern service ChromeHost {
+     priv fn stage(flags: u64, corner_pt: u64) = "blood_linux_stage_chrome"
+     priv fn request(handle: u64, request: u64) -> u64 = "blood_linux_chrome_request"
+     priv fn state(handle: u64) -> u64 = "blood_linux_chrome_state"
++    priv fn drag(handle: u64) -> u64 = "blood_linux_drag_state"
+     priv fn stage_app_id(id: [u8]) = "blood_linux_stage_app_id"
+     priv fn stage_snapshot(path: [u8], frames: u64) = "blood_linux_stage_snapshot"
+     priv fn blend_srgb(on: u64) = "blood_linux_blend_srgb"
+@@ -99,6 +100,45 @@ pub fn begin_window_move(handle: u64) -> bool needs { ui.ChromeHost } {
+     handle != 0 && ui.ChromeHost.request(handle, 1) == 1
+ }
+ 
++/// How far a drag between windows is.
++@derive(Copy, Eq, Show)
++pub enum DragPhase {
++    None
++    Active
++    /// Let go over one of the program's windows.
++    Dropped
++    /// Let go anywhere else.
++    Outside
++    /// Given up, for example with Escape.
++    Cancelled
++}
++
++/// A drag between the windows of this program, as one of them sees it.
++@derive(Copy, Eq, Show)
++pub struct WindowDrag {
++    pub phase: ui.DragPhase = .None
++    /// Where the pointer is in this window, in points. None while it is elsewhere.
++    pub at: Option<(f32, f32)> = .None
++}
++
++/// Starts to drag something out of the window, while the left button is down: a tab, for example. A
++/// window only hears of the pointer above it, also on Wayland, where no window knows where the others
++/// are. The press ends at once and no window sees the pointer until the drag is over, so ask
++/// `window_drag` after each turn of the loop. What moves is up to the program. False where the system
++/// can't: on X11 and outside Linux.
++pub fn begin_window_drag(handle: u64) -> bool needs { ui.ChromeHost } {
++    handle != 0 && ui.ChromeHost.request(handle, 7) == 1
++}
++
++/// The current or last drag of `begin_window_drag`, for the window behind `handle`.
++pub fn window_drag(handle: u64) -> ui.WindowDrag needs { ui.ChromeHost } {
++    if handle == 0 { return ui.WindowDrag {} }
++    let bits = ui.ChromeHost.drag(handle)
++    let phase: ui.DragPhase = match bits & 7 { 1 => .Active, 2 => .Dropped, 3 => .Outside, 4 => .Cancelled, _ => .None }
++    let at: Option<(f32, f32)> = if (bits & 8) == 0 { .None } else { .Some((((bits >> 8) & 0xfffffff).to_f32() / 16.0, (bits >> 36).to_f32() / 16.0)) }
++    ui.WindowDrag { phase, at }
++}
++
+ /// Asks to minimize the window; the compositor may ignore it.
+ pub fn minimize_window(handle: u64) -> bool needs { ui.ChromeHost } {
+     handle != 0 && ui.ChromeHost.request(handle, 2) == 1
+-- 
+2.98.0
+

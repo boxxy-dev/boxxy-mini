@@ -1,0 +1,72 @@
+/// OKLCH, where the same lightness looks equally light in every hue.
+namespace bx.theme
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Oklch {
+    /// From 0 to 1.
+    pub lightness: f32
+    /// 0 is gray, and about 0.32 the most that sRGB can show.
+    pub chroma: f32
+    /// In degrees, from 0 to 360.
+    pub hue: f32
+}
+
+priv const DEGREES: f32 = 57.29578
+priv const HUE_STEPS: u64 = 14
+
+pub fn Rgb.oklch(c: Rgb) -> Oklch {
+    let v = c.color()
+    let l = std.f32.cbrt(0.41222147 * v.r + 0.53633255 * v.g + 0.051445995 * v.b)
+    let m = std.f32.cbrt(0.2119035 * v.r + 0.6806995 * v.g + 0.10739696 * v.b)
+    let s = std.f32.cbrt(0.08830246 * v.r + 0.28171885 * v.g + 0.6299787 * v.b)
+    let lightness = 0.21045426 * l + 0.7936178 * m - 0.004072047 * s
+    let a = 1.9779985 * l - 2.4285922 * m + 0.4505937 * s
+    let b = 0.025904037 * l + 0.78277177 * m - 0.80867577 * s
+    let chroma = std.f32.hypot(a, b)
+    let hue = if chroma < 0.0001 { 0.0 } else { std.f32.rem_euclid(std.f32.atan2(b, a) * DEGREES, 360.0) }
+    Oklch { lightness: std.f32.clamp(lightness, 0.0, 1.0), chroma, hue }
+}
+
+/// The sRGB color. One that the screen can't show gets paler and keeps its lightness and hue.
+pub fn Oklch.rgb(c: Oklch) -> Rgb {
+    let hue = std.f32.rem_euclid(c.hue, 360.0) / DEGREES
+    let color = unclamped(c.lightness, c.chroma, hue)
+    if !shows(color) {
+        let low: f32 = 0.0
+        let high = c.chroma
+        for _ in 0..HUE_STEPS {
+            let middle = (low + high) / 2.0
+            if shows(unclamped(c.lightness, middle, hue)) { low = middle } else { high = middle }
+        }
+        color = unclamped(c.lightness, low, hue)
+    }
+    color.rgb()
+}
+
+priv fn unclamped(lightness: f32, chroma: f32, hue: f32) -> Color {
+    let a = chroma * std.f32.cos(hue)
+    let b = chroma * std.f32.sin(hue)
+    let l = cube(lightness + 0.39633778 * a + 0.21580376 * b)
+    let m = cube(lightness - 0.10556135 * a - 0.06385417 * b)
+    let s = cube(lightness - 0.08948418 * a - 1.2914855 * b)
+    Color {
+        r: 4.0767417 * l - 3.3077116 * m + 0.23096994 * s
+        g: 2.6097574 * m - 1.268438 * l - 0.3413194 * s
+        b: 1.7076147 * s - 0.0041960863 * l - 0.7034186 * m
+        a: 1.0
+    }
+}
+
+priv fn cube(x: f32) -> f32 { x * x * x }
+
+priv fn shows(c: Color) -> bool {
+    for part in [c.r, c.g, c.b] { if part < -0.0001 || part > 1.0001 { return false } }
+    true
+}
+
+/// This color light or dark enough for text and icons on a dark or a light card, in the same hue.
+pub fn Rgb.readable_on(c: Rgb, dark: bool) -> Rgb {
+    let lch = c.oklch()
+    if dark { lch.lightness = std.f32.max(lch.lightness, 0.74) } else { lch.lightness = std.f32.min(lch.lightness, 0.52) }
+    lch.rgb()
+}

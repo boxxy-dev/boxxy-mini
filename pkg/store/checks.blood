@@ -1,0 +1,59 @@
+/// When to look for updates without being asked, and which of them the user doesn't want to hear about.
+namespace bx.store
+
+/// Remembered across restarts.
+@derive(std.Json, std.Default)
+priv struct Memory {
+    /// Seconds since 1970, or 0.
+    last_check: i64 = 0
+    /// The checksums of the updates that were dismissed, by the names of their themes.
+    dismissed: Map<str, str> = Map.new()
+}
+
+pub struct Checks { priv path: str, priv memory: Memory }
+
+priv const CHECKS: str = "checks.json"
+priv const SECOND: u64 = 1_000_000_000
+/// After the start of the program.
+pub const SETTLE: u64 = 25 * SECOND
+priv const INTERVAL: u64 = 12 * 3600 * SECOND
+/// So that not all computers ask at the same time.
+priv const SPREAD: u64 = 600 * SECOND
+priv const PAUSE_SECONDS: i64 = 6 * 3600
+
+pub fn open_checks(cache: str) -> Checks needs { std.sys.Fs } {
+    let path = std.path.join(cache, CHECKS)
+    Checks { memory: (try std.json.decode<Memory>(std.sys.Fs.read_text(path) ?? "")).ok() ?? Memory {}, path }
+}
+
+/// When to look again. `chance` is any number.
+pub fn next_check(now: u64, chance: u64) -> u64 { now + INTERVAL + chance % SPREAD }
+
+/// Whether the last check is long enough ago, at `now` in seconds since 1970. A clock that was wrong for a
+/// while must not stop the checks.
+pub fn Checks.may_check(c: Checks, now: i64) -> bool { now < c.memory.last_check || now - c.memory.last_check >= PAUSE_SECONDS }
+
+/// Call it before a check, so that failures count too.
+pub fn Checks.begin(mut c: Checks, now: i64) needs { std.sys.Fs } {
+    c.memory.last_check = now
+    c.save()
+}
+
+pub fn Checks.is_dismissed(c: Checks, item: Item) -> bool { c.memory.dismissed.get_cloned_str(item.theme.id) == .Some(item.sum.clone()) }
+
+/// Stays quiet about these until there is something newer.
+pub fn Checks.dismiss(mut c: Checks, items: [Item]) needs { std.sys.Fs } {
+    let is_new = false
+    for item in items {
+        if c.is_dismissed(item) { continue }
+        c.memory.dismissed.insert(item.theme.id.clone(), item.sum.clone())
+        is_new = true
+    }
+    if is_new { c.save() }
+}
+
+priv fn Checks.save(c: Checks) needs { std.sys.Fs } {
+    // Nothing is lost without it but the pause.
+    let _ = try std.sys.Fs.make_dir_all(std.path.parent(c.path) ?? "/")
+    let _ = try bx.core.save(c.path, std.bytes.of_str(std.json.encode(c.memory)))
+}

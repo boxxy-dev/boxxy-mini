@@ -1,0 +1,9 @@
+Package {
+    name: "bx.keys"
+    caps: []
+    test_caps: [.Env, .Fs]
+    deps: [
+        Dep { name: "bx.core", caps: [] }
+        Dep { name: "toml", source: .Blood, caps: [] }
+    ]
+}

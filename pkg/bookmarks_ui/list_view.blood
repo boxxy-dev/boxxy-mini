@@ -1,0 +1,150 @@
+/// Draws the page: the search, the bookmarks, and the button for a new one.
+namespace bx.bookmarks_ui
+
+const PAGE: str = "bookmarks"
+const SEARCH: str = "search"
+priv const ROW: f32 = 40.0
+priv const ROW_GAP: f32 = 2.0
+priv const DOTS: f32 = 28.0
+priv const DOTS_ICON: bx.icons.Want = bx.icons.Want { icon: .ViewMore, size: 16.0 }
+/// How far left of its handle a drag may go before it no longer moves the row.
+priv const DRAG_MARGIN: f32 = 24.0
+
+/// The icons of the page and of what opens from it, besides those of the widgets.
+pub fn wants() -> Vec<bx.icons.Want> {
+    let out = [bx.icons.Want { icon: .UserBookmarks, size: 48.0 }, bx.icons.Want { icon: .EditFind, size: 24.0 }, bx.icons.Want { icon: .DragHandle, size: 14.0 }]
+    for icon in [bx.icons.Icon.DialogWarning, .Console, .Python, .ViewMore, .TabNew, .DocumentEdit, .EditCopy, .UserTrash, .ObjectSelect, .BuildCircle, .Plus] { out.push(bx.icons.Want { icon, size: 16.0 }) }
+    for icon in [bx.icons.Icon.Console, .Python] { out.push(bx.icons.Want { icon, size: 20.0 }) }
+    out
+}
+
+fn icon_of(l: bx.bookmarks.Language) -> bx.icons.Icon { if l == .Python { .Python } else { .Console } }
+
+/// `width` is how wide the page is.
+pub fn Bookmarks.page(b: Bookmarks, k: bx.kit.Kit, width: f32, mut v: ui.View<Event>) {
+    let t = k.tokens
+    let dim = t.sidebar_text.alpha(0.55)
+    v.col(PAGE, ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 12.0 } }) { mut v =>
+        if b.rows.is_empty() {
+            v.col("empty", ui.Box { h: .Fill, gap: 12.0, align: .Center, justify: .Center, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
+                k.icon(mut v, "icon", bx.icons.Want { icon: .UserBookmarks, size: 48.0 }, dim)
+                k.text(mut v, "title", "No Bookmarks Yet", bx.theme.TITLE_3, t.sidebar_text)
+                k.text(mut v, "text", "Save Bash or Python scripts with {{{variable}}} placeholders for one-click execution in your active terminal.", bx.theme.CAPTION, dim, .Center)
+                v.col("space", ui.Box { w: .Hug, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { mut v => new_button(k, mut v, .Hug, .New) }
+            }
+            return
+        }
+        v.key(.Escape, ui.Mods {}, .LeaveSearch)
+        k.search_field(mut v, SEARCH, bx.kit.SearchField { hint: "Search bookmarks...", below: t.sidebar }, b.search, .ClearSearch, |move e| .Search(move e))
+        if b.found.is_empty() {
+            v.col("none", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+                k.icon(mut v, "icon", bx.icons.Want { icon: .EditFind, size: 24.0 }, dim)
+                k.text(mut v, "text", "No matching bookmarks", bx.theme.BODY, dim)
+            }
+        } else {
+            // Rows of a search are not in the places that a drag would save.
+            let movable = b.search.text.value.trim().is_empty() && b.rows.len() > 1
+            k.scroll(mut v, "list", ui.Box { h: .Fill, gap: ROW_GAP, pad: ui.Insets { left: 0.0, top: 0.0, right: 4.0, bottom: 4.0 } }) { mut v =>
+                for i in 0..b.found.len() { b.row(k, mut v, i, movable, width - 24.0) }
+            }
+        }
+        new_button(k, mut v, .Fill, .New)
+    }
+}
+
+priv fn new_button<Msg>(k: bx.kit.Kit, mut v: ui.View<Msg>, width: ui.Sizing, move msg: Msg) {
+    k.button(mut v, "new", bx.kit.Button { label: "+ New", tone: .Suggested, width, name: "New Bookmark" }, move msg)
+}
+
+/// What the menu of a row opens below: its left edge is the menu's. `page` is where the page is drawn.
+fn menu_anchor(page: ui.Id, place: u64) -> ui.Id { page.child(PAGE).child("list").index(place).child("menu").child("edge") }
+
+/// The place that a drag has in the list, or none beside it. `x` and `y` are in the handle, which stays
+/// where it is.
+fn target(place: u64, count: u64, x: f32, y: f32, width: f32) -> Option<u64> {
+    let to = place.to_f32() + std.f32.round((y - ROW / 2.0) / (ROW + ROW_GAP))
+    // One row past either end still means that end.
+    if x < 0.0 - DRAG_MARGIN || x > width || to < -1.0 || to > count.to_f32() { return .None }
+    .Some(std.num.clamp<f32>(to, 0.0, count.to_f32() - 1.0).to_u64())
+}
+
+/// What is on a row, which is lit while it is used or under the pointer.
+priv fn ink(t: bx.theme.Tokens, lit: bool, rest: bx.theme.Color) -> ui.Style {
+    ui.Style { color: .Some(bx.kit.paint(if lit { t.hover_text } else { rest })), hover_color: .Some(bx.kit.paint(t.hover_text)), inherit_hover: true }
+}
+
+priv fn Bookmarks.row(b: Bookmarks, k: bx.kit.Kit, mut v: ui.View<Event>, place: u64, movable: bool, width: f32) {
+    let t = k.tokens
+    let r = b.rows[b.found[place]]
+    let dragged = b.drag is .Some(d) && d.id == r.item.id
+    // The open menu keeps its row lit.
+    let has_menu = b.menu is .Some(m) && m.id == r.item.id
+    let lit = dragged || has_menu
+    let missing = r.item.script is .None
+    let shown: f32 = if lit { 1.0 } else { 0.0 }
+    let line: Option<f32> = .None
+    let near = false
+    if b.drag is .Some(d) && d.to is .Some(to) && b.at(d.id) is .Some(from) {
+        if to == place && !dragged { line = .Some(if from < place { ROW - 1.0 } else { 0.0 }) }
+        // The row after the target, so that the list scrolls on.
+        near = place == if to < from { to - std.num.min(to, 1u64) } else { std.num.min(to + 1, b.rows.len() - 1) }
+    }
+    v.stack_ix(place, ui.Box { h: .Fixed(ROW), style: v.style(ui.Style { bg: .Some(ui.Color.clear()), reveal: near }) }) { mut v =>
+        let face = bx.kit.shaded(ui.Style {
+            radius: 10.0, bg: .Some(bx.kit.paint(t.hover)), border: .Some(bx.kit.paint(t.control_border)), border_w: t.border
+            opacity: shown, hover_opacity: .Some(1.0), inherit_hover: true
+        }, t.shadow_control)
+        v.rect("face", ui.Box { h: .Fill, style: v.style(face) })
+        v.row("content", ui.Box { h: .Fill, gap: 4.0, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
+            v.row("handle", ui.Box { w: .Fixed(24.0), h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { opacity: if movable { 1.0 } else { 0.35 } }) }) { mut v =>
+                k.icon_styled(mut v, "icon", bx.icons.Want { icon: .DragHandle, size: 14.0 }, ink(t, lit, t.sidebar_text.alpha(0.55)))
+            }
+            v.row("item", ui.Box { h: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                k.icon_styled(mut v, "icon", bx.icons.Want { icon: if missing { .DialogWarning } else { icon_of(r.language) }, size: 16.0 }, ink(t, lit, if missing { t.warning.text } else { t.sidebar_text }))
+                v.text_box("name", r.item.name, .Fill, .Fixed(k.line_of(bx.theme.BODY)), v.style(ui.Style { font: k.font(bx.theme.BODY), ..ink(t, lit, t.sidebar_text) }))
+                if r.variables > 0 {
+                    let look = ui.Style { radius: 4.0, bg: .Some(bx.kit.paint(t.card)), border: .Some(bx.kit.paint(t.control_border)), border_w: t.thin_border }
+                    v.row("count", ui.Box { w: .Hug, pad: ui.Insets.xy(5.0, 1.0), style: v.style(look) }) { mut v =>
+                        v.text("text", "{${r.variables}}", v.style(ui.Style { font: k.mono(bx.theme.CAPTION), color: .Some(bx.kit.paint(t.highlight_readable)) }))
+                    }
+                }
+            }
+            v.row("dots", ui.Box { align: .Center, justify: .Center, ..ui.Box.fixed(DOTS, DOTS) }) { mut v =>
+                k.icon_styled(mut v, "icon", DOTS_ICON, ui.Style { opacity: shown, hover_opacity: .Some(1.0), ..ink(t, lit, t.hover_text) })
+            }
+        }
+        // What can be pressed lies over all that, or its parts would light up on their own.
+        v.row("parts", ui.Box { h: .Fill, align: .Center, justify: .SpaceBetween, pad: ui.Insets { left: 0.0, top: 0.0, right: 6.0, bottom: 0.0 }, style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
+            v.rect("handle", ui.Box { w: .Fixed(24.0), h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+            if movable {
+                let count = b.rows.len()
+                let asks = ui.InputMask.of(.Down).with(.Up).with(.Cancel)
+                v.on_input_masked(if dragged { asks.with(.Move) } else { asks }, |move e| match e.kind {
+                    .Down { button: .Left, .. } => .Send(.Drag { id: r.item.id.clone(), to: .Some(place) })
+                    .Move => .Send(.Drag { id: r.item.id.clone(), to: target(place, count, e.x, e.y, width) })
+                    .Up { .. } => .Send(.Drop(true))
+                    .Cancel => .Send(.Drop(false))
+                    _ => .Pass
+                })
+            }
+            let round = ui.Style { corners: .Circle, bg: .Some(if has_menu { bx.kit.paint(t.window) } else { ui.Color.clear() }), hover_bg: .Some(bx.kit.paint(t.window)), focus_ring_only: true }
+            v.row("more", ui.Box { align: .Center, justify: .Center, style: v.style(round), ..ui.Box.fixed(DOTS, DOTS) }) { mut v =>
+                k.icon_styled(mut v, "icon", DOTS_ICON, ui.Style { color: .Some(bx.kit.paint(t.window_text)), opacity: if has_menu { 1.0 } else { 0.0 }, hover_opacity: .Some(1.0), inherit_hover: true })
+            }
+            v.on_click(.OpenMenu(r.item.id.clone()))
+            v.describe_click_label("Bookmark Options")
+        }
+        if has_menu {
+            // In the middle below the dots.
+            let left = width - 4.0 - 6.0 - (DOTS + bx.kit.MENU_WIDTH) * 0.5
+            v.row("menu", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left, top: 0.0, right: 0.0, bottom: 0.0, specified: true }, style: v.style(ui.Style { blocks_input: false }) }) { mut v => v.spacer("edge", .Fixed(1.0), .Fixed(DOTS)) }
+        }
+        if line is .Some(y) {
+            v.col("place", ui.Box { pad: ui.Insets { left: 0.0, top: y, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                v.rect("line", ui.Box { h: .Fixed(3.0), style: v.style(ui.Style { radius: 1.5, bg: .Some(bx.kit.paint(t.accent)) }) })
+            }
+        }
+    }
+    v.on_click(.Fetch { id: r.item.id.clone(), use: .Run })
+    v.describe_click_label("Run ${r.item.name}")
+}

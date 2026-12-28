@@ -1,0 +1,100 @@
+/// Boxes over the content: popups at a control or at the pointer, and menus.
+namespace bx.kit
+
+@derive(Copy)
+pub struct Popup {
+    pub at: ui.Float
+    pub width: ui.Sizing = .Hug
+    pub min_width: f32 = 0.0
+    pub max_width: f32 = 0.0
+    pub pad: f32 = 0.0
+    pub gap: f32 = 0.0
+}
+
+/// A box that lies over everything declared before it, so declare it last in the root of the window, a
+/// stack. `close` comes when the user presses beside it, or Escape.
+@inline
+pub fn Kit.popup<Msg: std.Clone>(k: Kit, mut v: ui.View<Msg>, key: str, p: Popup, move close: Msg, body: |mut ui.View<Msg>| -> ()) {
+    v.stack("${key}-beside", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true }) }) { _v => }
+    v.on_click(close.clone())
+    v.decorative()
+    let look = ui.Style { overlay: true, float: .Some(p.at), ..k.surface(.Popup, k.tokens.radius.md) }
+    let pad = ui.Insets.all(p.pad + k.outline_of(.Popup))
+    v.col(key, ui.Box { w: p.width, min_w: p.min_width, max_w: p.max_width, gap: p.gap, pad, style: v.style(look) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, move close)
+        body(mut v)
+    }
+}
+
+pub const MENU_WIDTH: f32 = 280.0
+
+/// A popup with the right space around menu items.
+@inline
+pub fn Kit.menu<Msg: std.Clone>(k: Kit, mut v: ui.View<Msg>, key: str, at: ui.Float, width: f32, move close: Msg, body: |mut ui.View<Msg>| -> ()) {
+    k.popup(mut v, key, Popup { at, width: .Fixed(width), pad: 6.0, gap: 2.0 }, move close, body)
+}
+
+pub struct MenuItem {
+    pub label: str
+    pub icon: Option<bx.icons.Icon> = .None
+    /// Shown at the end, such as its shortcut.
+    pub detail: str = ""
+    pub dangerous: bool = false
+    pub disabled: bool = false
+    /// Higher, and stands out more when hovered: for menus without icons.
+    pub large: bool = false
+}
+
+pub fn Kit.menu_item<Msg>(k: Kit, mut v: ui.View<Msg>, key: str, m: MenuItem, move msg: Msg) {
+    let t = k.tokens
+    let ink = if m.dangerous { t.danger.text } else { t.popover_text }
+    let over = if m.large { t.menu_hover } else { t.hover }
+    let look = ui.Style {
+        radius: if m.large { t.radius.md } else { SMALL_RADIUS }
+        border_w: if m.large { t.border } else { 0.0 }, border: .Some(ui.Color.clear())
+        hover_border: if m.large && !m.disabled { .Some(paint(t.ink)) } else { .None }
+        ..control(Paint { fill: bx.theme.TRANSPARENT, text: ink, hover: over, press: t.press }, m.disabled, v.scope_id().child(key))
+    }
+    let pad = ui.Insets.xy(if m.large { 12.0 } else { 8.0 }, 0.0)
+    let text = ui.Style { color: .Some(paint(ink)), hover_color: .Some(paint(t.hover_text)), inherit_hover: !m.disabled }
+    v.row(key, ui.Box { h: .Fixed(if m.large { 34.0 } else { 32.0 }), gap: 8.0, align: .Center, pad, style: v.style(look) }) { mut v =>
+        if m.icon is .Some(icon) { k.icon_styled(mut v, "icon", bx.icons.Want { icon, size: 16.0 }, text) }
+        v.text_box("label", m.label, .Fill, .Fixed(k.line_of(bx.theme.BODY)), v.style(ui.Style { font: k.font(bx.theme.BODY), ..text }))
+        if !m.detail.is_empty() { v.text("detail", m.detail, v.style(ui.Style { font: k.font(bx.theme.SUBTITLE), opacity: 0.6, ..text })) }
+    }
+    finish(mut v, m.label, m.disabled, move msg)
+}
+
+priv const STRIP_HEIGHT: f32 = 34.0
+
+/// Linked parts between the items of a menu, each as wide as the others. `pick` gets the number of
+/// the part.
+pub fn Kit.menu_strip<Msg>(k: Kit, mut v: ui.View<Msg>, key: str, parts: [Segment], pick: |u64| -> Msg) {
+    let t = k.tokens
+    let edge = bx.theme.Edge { top: t.control_border, bottom: t.control_border }
+    let frame = shaded(ui.Style { clip_children: true, ..edged(ui.Style { radius: 9.0, bg: .Some(paint(t.control)) }, t.border, edge) }, t.shadow_control)
+    v.row(key, ui.Box { pad: ui.Insets.all(t.border), style: v.style(frame) }) { mut v =>
+        for i in 0..parts.len() {
+            if i > 0 { bar(mut v, "line${i}", .Fixed(t.border), .Fixed(STRIP_HEIGHT), t.ink) }
+            let part = parts[i]
+            let ink = if part.disabled { faded(t.card_text, 0.38) } else { t.card_text }
+            let text = ui.Style { color: .Some(paint(ink)), hover_color: .Some(paint(t.hover_text)), inherit_hover: !part.disabled }
+            let look = ui.Style { bg: .Some(ui.Color.clear()), focus_ring_only: true, focus_for: v.id_at("part", i) }
+            if !part.disabled {
+                look.hover_bg = .Some(paint(t.menu_hover))
+                look.pressed_bg = .Some(paint(t.menu_hover))
+            }
+            v.row_at("part", i, ui.Box { h: .Fixed(STRIP_HEIGHT), align: .Center, justify: if part.icon is .Some(_) { .Center } else { .Start }, pad: ui.Insets.xy(10.0, 0.0), style: v.style(look) }) { mut v =>
+                if part.icon is .Some(icon) { k.icon_styled(mut v, "icon", bx.icons.Want { icon, size: 16.0 }, text) }
+                if !part.label.is_empty() { v.text_box("label", part.label, .Fill, .Fixed(k.line_of(bx.theme.BODY)), v.style(ui.Style { font: k.font(bx.theme.BODY), ..text })) }
+            }
+            finish(mut v, if part.name.is_empty() { part.label } else { part.name }, part.disabled, pick(i))
+        }
+    }
+}
+
+pub fn Kit.menu_line<Msg>(k: Kit, mut v: ui.View<Msg>, key: str) {
+    v.col(key, ui.Box { pad: ui.Insets.xy(6.0, 3.0) }) { mut v =>
+        bar(mut v, "line", .Fill, .Fixed(k.tokens.thin_border), faded(k.tokens.ink, 0.35))
+    }
+}

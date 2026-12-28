@@ -1,0 +1,72 @@
+#!/bin/bash
+# Everything for working on Boxxy Mini. `./dev` alone lists the commands.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+usage() {
+    cat <<'END'
+usage: ./dev COMMAND
+
+  setup             download the pinned Blood and prepare it (the others do this too)
+  verify            check, lint, tests, module rules and pictures: run it before you finish
+  build             build into build/
+  install           install a release build for you, with an entry among the apps
+  release [CHANNEL] build the archive for users into dist/
+  package PREFIX [COMMIT]
+                    build for a package of a system, without self-update, into PREFIX
+  run [ARGS]        build and start Boxxy Mini, by default with --dev
+  test [ARGS]       run tests, for example: ./dev test pkg/core
+  snap SCENE [OUT]  draw a scene into a PNG without opening a window
+  compare A B       compare two PNGs (--help for the options)
+  blood ARGS        run the pinned Blood
+END
+}
+
+export BLOOD_CC=$PWD/.deps/cc BLOOD_TOOLCHAIN=local
+export BLOOD_PKG_OFFICIAL_REPO=$PWD/.deps/blood-src
+# Blood refuses a cache inside the project.
+export BLOOD_PKG_CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/boxxy-mini-dev/packages
+blood() { .deps/blood/blood "$@"; }
+build() { mkdir -p build; blood build "$1.main" -o "build/$2"; }
+
+command=${1:-help}
+[ $# -gt 0 ] && shift
+case $command in
+    help | -h | --help) usage; exit ;;
+esac
+tools/setup.sh
+case $command in
+    setup) ;;
+    build) build bx.mini boxxy-mini ;;
+    install) tools/release/local.sh "$@" ;;
+    release) tools/release/build.sh "$@" ;;
+    package) tools/release/package.sh "$@" ;;
+    run)
+        build bx.mini boxxy-mini
+        [ $# -gt 0 ] || set -- --dev
+        exec build/boxxy-mini "$@"
+        ;;
+    test) blood test "$@" ;;
+    snap)
+        build bx.mini boxxy-mini
+        scene=${1:?which scene? See build/boxxy-mini --list-scenes}
+        exec build/boxxy-mini --ephemeral --scene "$scene" --snap "${2:-build/$scene.png}"
+        ;;
+    compare) build bx.compare compare; exec build/compare "$@" ;;
+    blood) blood "$@" ;;
+    verify)
+        blood check
+        blood lint
+        build bx.rules rules
+        build/rules .
+        blood test
+        build bx.mini boxxy-mini
+        build bx.compare compare
+        tests/scenes.sh
+        for shell in bash zsh fish nu; do
+            command -v "$shell" >/dev/null || echo "verify: $shell isn't installed, so its integration was not tested"
+        done
+        echo "verify: all good"
+        ;;
+    *) usage >&2; exit 2 ;;
+esac

@@ -1,0 +1,69 @@
+/// The first start: shows the welcome page, and copies from Boxxy if the user asks for it.
+namespace bx.mini
+
+priv const OTHER: str = "Boxxy"
+priv const OTHER_DIR: str = "boxxy-terminal"
+/// Folders to copy as they are. The settings go through `bx.settings`, because Boxxy keeps passwords in that file too.
+priv const COPIED: [str; 2] = ["themes", "bookmarks"]
+
+/// Boxxy's settings, beside those of the installed Mini.
+priv fn other_dir(place: bx.core.Place) -> str { std.path.join(std.path.parent(place.stable_dir) ?? "/", OTHER_DIR) }
+
+/// Whether nobody has used this settings folder yet.
+priv fn is_first_start(k: Memory) -> bool needs { std.sys.Fs } {
+    let .Some(dir) = k.dir else { return false }
+    (try std.sys.Fs.exists(std.path.join(dir, bx.settings.FILE))).ok() == .Some(false)
+}
+
+fn Features.welcome_user(mut e: Features, place: bx.core.Place) needs { std.sys.Fs } {
+    e.welcome.show(APP_NAME, OTHER, (try std.sys.Fs.exists(std.path.join(other_dir(place), bx.settings.FILE))).ok() == .Some(true))
+}
+
+/// Returns whether the window has to be drawn again.
+priv fn serve_welcome(mut f: bx.shell.Frame<Features>, mut shelf: Option<Shelf>, mut k: Memory, place: bx.core.Place) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let asks: Vec<bx.welcome_ui.Ask> = std.mem.replace(mut f.ext.welcome.asks, [])
+    for ask in asks { match ask {
+        .UseStyle(style) => {
+            k.settings.interface_style = match style { .Tactile => .Tactile, .Soft => .Soft, .Glass => .Glass }
+            k.is_new = true
+        }
+        .CopySettings => if k.dir is .Some(dir) {
+            let problem = copy_from(other_dir(place), dir)
+            let fresh = read_memory(place, k.desktop)
+            shelf = std.mem.replace(mut fresh.shelf, .None)
+            k = move fresh
+            k.is_new = true
+            k.has_new_lists = true
+            sync_files_menu(place, k.settings.nautilus_integration)
+            f.ext.welcome.copied(problem)
+        }
+        .Done => {
+            k.save()
+            // Also when nothing was changed, so that the page doesn't come again.
+            if k.dir is .Some(dir) && is_first_start(k) { let _ = try bx.core.save(std.path.join(dir, bx.settings.FILE), std.bytes.of_str("{}\n")) }
+        }
+    } }
+    !asks.is_empty()
+}
+
+/// Copies what Mini knows too, and returns what went wrong. The originals are only read.
+fn copy_from(from: str, to: str) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+    try {
+        bx.core.copy_settings(from, to, bx.core.Seed { dirs: [d.clone() for d in COPIED], skip: seed().skip })?
+        let keys = std.path.join(from, bx.keys.FILE)
+        if std.sys.Fs.exists(keys)? {
+            let k = bx.keys.load(keys, bx.keys.actions())
+            k.save(std.path.join(to, bx.keys.FILE))?
+        }
+        let (settings, _) = bx.settings.parse<bx.settings.Settings>(std.sys.Fs.read_text(std.path.join(from, bx.settings.FILE))?)?
+        if settings.background_image_path is .Some(path) && std.path.is_under_in(.Posix, path, from) { settings.background_image_path = keep_picture(.Some(to.clone()), path) }
+        let file = bx.settings.open<bx.settings.Settings>(std.path.join(to, bx.settings.FILE))
+        file.now = settings
+        let _ = file.commit()?
+    } catch {
+        std.sys.IoError { path, kind } => return .Some("$path: $kind")
+        std.Malformed { .. } => return .Some("The settings are not UTF-8")
+        bx.settings.Unreadable { message } => return .Some("The settings can't be read: $message")
+    }
+    .None
+}

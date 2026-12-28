@@ -1,0 +1,58 @@
+namespace bx.rules.tests
+
+priv fn module(path: str, layer: str, uses: str, deps: [str]) -> bx.rules.Module {
+    let list = ""
+    for d in deps { list.push("        Dep { name: \"$d\", caps: [] }\n") }
+    let name = path.split("/")[1].clone()
+    bx.rules.Module {
+        path: path.clone(), guide: "# $name\n\n- **Layer:** `$layer`. May use: $uses.\n- **State:** built.\n"
+        manifest: "Package {\n    name: \"bx.$name\"\n    caps: []\n    deps: [\n$list    ]\n}\n"
+    }
+}
+
+test "modules that keep the rules have no faults" {
+    let faults = bx.rules.check([
+        module("pkg/core", "base", "Blood packages", ["log"])
+        module("pkg/icons", "look", "`base`, `logic`", ["bx.core", "ui"])
+        module("pkg/kit", "look", "`base`, `logic`, and `icons`", ["bx.icons", "bx.core"])
+        module("apps/mini", "apps", "every package", ["bx.kit"])
+        bx.rules.Module { path: "pkg/later", guide: "- **Layer:** `logic`.\n- **State:** not built yet.", manifest: "" }
+    ])
+    assert faults == []
+}
+
+test "a missing guide, a wrong layer and a package used from above or beside are found" {
+    let faults = bx.rules.check([
+        bx.rules.Module { path: "pkg/bare", guide: "", manifest: "" }
+        bx.rules.Module { path: "pkg/lost", guide: "- **Layer:** `cellar`.", manifest: "" }
+        module("pkg/core", "base", "Blood packages", ["bx.kit"])
+        module("pkg/kit", "look", "`base`", [])
+        module("pkg/a_ui", "features", "`base`, `b_ui`", ["bx.b_ui", "bx.gone"])
+        module("pkg/b_ui", "features", "`base`", [])
+    ])
+    assert faults == [
+        "pkg/bare has no AGENTS.md"
+        "pkg/lost/AGENTS.md names no layer that exists"
+        "pkg/core (base) may not use pkg/kit (look)"
+        "pkg/a_ui (features) may not use pkg/b_ui (features)"
+        "pkg/a_ui uses bx.gone, which is not a module"
+    ]
+}
+
+test "packages do not name the product or the AI, but apps and tests may" {
+    let bad = module("pkg/core", "base", "Blood packages", [])
+    bad.sources.push(bx.rules.Source { name: "a.blood", text: "ok\nlet x = \"dev.boxxy.Any\" // Claw" })
+    bad.sources.push(bx.rules.Source { name: "a_tests.blood", text: "claw" })
+    let app = module("apps/mini", "apps", "every package", [])
+    app.sources.push(bx.rules.Source { name: "main.blood", text: "boxxy-mini" })
+    assert bx.rules.check([bad, app]) == ["pkg/core/a.blood:2 says \"claw\"", "pkg/core/a.blood:2 says \"dev.boxxy\""]
+}
+
+test "only the theme, the settings and Preferences name the styles" {
+    let text = "ok\nif t.style == bx.theme.Style.Soft { 1 }"
+    let kit = module("pkg/kit", "look", "`base`, `logic`", [])
+    kit.sources.push(bx.rules.Source { name: "a.blood", text: text.clone() })
+    let theme = module("pkg/theme", "logic", "`base`", [])
+    theme.sources.push(bx.rules.Source { name: "a.blood", text: move text })
+    assert bx.rules.check([kit, theme]) == ["pkg/kit/a.blood:2 asks for the style with \"Style.Soft\""]
+}

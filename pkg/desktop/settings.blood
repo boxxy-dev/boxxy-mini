@@ -1,0 +1,170 @@
+/// What the user set for the whole desktop, and when it changes.
+namespace bx.desktop
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Button { Minimize, Maximize, Close }
+
+/// The buttons at the start and the end of a title bar.
+@derive(std.Eq, std.Show)
+pub struct Buttons { pub leading: Vec<Button> = [], pub trailing: Vec<Button> = [] }
+
+/// What is known about the desktop. The defaults are for desktops that don't say.
+@derive(std.Eq, std.Show)
+pub struct Settings {
+    pub dark: bool = true
+    pub buttons: Buttons = three_buttons()
+    /// How much larger than usual the user wants text.
+    pub text_scale: f32 = 1.0
+}
+
+priv fn three_buttons() -> Buttons { Buttons { trailing: [.Minimize, .Maximize, .Close] } }
+
+/// The connection to the desktop's portals, for its settings and its file dialog.
+pub extern service Portal {
+    priv fn open() -> i32 = "bx_settings_open"
+    priv fn close() = "bx_settings_close"
+    priv fn read(@ptr space: [u8], @ptr key: [u8], wait_ms: i32, mut out: [u8]) -> i64 = "bx_settings_read"
+    priv fn pick(@ptr title: [u8], @ptr name: [u8], @ptr globs: [u8]) -> i32 = "bx_settings_pick"
+    priv fn next(mut out: [u8]) -> i64 = "bx_settings_next"
+}
+
+/// Hears of changes while it lives. There can be only one.
+pub linear struct Watch { priv fd: i32, priv answer: Option<Answer> = .None, priv click: Option<Click> = .None }
+
+/// How the file dialog ended. When the user picks nothing, there is no answer.
+@derive(std.Eq, std.Show)
+pub enum Answer { File(str), Failed }
+
+priv const APPEARANCE: str = "org.freedesktop.appearance"
+priv const WINDOWS: str = "org.gnome.desktop.wm.preferences"
+priv const INTERFACE: str = "org.gnome.desktop.interface"
+priv const KEYS: [(str, str); 3] = [(APPEARANCE, "color-scheme"), (WINDOWS, "button-layout"), (INTERFACE, "text-scaling-factor")]
+/// A desktop that is slower than this at the start has to do without being asked.
+priv const PATIENCE: i32 = 250
+
+/// Asks the desktop once, and keeps listening. Call it before the window opens, because it waits
+/// for the answers.
+pub fn watch() -> (Settings, Watch) needs { Portal, std.sys.Env, std.sys.Fs } {
+    let s = Settings {}
+    if fallback_buttons() is .Some(b) { s.buttons = b }
+    let w = Watch { fd: Portal.open() }
+    if w.fd < 0 { return (s, w) }
+    for (space, key) in KEYS {
+        let out = [0u8; 4096]
+        let n = Portal.read(std.bytes.of_str("$space\0"), std.bytes.of_str("$key\0"), PATIENCE, mut out)
+        if n >= 0 { let _ = s.apply(space, key, std.text.from_utf8_lossy(out[0..n.to_u64()])) }
+    }
+    (s, w)
+}
+
+/// Hears nothing.
+pub fn Watch.none() -> Watch { Watch { fd: -1 } }
+
+/// The file to wait for changes on.
+pub fn Watch.fd(w: Watch) -> Option<i32> { if w.fd >= 0 { .Some(w.fd) } else { .None } }
+
+/// Takes over what changed. Returns whether anything did.
+pub fn Watch.read(mut w: Watch, mut s: Settings) -> bool needs { Portal } {
+    let changed = false
+    while w.fd >= 0 {
+        let out = [0u8; 4096]
+        let n = Portal.next(mut out)
+        if n == 0 { break }
+        if n < 0 {
+            w.fd = -1
+            break
+        }
+        let parts = std.text.from_utf8_lossy(out[0..n.to_u64()]).split("\0")
+        if parts.len() == 3 && parts[0] == "picker" { w.answer = answer_of(parts[1], parts[2]) }
+        else if parts.len() == 3 && parts[0] == "notice" { if (try std.num.parse_u64(parts[1])).ok() is .Some(key) { w.click = .Some(Click { key, token: parts[2].clone() }) } }
+        else if parts.len() == 3 && s.apply(parts[0], parts[1], parts[2]) { changed = true }
+    }
+    changed
+}
+
+/// Opens the desktop's dialog to pick a file that fits `globs`, such as `*.png *.jpg`, which are called
+/// `name` there. `take_answer` has the answer later. False if there is no such dialog.
+pub fn Watch.pick_file(w: Watch, title: str, name: str, globs: str) -> bool needs { Portal } {
+    w.fd >= 0 && Portal.pick(std.bytes.of_str("$title\0"), std.bytes.of_str("$name\0"), std.bytes.of_str("$globs\0")) == 1
+}
+
+/// How the file dialog ended, once.
+pub fn Watch.take_answer(mut w: Watch) -> Option<Answer> { std.mem.replace(mut w.answer, .None) }
+
+fn answer_of(how: str, address: str) -> Option<Answer> {
+    if how != "ok" { return .Some(.Failed) }
+    if address.is_empty() { return .None }
+    .Some(if path_of(address) is .Some(p) { .File(p) } else { .Failed })
+}
+
+/// The path in an address such as `file:///home/me/a%20picture.png`.
+fn path_of(address: str) -> Option<str> {
+    if !address.starts_with("file:///") { return .None }
+    let out: Vec<u8> = []
+    let i: u64 = 7
+    while i < address.len() {
+        let b = address.byte(i)
+        if b == '%' && i + 2 < address.len() && std.text.is_ascii_hexdigit(address.byte(i + 1)) && std.text.is_ascii_hexdigit(address.byte(i + 2)) {
+            b = digit(address.byte(i + 1)) * 16 + digit(address.byte(i + 2))
+            i += 2
+        }
+        out.push(b)
+        i += 1
+    }
+    (try std.text.from_utf8(out)).ok()
+}
+
+priv fn digit(b: u8) -> u8 { if b <= '9' { b - '0' } else { std.text.ascii_lower(b) - 'a' + 10 } }
+
+pub fn Watch.close(move w: Watch) needs { Portal } {
+    let Watch { fd, .. } = move w
+    if fd >= 0 { Portal.close() }
+}
+
+/// Takes over one setting. Returns whether that changed anything.
+fn Settings.apply(mut s: Settings, space: str, key: str, value: str) -> bool {
+    let before = s.clone()
+    if space == APPEARANCE && key == "color-scheme" { s.dark = value == "1" }
+    if space == WINDOWS && key == "button-layout" { s.buttons = parse_buttons(value) }
+    if space == INTERFACE && key == "text-scaling-factor" && (try std.num.parse_u64(value)).ok() is .Some(n) {
+        s.text_scale = std.num.clamp<f32>(n.to_f32() / 1000.0, 0.5, 3.0)
+    }
+    s != before
+}
+
+/// Reads layouts such as `appmenu:close` and `close,minimize:appmenu`.
+pub fn parse_buttons(layout: str) -> Buttons {
+    let text = std.text.trim_matches(layout.trim(), "'\"")
+    let sides = text.split(":")
+    let out = if sides.len() < 2 { Buttons { trailing: side(text) } } else { Buttons { leading: side(sides[0]), trailing: side(sides[1]) } }
+    if out.leading.is_empty() && out.trailing.is_empty() { out.trailing = [.Close] }
+    out
+}
+
+priv fn side(text: str) -> Vec<Button> {
+    let out: Vec<Button> = []
+    for word in text.split(",") {
+        let b: Button = match std.text.lower(word.trim()) { "minimize" => .Minimize, "maximize" => .Maximize, "close" => .Close, _ => continue }
+        if !out.contains(b) { out.push(b) }
+    }
+    out
+}
+
+/// For desktops whose portal doesn't know the buttons: GTK's settings, then what is usual there.
+priv fn fallback_buttons() -> Option<Buttons> needs { std.sys.Env, std.sys.Fs } {
+    let config = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "${std.sys.Env.var_non_empty("HOME") ?? ""}/.config"
+    for version in ["gtk-4.0", "gtk-3.0"] {
+        let .Some(text) = (try std.sys.Fs.read_text("$config/$version/settings.ini")).ok() else { continue }
+        if gtk_buttons(text) is .Some(b) { return .Some(b) }
+    }
+    let desktop = std.text.lower(std.sys.Env.var_non_empty("XDG_CURRENT_DESKTOP") ?? "")
+    if desktop.contains("gnome") || desktop.contains("pantheon") { .Some(Buttons { trailing: [.Close] }) } else { .None }
+}
+
+fn gtk_buttons(text: str) -> Option<Buttons> {
+    for line in text.lines() {
+        let parts = line.split("=")
+        if parts.len() == 2 && parts[0].trim() == "gtk-decoration-layout" && !parts[1].trim().is_empty() { return .Some(parse_buttons(parts[1])) }
+    }
+    .None
+}

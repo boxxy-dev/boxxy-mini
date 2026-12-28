@@ -1,0 +1,93 @@
+/// Every option and action of the program. Reading the command line, the help and the completions all
+/// follow this one list.
+namespace bx.cli
+
+/// What the value of an option is, for completions.
+@derive(Copy, std.Eq)
+pub enum Kind { Flag, Text, Folder, Command }
+
+pub struct Opt {
+    /// Without its dashes.
+    pub name: str
+    /// One letter, or empty.
+    pub short: str = ""
+    pub kind: Kind = .Flag
+    /// What stands for the value in the help.
+    pub value: str = ""
+    pub help: str
+}
+
+/// Something that the program does without a window, such as `+version`.
+pub struct Action {
+    /// Without its `+`.
+    pub name: str
+    pub help: str
+    pub options: Vec<Opt> = []
+    /// What stands for its argument in the help, and what it may be.
+    pub value: str = ""
+    pub choices: Vec<str> = []
+    /// Another name that works too.
+    pub alias: str = ""
+}
+
+fn launch_options() -> Vec<Opt> {
+    [
+        Opt { name: "new-window", help: "Open a new window" }
+        Opt { name: "tab", short: "t", help: "Open a new tab in the active window" }
+        Opt { name: "present", help: "Raise the active window if one is open, or open one" }
+        Opt { name: "working-directory", short: "d", kind: .Folder, value: "DIR", help: "Start in this folder (or give it without an option)" }
+        Opt { name: "command", short: "e", kind: .Command, value: "CMD", help: "Run a command, which takes everything after it (also `-- CMD`)" }
+        Opt { name: "hold", help: "Keep the pane open after the command ends" }
+        Opt { name: "title", kind: .Text, value: "TITLE", help: "Give the tab this name" }
+        Opt { name: "help", short: "h", help: "Show help (`--help` also shows the options for development)" }
+        Opt { name: "version", short: "V", help: "Show the version" }
+    ]
+}
+
+fn start_options() -> Vec<Opt> {
+    [
+        Opt { name: "dev", help: "Run separately from the installed program, with its own settings" }
+        Opt { name: "instance", kind: .Text, value: "NAME", help: "Like --dev, under a name of its own" }
+        Opt { name: "ephemeral", help: "Start with clean default settings and forget them afterwards" }
+        Opt { name: "sync-settings", help: "Copy the settings of the installed program again before starting" }
+        Opt { name: "config-dir", kind: .Folder, value: "PATH", help: "Keep the settings in this folder" }
+    ]
+}
+
+priv fn json() -> Opt { Opt { name: "json", help: "Print JSON, for scripts" } }
+
+fn actions() -> Vec<Action> {
+    [
+        Action { name: "version", help: "Show the version and how it was built", options: [json()] }
+        Action { name: "doctor", help: "Check the settings, shortcuts, themes, bookmarks and the desktop", options: [json()] }
+        Action { name: "env", help: "List the environment variables that are read, and their values", options: [json()] }
+        Action { name: "keybinds", alias: "list-keybinds", help: "List the keyboard shortcuts", options: [
+            Opt { name: "default", help: "Show the defaults, without your changes" }
+            Opt { name: "custom", help: "Show only what you changed" }
+            json()
+        ] }
+        Action { name: "completions", help: "Print completions for a shell", value: "SHELL", choices: ["bash", "zsh", "fish", "nushell"] }
+        Action { name: NEW_WINDOW, help: "The same as --new-window" }
+        Action { name: NEW_TAB, help: "The same as --tab" }
+        Action { name: HELP, help: "Show help for the program or for an action", value: "ACTION" }
+    ]
+}
+
+const NEW_WINDOW: str = "new-window"
+const NEW_TAB: str = "new-tab"
+const HELP: str = "help"
+
+fn find_action(name: str) -> Option<Action> {
+    for a in actions() { if a.name == name || (!a.alias.is_empty() && a.alias == name) { return .Some(a.clone()) } }
+    .None
+}
+
+fn find_opt(all: [Opt], name: str) -> Option<Opt> {
+    for o in all { if o.name == name { return .Some(o.clone()) } }
+    .None
+}
+
+fn find_short(all: [Opt], letter: str) -> Option<Opt> {
+    for o in all { if !o.short.is_empty() && o.short == letter { return .Some(o.clone()) } }
+    .None
+}

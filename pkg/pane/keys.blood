@@ -1,0 +1,63 @@
+/// Keys in the terminal that no shortcut of the app took.
+namespace bx.pane
+
+/// On Linux, Blood calls Ctrl `cmd` and Super `ctrl`.
+priv fn mods_of(m: ui.Mods) -> vt.KeyMods { vt.KeyMods { shift: m.shift, alt: m.opt, ctrl: m.cmd, super_key: m.ctrl } }
+
+priv fn key_of(k: ui.KeyIn) -> Option<vt.Key> {
+    .Some(match k {
+        .Tab => .Tab, .Enter => .Enter, .Escape => .Escape, .Backspace => .Backspace
+        .Insert => .Insert, .Delete => .Delete, .Home => .Home, .End => .End
+        .PageUp => .PageUp, .PageDown => .PageDown
+        .Left => .Left, .Right => .Right, .Up => .Up, .Down => .Down
+        .Space => .Char(32)
+        .F { n } => .F(n)
+        .Char { ch } => .Char(ch)
+        .Hotkey { .. } => return .None
+    })
+}
+
+/// Keys that work on the terminal itself. True if this was one.
+fn Pane.on_own_key(mut p: Pane, k: ui.KeyIn, m: vt.KeyMods, now: u64) -> bool {
+    let none = !m.shift && !m.alt && !m.ctrl && !m.super_key
+    let has_selection = p.state.term.selection() is .Some(_)
+    if k is .Escape && none {
+        if !has_selection && p.pointer.passive_to is .None && p.pointer.copied is .None { return false }
+        p.pointer.forget()
+        p.deselect()
+        return true
+    }
+    if m.alt || m.super_key { return false }
+    if k is .Insert && m.ctrl != m.shift {
+        if m.ctrl { let _ = p.copy_text() } else { p.paste_clipboard() }
+        return true
+    }
+    let full = p.state.term.is_alt_screen()
+    if m.ctrl && m.shift && !full {
+        if k is .Up | .PageUp { p.jump_prompt(true, now); return true }
+        if k is .Down | .PageDown { p.jump_prompt(false, now); return true }
+    }
+    if !m.shift || m.ctrl { return false }
+    if has_selection && p.adjust(k, now) { return true }
+    if full { return false }
+    let to: vt.ScrollTarget = match k {
+        .PageUp => .PageUp, .PageDown => .PageDown, .Home => .Top, .End => .Bottom
+        _ => return false
+    }
+    p.scroll(to, now)
+    if p.pointer.held is .Some(.Left) && !p.pointer.owned {
+        p.pointer.moved = true
+        p.extend()
+    }
+    true
+}
+
+fn Pane.on_key(mut p: Pane, k: ui.KeyIn, mods: ui.Mods, action: vt.KeyAction, now: u64) {
+    let m = mods_of(mods)
+    if p.on_vi_key(k, m, action is .Release, now) { return }
+    if !(action is .Release) && p.on_own_key(k, m, now) { return }
+    let .Some(key) = key_of(k) else { return }
+    let text = if key is .Char(c) && !m.ctrl && !m.alt && !m.super_key { std.text.from_scalar(c) } else { "" }
+    if !(action is .Release) { p.typed = true }
+    p.ask(.Key(vt.KeyEvent { key, mods: m, action, text }), now)
+}

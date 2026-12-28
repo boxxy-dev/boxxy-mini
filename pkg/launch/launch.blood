@@ -1,0 +1,160 @@
+/// Starts shells and other programs in a terminal, looks after them and ends them.
+namespace bx.launch
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Size {
+    pub columns: u16
+    pub rows: u16
+    /// In pixels, for programs that draw pictures.
+    pub width: u16 = 0
+    pub height: u16 = 0
+}
+
+/// What to start. Nothing in it depends on where the shell will run.
+pub struct Order {
+    /// A program with its arguments, or one line for the shell. Comes first if it is there.
+    pub command: Vec<str> = []
+    /// The user's own command instead of the shell. Empty if there is none.
+    pub custom: str = ""
+    /// Starts the shell as a login shell.
+    pub login: bool = false
+    /// Where to start. The home folder if it doesn't exist.
+    pub folder: Option<str> = .None
+    pub size: Size
+    pub terminal: Terminal
+    /// The app's folder for the integration scripts. None starts shells without them.
+    pub scripts: Option<str> = .None
+}
+
+/// A running terminal. `Shells.end` is the only way to get rid of it.
+pub struct Shell {
+    /// For `Shells.look` and `Shells.running`, also from another thread.
+    pub id: bx.procs.Id
+    priv pty: pty.Pty
+}
+
+/// What a shell is doing now.
+@derive(std.Eq, std.Show)
+pub struct Look {
+    /// The shell ended. Read the rest of its output, then call `Shells.end`.
+    pub ended: bool
+    pub folder: Option<str>
+    /// The program in the foreground. None while the shell waits for a command.
+    pub program: Option<str>
+}
+
+/// The place where shells run. A later Flatpak gets a second layer that asks a helper outside its
+/// sandbox, so everything that has to happen beside the shell belongs in here.
+pub service Shells default Shells.Local {
+    /// Fails with the program's name if it can't be started.
+    fn start(order: Order) -> Shell fails { std.sys.IoError };
+    fn look(shell: bx.procs.Id) -> Look;
+    /// The programs that `end` would end, for asking the user first. A waiting shell isn't one.
+    fn running(shell: bx.procs.Id) -> Vec<bx.procs.Running>;
+    /// Ends the shell and everything it started, and returns its exit code, or 128 and the number
+    /// of the signal that ended it. Takes up to about three seconds when programs don't react, so
+    /// don't call it on the thread that draws.
+    fn end(move shell: Shell) -> i32;
+    /// The same without waiting: call `step` until it returns true, and then `finish`. Meanwhile the
+    /// output is thrown away, because programs can't end while they wait for someone to read it.
+    fn begin_end(move shell: Shell) -> Ending;
+    fn step(mut e: Ending) -> bool;
+    fn finish(move e: Ending) -> i32;
+}
+
+/// Runs shells beside this program.
+pub layer Shells.Local: Shells needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, pty.PtySys } {
+    fn start(order: Order) -> Shell fails { std.sys.IoError } { start_here(order)? }
+    fn look(shell: bx.procs.Id) -> Look {
+        let ended = !bx.procs.is_running(shell)
+        if ended { return Look { ended, folder: .None, program: .None } }
+        Look { ended, folder: bx.procs.folder(shell.pid), program: bx.procs.foreground(shell.pid) }
+    }
+    fn running(shell: bx.procs.Id) -> Vec<bx.procs.Running> { bx.procs.running(shell) }
+    fn end(move shell: Shell) -> i32 { end_here(move shell) }
+    fn begin_end(move shell: Shell) -> Ending { begin(move shell) }
+    fn step(mut e: Ending) -> bool {
+        drain(mut e.shell)
+        step_here(mut e)
+    }
+    fn finish(move e: Ending) -> i32 { finish_here(move e) }
+}
+
+priv fn start_here(o: Order) -> Shell needs { std.sys.Env, std.sys.Fs, std.os.Libc, pty.PtySys } fails { std.sys.IoError } {
+    let env = environment(std.sys.Env.vars(), o.terminal)
+    let is_file = o.command.len() == 1 && is_kind(o.command[0], .File)
+    let argv = argv_of(o, user_shell(), is_file)
+    let is_wanted = bx.core.parse_bool(value_of(env, "${o.terminal.env}$NO_INTEGRATION") ?? "") != .Some(false)
+    if is_wanted && o.scripts is .Some(dir) {
+        // A shell without integration is better than none.
+        if (try write_scripts(dir)).is_ok() { integrate(mut argv, mut env, dir) }
+    }
+    let folder = ""
+    if o.folder is .Some(path) { folder = path.clone() }
+    if !is_kind(folder, .Dir) { folder = value_of(env, "HOME") ?? "" }
+    if !is_kind(folder, .Dir) { folder = "/" }
+    // Programs such as Bash trust this to name the folder as the user wrote it, with its links.
+    put(mut env, "PWD", folder)
+    let p = pty.Pty.spawn(argv[0], argv.view_of()[1..], pty.SpawnOptions {
+        cwd: folder.clone()
+        env: .Clear(env.clone())
+        size: win_size(o.size)
+    })?
+    let pid = p.process_id().raw()
+    let started: u64 = if bx.procs.find(pid) is .Some(found) { found.id.started } else { 0 }
+    if p.wait_handle().as_raw_fd() is .Some(fd) {
+        if (try std.os.fcntl_nonblocking(fd, true)).is_err() {
+            let _ = p.kill_and_close()
+            fail std.sys.io(.Invalid, argv[0])
+        }
+    }
+    Shell { id: bx.procs.Id { pid, started }, pty: move p }
+}
+
+priv fn is_kind(path: str, kind: std.sys.FileKind) -> bool needs { std.sys.Fs } {
+    let .Some(found) = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok() else { return false }
+    found.kind == kind
+}
+
+/// The shell that the user has set for logins.
+pub fn user_shell() -> str needs { std.sys.Env, std.sys.Fs } {
+    let passwd = std.sys.Fs.read_text("/etc/passwd") ?? ""
+    login_shell(passwd, "${std.os.current_euid() ?? 0}") ?? std.sys.Env.var_non_empty("SHELL") ?? "/bin/sh"
+}
+
+priv fn win_size(s: Size) -> pty.WinSize {
+    pty.WinSize { rows: std.num.max(s.rows, 1), cols: std.num.max(s.columns, 2), xpixel: s.width, ypixel: s.height }
+}
+
+/// What `Shell.read` found.
+@derive(Copy, std.Eq, std.Show)
+pub enum Read {
+    Some
+    /// Nothing for now. Wait until `Shell.fd` is readable.
+    Nothing
+    /// No program has the terminal open anymore.
+    End
+}
+
+/// Adds output to `out` without waiting for any.
+pub fn Shell.read(mut s: Shell, mut out: std.bytes.Bytes) -> Read needs { std.os.Libc, pty.PtySys } fails { std.sys.IoError } {
+    try { if s.pty.read_some(mut out)? > 0 { .Some } else { .End } } catch {
+        std.sys.IoError { path, kind } => if kind is .WouldBlock { .Nothing } else { fail std.sys.IoError { path, kind } }
+    }
+}
+
+/// Sends input without waiting, and returns how many bytes were taken. The caller keeps the rest
+/// and tries again when `Shell.fd` is writable.
+pub fn Shell.write(mut s: Shell, bytes: [u8]) -> u64 needs { std.os.Libc, pty.PtySys } fails { std.sys.IoError } {
+    try { s.pty.write_some(bytes)? } catch {
+        std.sys.IoError { path, kind } => if kind is .WouldBlock { 0 } else { fail std.sys.IoError { path, kind } }
+    }
+}
+
+pub fn Shell.resize(s: Shell, size: Size) needs { pty.PtySys } fails { std.sys.IoError } { s.pty.resize(win_size(size))? }
+
+/// Whether a program is asking for a password, so that typing isn't shown.
+pub fn Shell.asks_password(s: Shell) -> bool needs { pty.PtySys } { s.pty.line_mode().is_password_prompt() }
+
+/// The terminal's file, to wait for output. It belongs to the shell: never close it.
+pub fn Shell.fd(s: Shell) -> i32 { s.pty.wait_handle().as_raw_fd() ?? -1 }

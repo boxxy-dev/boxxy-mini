@@ -1,0 +1,108 @@
+/// Nothing here reaches the real server.
+namespace bx.telemetry
+
+priv const ME: Launch = Launch { os: "\"Fedora Linux\"", arch: "x86_64", pkg_type: "nightly", version: "0.1.0", shell: "/usr/bin/fish", desktop: "ubuntu:GNOME", theme_style: "soft", theme_source: "My Secret Theme", theme_mode: "dark" }
+
+priv fn target(dir: str, address: str) -> Target { Target { address: address.clone(), key: "k3y", service: "example", version: "0.1.0", dir: dir.clone() } }
+
+/// Whether everything was sent, and what the server was asked.
+priv fn sent(dir: str, listener: std.os.Fd, answers: Vec<bx.fetch.Answer>, times: u64 = 1) -> (bool, Vec<str>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc, std.tasks.Tasks } {
+    let at = bx.fetch.local_address(listener)
+    let done = true
+    let asked: Vec<str> = []
+    scope {
+        let server = fork { bx.fetch.serve(listener, [bx.fetch.Page { path: "/in", answers: answers.clone() }].to_vec()) }
+        for _ in 0..times { done = send(target(dir, "$at/in")) }
+        bx.fetch.stop_server(at)
+        asked = std.tasks.Task.join_ok(move server)
+    }
+    (done, asked)
+}
+
+priv fn kept(dir: str) -> Journal needs { std.sys.Fs } { read(dir) ?? Journal { install_id: "", unsent: [] } }
+
+priv fn body_of(request: str) -> str { request[(request.find("\r\n\r\n") ?? 0) + 4..].clone() }
+
+test "names are cleaned as on the server" {
+    for (raw, name) in [("'Gentoo'", "Gentoo"), ("\"Fedora Linux\"", "Fedora Linux"), ("CachyOS", "CachyOS Linux"), ("GNOME", "Unknown"), ("linux", "Unknown"), ("", "Unknown"), ("a<b>\n", "ab")] { assert clean_os(raw) == name }
+    for (raw, name) in [("/usr/bin/zsh", "zsh"), ("/run/current-system/sw/bin/fish", "fish"), ("bash", "bash"), ("", "unknown"), ("/bin/", "unknown")] { assert clean_shell(raw) == name }
+    for (raw, name) in [("ubuntu:GNOME", "GNOME"), ("X-Cinnamon", "Cinnamon"), ("sway:wlroots", "Sway"), ("plasma", "KDE"), ("i3", "i3"), ("x:i3", "i3"), (":Own:b", "Own"), ("", "unknown"), ("Unknown", "unknown")] { assert clean_desktop(raw) == name }
+    for (raw, name) in [("flatpak", "flatpak"), ("nix", "distro"), ("system-package", "distro"), ("nightly", "native"), ("", "native")] { assert clean_package(raw) == name }
+    assert one_of("glass", THEME_STYLES) == "glass" && one_of("My Theme", THEME_STYLES) == ""
+    assert plain("ä".repeat(200)) == "ä".repeat(128)
+    assert name_in("ID=arch\nNAME=\"Arch Linux\"\n") == "Arch Linux" && name_in("NAME=\"\"\nID=void\n") == "void" && name_in("x") == ""
+}
+
+test "a start is sent once, with exactly what it may say" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("telemetry")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let listener = bx.fetch.local_listener()?
+        defer std.os.close_quiet(move listener)
+        let dir = td.path().clone()
+        let session = new_id()?
+        record(dir, session, ME)?
+        let j = kept(dir)
+        assert std.sys.Fs.stat("$dir/$FILE")?.mode & 0o777 == 0o600
+        let (done, asked) = sent(dir, listener, [bx.fetch.Answer { status: 202 }], 2)
+        assert done && asked.len() == 1
+        assert asked[0].starts_with("POST /in ") && asked[0].contains("apikey: k3y\r\n") && asked[0].contains("Content-Type: application/json\r\n")
+        let text = body_of(asked[0])
+        assert text.contains("{\"key\":\"service.name\",\"value\":{\"stringValue\":\"example\"}}") && text.contains("\"name\":\"app.launch\"") && text.contains("\"timeUnixNano\":\"${j.unsent[0].at}000000\"")
+        let all = std.json.decode<Request>(text)?.resourceMetrics[0].scopeMetrics[0].metrics[0].sum.dataPoints[0].attributes
+        let said = ["${a.key}=${a.value.stringValue}" for a in all]
+        assert said == [
+            "v=1", "event_id=${j.unsent[0].id}", "install_id=${j.install_id}", "session_id=$session", "os=Fedora Linux", "arch=x86_64", "pkg_type=native", "version=0.1.0"
+            "shell=fish", "desktop=GNOME", "theme_style=soft", "theme_mode=dark"
+        ]
+        assert !std.sys.Fs.read_text("$dir/$FILE")?.contains("Secret")
+        // The id stays for the next start.
+        assert read(dir) == .Some(Journal { install_id: j.install_id.clone(), unsent: [] })
+    }
+}
+
+test "what could not be sent goes with the next start, under the same id, for a week" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("telemetry")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let listener = bx.fetch.local_listener()?
+        defer std.os.close_quiet(move listener)
+        let dir = td.path().clone()
+        record(dir, new_id()?, ME)?
+        let first = kept(dir)
+        let (done, _) = sent(dir, listener, [bx.fetch.Answer { status: 400 }])
+        assert !done && read(dir) == .Some(first.clone())
+        let old = Message { at: now_ms() - LONGEST_WAIT - 1000, id: new_id()?, ..first.unsent[0].clone() }
+        let both = Journal { install_id: first.install_id.clone(), unsent: [old.clone(), first.unsent[0].clone()] }
+        both.save(dir)?
+        record(dir, new_id()?, ME)?
+        let (then, asked) = sent(dir, listener, [bx.fetch.Answer { status: 202 }])
+        let text = body_of(asked[0])
+        let second = asked.len() == 1 && text.contains(first.unsent[0].id) && !text.contains(old.id) && text.split("event_id").len() == 3
+        assert then && second && kept(dir).unsent.is_empty() && kept(dir).install_id == first.install_id
+    }
+}
+
+test "forgetting leaves nothing, and a later start gets a new id" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.with_prefix("telemetry")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        forget(dir)?
+        record(dir, new_id()?, ME)?
+        let before = kept(dir).install_id
+        forget(dir)?
+        // Nothing to send: this address would fail.
+        assert std.sys.Fs.list(dir)?.is_empty() && send(target(dir, "https://"))
+        record(dir, new_id()?, ME)?
+        assert kept(dir).install_id != before
+        for broken in ["", "{", "{\"install_id\":\"me\",\"unsent\":[]}"] {
+            std.sys.write_text("$dir/$FILE", broken)?
+            assert read(dir) is .None
+            record(dir, new_id()?, ME)?
+            assert kept(dir).unsent.len() == 1
+        }
+        for _ in 0..MOST + 5 { record(dir, new_id()?, ME)? }
+        assert kept(dir).unsent.len() == MOST
+    }
+}

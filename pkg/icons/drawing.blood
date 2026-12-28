@@ -1,0 +1,165 @@
+/// How an icon is drawn, in which states, and what moves in it. The icons themselves are in
+/// `generated/`.
+namespace bx.icons
+
+@derive(std.Eq, std.Show)
+pub struct Drawing {
+    /// The `viewBox` of the SVG.
+    pub view: str
+    /// Drawn in the color of the text beside it. The other icons bring their own colors.
+    pub tinted: bool
+    /// Its looks, the normal one first. Most icons have only one, without a name.
+    pub states: Vec<str> = []
+    pub parts: Vec<Part>
+}
+
+@derive(std.Eq, std.Show)
+pub struct Part {
+    /// One or more SVG elements. The last one may miss its end, so that more can be added to it.
+    pub markup: str
+    /// The states it shows in, separated by spaces, or empty for all.
+    pub states: str = ""
+    pub motion: Option<Motion> = .None
+}
+
+@derive(std.Eq, std.Show)
+pub enum Motion {
+    /// Moves with the point that runs along a path.
+    Follow { track: Track }
+    /// Shows a piece of its path that runs around, `share` of the whole long.
+    Sweep { share: f32, track: Track }
+    /// Shows each line of its path from the start up to a length that grows and shrinks.
+    Grow { track: Track }
+}
+
+@derive(std.Eq, std.Show)
+pub struct Track {
+    /// How long one way takes.
+    pub seconds: f32
+    /// Whether it goes back the same way instead of starting over.
+    pub back: bool
+    pub easing: Easing
+    /// The path as straight pieces: x and y of each point.
+    pub lines: Vec<Vec<f32>>
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Easing { Linear, In, Out, InOut }
+
+pub fn Easing.at(e: Easing, t: f32) -> f32 {
+    let x = std.num.clamp<f32>(t, 0.0, 1.0)
+    match e {
+        .Linear => x
+        .In => x * x
+        .Out => 1.0 - (1.0 - x) * (1.0 - x)
+        .InOut => x * x * (3.0 - 2.0 * x)
+    }
+}
+
+/// How far along the path it is after `seconds`, from 0 to 1.
+pub fn Track.progress(t: Track, seconds: f32) -> f32 {
+    let turns = std.num.max<f32>(seconds, 0.0) / t.seconds
+    if !t.back { return t.easing.at(turns - std.f32.floor(turns)) }
+    let phase = turns - 2.0 * std.f32.floor(turns / 2.0)
+    t.easing.at(if phase <= 1.0 { phase } else { 2.0 - phase })
+}
+
+priv fn length(line: Vec<f32>) -> f32 {
+    let sum: f32 = 0.0
+    let i = 2u64
+    while i + 1 < line.len() {
+        sum += std.f32.hypot(line[i] - line[i - 2], line[i + 1] - line[i - 1])
+        i += 2
+    }
+    sum
+}
+
+pub fn Track.length(t: Track) -> f32 {
+    let sum: f32 = 0.0
+    for line in t.lines { sum += length(line) }
+    sum
+}
+
+/// The point `along` a line, by its length.
+priv fn point(line: Vec<f32>, along: f32) -> (f32, f32) {
+    let rest = along
+    let i = 2u64
+    while i + 1 < line.len() {
+        let piece = std.f32.hypot(line[i] - line[i - 2], line[i + 1] - line[i - 1])
+        if rest <= piece && piece > 0.0 {
+            let k = std.num.max<f32>(rest, 0.0) / piece
+            return (line[i - 2] + (line[i] - line[i - 2]) * k, line[i - 1] + (line[i + 1] - line[i - 1]) * k)
+        }
+        rest -= piece
+        i += 2
+    }
+    (line[line.len() - 2], line[line.len() - 1])
+}
+
+/// Adds the piece of `line` between two lengths to the path data `out`.
+priv fn cut(line: Vec<f32>, from: f32, to: f32, mut out: str) {
+    let (x, y) = point(line, from)
+    out.push("M$x $y")
+    let at: f32 = 0.0
+    let i = 2u64
+    while i + 1 < line.len() {
+        at += std.f32.hypot(line[i] - line[i - 2], line[i + 1] - line[i - 1])
+        if at >= to { break }
+        if at > from { out.push("L${line[i]} ${line[i + 1]}") }
+        i += 2
+    }
+    let (x2, y2) = point(line, to)
+    out.push("L$x2 $y2")
+}
+
+/// The attribute that puts a moving part where it is after `seconds`.
+fn Motion.attribute(m: Motion, seconds: f32) -> str {
+    let d = ""
+    match m {
+        .Follow { track } => {
+            let all = track.length()
+            let (x0, y0) = point(track.lines[0], all * 0.5)
+            let (x, y) = point(track.lines[0], all * track.progress(seconds))
+            return " transform='translate(${x - x0} ${y - y0})'"
+        }
+        .Sweep { share, track } => {
+            let all = track.length()
+            let from = all * track.progress(seconds)
+            let to = from + all * share
+            cut(track.lines[0], from, std.num.min<f32>(to, all), mut d)
+            if to > all { cut(track.lines[0], 0.0, to - all, mut d) }
+        }
+        .Grow { track } => {
+            let shown = track.length() * (0.18 + 0.82 * track.progress(seconds))
+            for line in track.lines { cut(line, 0.0, std.num.min<f32>(shown, length(line)), mut d) }
+        }
+    }
+    " d='$d'"
+}
+
+priv fn Part.shows_in(p: Part, state: str) -> bool { p.states.is_empty() || p.states.split(" ").contains(state) }
+
+/// The name of look number `state`, or of the normal one when there are fewer.
+pub fn Drawing.state(d: Drawing, state: u64) -> str {
+    if state < d.states.len() { d.states[state].clone() } else if d.states.is_empty() { "" } else { d.states[0].clone() }
+}
+
+/// Whether anything moves in look number `state`. If not, it never has to be drawn again.
+pub fn Drawing.moves(d: Drawing, state: u64) -> bool {
+    let name = d.state(state)
+    d.parts.any({ p => p.motion is .Some(_) && p.shows_in(name) })
+}
+
+/// The icon as SVG, `seconds` after it started to move. `ink` is the color for `currentColor`.
+pub fn Drawing.svg(d: Drawing, state: u64, seconds: f32, ink: str) -> str {
+    let name = d.state(state)
+    let out = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='${d.view}' fill='$ink'>"
+    for p in d.parts {
+        if !p.shows_in(name) { continue }
+        out.push(p.markup.replace("currentColor", ink))
+        if p.motion is .Some(m) { out.push(m.attribute(seconds)) }
+        if !p.markup.ends_with(">") { out.push("/>") }
+    }
+    out.push("</svg>")
+    out
+}

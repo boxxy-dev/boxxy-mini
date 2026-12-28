@@ -1,0 +1,227 @@
+/// The catalog of the store, and the copy of it that is kept for the next time and for times without
+/// a network.
+namespace bx.store
+
+/// Where the store is, and which folders belong to it.
+pub struct Source {
+    /// The address that `v1/store.json` is below of.
+    pub address: str
+    /// Where the catalog is kept.
+    pub cache: str
+    /// The folder with the installed themes.
+    pub themes: str
+    /// What the program calls itself.
+    pub agent: str = ""
+    /// Only tests have another one.
+    pub curl: str = "curl"
+}
+
+/// A theme of the store.
+pub struct Item {
+    /// How it looks and what it says about itself. Its `id` is its name in the store.
+    pub theme: bx.theme.Theme
+    /// Differs for every change of its files, also when the version stays the same.
+    pub sum: str
+    /// The bytes to download, or 0 if nobody knows.
+    pub size: u64 = 0
+    /// What the last change was about.
+    pub news: str = ""
+    /// Its source, or nothing.
+    pub source: str = ""
+    address: str = ""
+    archive_sum: str = ""
+    files: Map<str, str> = Map.new()
+}
+
+/// Why something didn't work.
+@derive(std.Eq, std.Show)
+pub enum Problem {
+    Fetch(bx.fetch.Problem)
+    /// The server didn't answer as the store does.
+    BadAnswer
+    /// The store has a form that this program doesn't know yet.
+    NewerStore
+    /// The catalog was changed while it was read.
+    Unsettled
+    /// The theme isn't in the store any more, or not in this version.
+    Gone
+    WrongChecksum
+    /// The package has something else in it than a theme.
+    BadTheme(str)
+    /// The user changed the theme, and nobody asked whether that may be lost.
+    Edited
+    /// Another copy of the program does the same right now.
+    Busy
+    Disk(str)
+}
+
+pub struct Failed { pub why: Problem }
+
+@derive(std.Json, std.Default)
+priv struct Index { schema_version: i64 = 0, categories: Map<str, std.json.Value> = Map.new() }
+
+@derive(std.Json, std.Default)
+priv struct Category { index_url: Option<str> = .None, sha256: Option<str> = .None }
+
+@derive(std.Json, std.Default)
+priv struct Listing { schema_version: i64 = 0, catalog_sha256: str = "", items: Vec<std.json.Value> = [] }
+
+@derive(std.Json, std.Default)
+priv struct Listed {
+    slug: str = "", id: str = "", display_name: str = "", name: str = "", mode: str = "", style: Option<str> = .None
+    description: str = "", version: str = "", package_sha256: str = "", authors: Vec<str> = [], license: str = ""
+    tags: Vec<str> = [], colors: Map<str, str> = Map.new(), download: Download = Download {}, source_url: str = ""
+    homepage: Option<str> = .None, recommended_palette: Option<str> = .None, partner_theme: Option<str> = .None
+    change_summary: Option<str> = .None
+}
+
+@derive(std.Json, std.Default)
+priv struct Download { tar_gz_url: str = "", tar_gz_sha256: str = "", tar_gz_size: u64 = 0, file_sha256: Map<str, str> = Map.new() }
+
+priv const SCHEMA: i64 = 1
+priv const INDEX: str = "store.json"
+priv const THEMES: str = "themes.json"
+priv const MOST_INDEX: u64 = 262_144
+priv const MOST_CATALOG: u64 = 2_097_152
+priv const SECONDS: u64 = 15
+/// Addresses that the catalog names in full. They mean wherever this store is.
+priv const KNOWN: [str; 2] = ["https://boxxy-dev.github.io/boxxy-store", "https://store.boxxy.dev"]
+
+/// What to tell the user.
+pub fn Problem.text(p: Problem) -> str {
+    match p {
+        .Fetch(why) => match why {
+            .NoCurl => "The program curl is not installed"
+            .Status(code) => "The store answered with error $code"
+            .TooLarge => "The download is too large"
+            .Network(text) => text.clone()
+            .Disk(text) => text.clone()
+            .BadAddress => "The store has a bad address"
+            .BadArchive(text) => "The package can't be used: $text"
+        }
+        .BadAnswer => "The store's answer makes no sense"
+        .NewerStore => "The store needs a newer version of this program"
+        .Unsettled => "The store is being updated right now. Try again in a minute"
+        .Gone => "The store has changed. Refresh it and try again"
+        .WrongChecksum => "The download is damaged: its checksum is wrong"
+        .BadTheme(text) => "The theme can't be used: $text"
+        .Edited => "The theme was changed in the meantime"
+        .Busy => "Another window is already doing that"
+        .Disk(text) => text.clone()
+    }
+}
+
+/// Text from the network, without line breaks and what else could disturb the layout.
+priv fn plain(text: str) -> str {
+    let out = ""
+    for ch in text.chars() { out.push(if ch < 32 || ch == 127 { " " } else { std.text.from_scalar(ch) }) }
+    out.trim().clone()
+}
+
+priv fn filled(text: Option<str>) -> Option<str> {
+    let out = plain(text ?? "")
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+priv fn https(text: str) -> Option<str> { if text.trim().starts_with("https://") { .Some(text.trim().clone()) } else { .None } }
+
+/// An address of the catalog, as seen from where the store is.
+priv fn address_in(store: str, raw: str) -> str {
+    let raw = raw.trim()
+    for known in KNOWN {
+        if raw == known || raw.starts_with("$known/") { return "$store${raw[known.len()..]}" }
+    }
+    if raw.contains("://") { return raw.clone() }
+    let rest = raw.clone()
+    while rest.starts_with("/") { rest = rest[1..].clone() }
+    "$store/$rest"
+}
+
+/// None for what can't be a theme here. The others stay usable.
+priv fn item_of(l: Listed) -> Option<Item> {
+    let slug = l.slug.trim().clone()
+    if !bx.theme.is_valid_id(slug) || bx.theme.is_official(slug) { return .None }
+    let uuid = bx.theme.uuid_v4(l.id)?
+    let dark = !std.text.eq_ignore_ascii_case(l.mode.trim(), "light")
+    let partner = (l.partner_theme.clone() ?? "").trim().clone()
+    .Some(Item {
+        theme: bx.theme.Theme {
+            id: slug.clone()
+            name: filled(.Some(l.display_name.clone())) ?? filled(.Some(l.name.clone())) ?? slug.clone()
+            dark
+            style: bx.theme.Style.parse(l.style.clone() ?? "") ?? .Tactile
+            colors: bx.theme.colors_in(l.colors, dark)?
+            origin: .Package
+            author: std.text.join([plain(a) for a in l.authors if !plain(a).is_empty()], ", ")
+            description: plain(l.description)
+            tags: [plain(t) for t in l.tags if !plain(t).is_empty()]
+            version: filled(.Some(l.version.clone()))
+            license: filled(.Some(l.license.clone()))
+            homepage: https(l.homepage.clone() ?? "")
+            uuid: .Some(uuid)
+            palette: filled(l.recommended_palette)
+            partner: if bx.theme.is_valid_id(partner) { .Some(partner) } else { .None }
+        }
+        sum: bx.fetch.sha256_in(l.package_sha256)?
+        size: l.download.tar_gz_size
+        news: plain(l.change_summary.clone() ?? "")
+        source: https(l.source_url) ?? ""
+        address: l.download.tar_gz_url.clone()
+        archive_sum: bx.fetch.sha256_in(l.download.tar_gz_sha256)?
+        files: l.download.file_sha256.clone()
+    })
+}
+
+priv fn listing_in(text: str) -> Listing fails { Failed } {
+    let l = std.json.decode<Listing>(text) catch { _ => fail Failed { why: .BadAnswer } }
+    if l.schema_version != SCHEMA { fail Failed { why: if l.schema_version > SCHEMA { .NewerStore } else { .BadAnswer } } }
+    l
+}
+
+/// The themes of a catalog, in its order.
+pub fn items_in(text: str) -> Vec<Item> fails { Failed } {
+    let out: Vec<Item> = []
+    for value in listing_in(text)?.items {
+        let .Ok(l) = try std.json.decode<Listed>(std.json.encode(value)) else { continue }
+        let .Some(item) = item_of(l) else { continue }
+        if !out.any({ o => o.theme.id == item.theme.id }) { out.push(move item) }
+    }
+    out
+}
+
+/// The themes as they were the last time. Asks nobody. None if there was no last time.
+pub fn kept(s: Source) -> Option<Vec<Item>> needs { std.sys.Fs } { (try items_in(std.sys.Fs.read_text(std.path.join(s.cache, THEMES)) ?? "")).ok() }
+
+priv fn ask(s: Source, address: str, limit: u64) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Failed } {
+    // One try: someone waits for it, and can press the button again.
+    bx.fetch.text(bx.fetch.Wish { address: address.clone(), limit, seconds: SECONDS, agent: s.agent.clone(), tries: 1, program: s.curl.clone() }) catch { e => fail Failed { why: .Fetch(e.why.clone()) } }
+}
+
+/// Brings the kept catalog up to date. It is downloaded only if its checksum changed, or for `refresh`.
+/// After a failure, the kept one is still as it was.
+pub fn load(s: Source, refresh: bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let index_text = ask(s, "${s.address}/v1/$INDEX", MOST_INDEX)?
+    let index = std.json.decode<Index>(index_text) catch { _ => fail Failed { why: .BadAnswer } }
+    if index.schema_version != SCHEMA { fail Failed { why: if index.schema_version > SCHEMA { .NewerStore } else { .BadAnswer } } }
+    let .Some(value) = index.categories.get_cloned_str("themes") else { fail Failed { why: .BadAnswer } }
+    let c = std.json.decode<Category>(std.json.encode(value)) catch { _ => fail Failed { why: .BadAnswer } }
+    let sum = std.text.lower((c.sha256.clone() ?? "").trim())
+    let path = std.path.join(s.cache, THEMES)
+    if !refresh && !sum.is_empty() && (try listing_in(std.sys.Fs.read_text(path) ?? "")) is .Ok(old) && std.text.lower(old.catalog_sha256.trim()) == sum { return }
+    let text = ask(s, address_in(s.address, filled(c.index_url) ?? "v1/$THEMES"), MOST_CATALOG)?
+    let new = std.text.lower(listing_in(text)?.catalog_sha256.trim())
+    // The two files are not published in the same moment.
+    if !sum.is_empty() && !new.is_empty() && new != sum { fail Failed { why: .Unsettled } }
+    try {
+        std.sys.Fs.make_dir_all(s.cache)?
+        bx.core.save(path, std.bytes.of_str(text))?
+    } catch { e => fail Failed { why: .Disk(bx.fetch.disk_text(e)) } }
+}
+
+/// How a size is written, such as `12 KiB`. Nothing for 0.
+pub fn size_text(bytes: u64) -> str {
+    if bytes == 0 { "" }
+    else if bytes < 1024 { "$bytes B" }
+    else if bytes < 1_048_576 { "${(bytes + 512) / 1024} KiB" }
+    else { "${bytes / 1_048_576}.${bytes % 1_048_576 * 10 / 1_048_576} MiB" }
+}

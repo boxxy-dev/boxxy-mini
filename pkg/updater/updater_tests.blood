@@ -1,0 +1,263 @@
+/// Updates from a server on this computer in place of GitHub.
+namespace bx.updater
+
+priv const ARCHIVE: str = "example-linux.tar.gz"
+priv const OLD: str = "aaaa111"
+priv const NEW: str = "bbbb2222cccc3333dddd4444eeee5555ffff6666"
+/// The folder of the new release.
+priv const PLACE: str = "bbbb222-20261224T100000Z"
+priv const DATE: str = "2026-12-24T10:00:00Z"
+
+priv const RUNS: str = "#!/bin/sh\nexit 0\n"
+
+priv fn bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+priv fn pack(files: [(str, str)]) -> Vec<u8> fails { tar.Error } {
+    let out: Vec<u8> = []
+    let w = tar.Writer.for_format(.Pax, tar.Options.raw())
+    for (path, body) in files { w.write_entry(tar.Header { path: path.clone(), size: body.len(), mode: 0o755 }, body, mut out)? }
+    w.finish(mut out)?
+    std.compress.gzip.compress(out)
+}
+
+/// An archive like those of the releases.
+priv fn archive(program: str) -> Vec<u8> fails { tar.Error } {
+    pack([("example-linux/bin/example", program.clone()), ("example-linux/share/text", "text"), ("example-linux/share/applications/example.desktop", "[Desktop Entry]\nExec=example\n[New]\nExec=example --new\n")])?
+}
+
+priv fn sha256(data: Vec<u8>) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(data)
+    std.enc.hex_str(h.finish())
+}
+
+/// What GitHub says about a release.
+priv fn answer(at: str, commit: str, digest: str, has_sums: bool) -> str {
+    let d = if digest.is_empty() { "null" } else { "\"sha256:$digest\"" }
+    let more = if has_sums { ",{\"name\":\"$ARCHIVE.sha256\",\"browser_download_url\":\"$at/sums\",\"digest\":null}" } else { "" }
+    "{\"tag_name\":\"nightly\",\"target_commitish\":\"$commit\",\"prerelease\":true,\"created_at\":\"2026-12-24T09:00:00Z\",\"published_at\":\"$DATE\",\"assets\":[{\"name\":\"other\",\"browser_download_url\":\"$at/other\"},{\"name\":\"$ARCHIVE\",\"size\":5,\"browser_download_url\":\"$at/archive\",\"digest\":$d}$more]}"
+}
+
+priv fn page(path: str, body: Vec<u8>) -> bx.fetch.Page { bx.fetch.Page { path: path.clone(), answers: [bx.fetch.Answer { body: body.clone() }] } }
+
+priv fn source(at: str) -> Source { Source { api: at.clone(), tag: "nightly", archive: ARCHIVE, program: "example", commit: OLD, trial_args: ["+version"] } }
+
+/// An installed build, as the installation script leaves it.
+priv fn install_old(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/versions/$OLD/bin")?
+    std.sys.Fs.make_dir_all("$dir/bin")?
+    std.sys.write_text("$dir/versions/$OLD/bin/example", "old")?
+    std.sys.Fs.symlink("versions/$OLD", "$dir/current")?
+    std.sys.Fs.symlink("../current/bin/example", "$dir/bin/example")?
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+/// The names in a folder.
+priv fn names(dir: str) -> str needs { std.sys.Fs } {
+    let all = [e.name.clone() for e in std.sys.Fs.list(dir) ?? []]
+    all.sort()
+    std.text.join(all, " ")
+}
+
+priv const LATEST: str = "/releases/tags/nightly"
+
+/// Everything about one update: what the server has, what the check said and what the download did.
+priv struct Trip { found: str = "", release: Release = Release {}, prepared: str = "", asked: u64 = 0 }
+
+/// Checks and prepares against these pages.
+priv fn travel(dir: str, listener: std.os.Fd, pages: Vec<bx.fetch.Page>) -> Trip needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc, std.tasks.Tasks } {
+    let at = bx.fetch.local_address(listener)
+    let s = source(at)
+    let t = Trip {}
+    scope {
+        let server = fork { bx.fetch.serve(listener, pages) }
+        match work(s, dir, .Check) {
+            .Update(r) => {
+                t.found = r.commit.clone()
+                t.release = r.clone()
+                match work(s, dir, .Prepare(r)) {
+                    .Update(ready) => t.prepared = if ready.ready { "ready" } else { "?" }
+                    .Failed(why) => t.prepared = why.clone()
+                    _ => t.prepared = "?"
+                }
+            }
+            .Failed(why) => t.found = why.clone()
+            .Nothing => t.found = "nothing"
+            .NoCurl => t.found = "no curl"
+        }
+        bx.fetch.stop_server(at)
+        t.asked = std.tasks.Task.join_ok(move server).len()
+    }
+    t
+}
+
+/// The old version is still there, and nothing of a new one.
+priv fn is_untouched(dir: str) -> bool needs { std.sys.Fs } { read("$dir/bin/example") == "old" && names("$dir/versions") == OLD && (try std.sys.Fs.exists("$dir/update")).ok() == .Some(false) }
+
+test "an update is found, made ready and put in place, and one can go back" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let listener = bx.fetch.local_listener()?
+        defer std.os.close_quiet(move listener)
+        let (dir, at) = (temp.path().clone(), bx.fetch.local_address(listener))
+        install_old(dir)?
+        // Left behind by a crash, and by an update long ago.
+        std.sys.Fs.make_dir_all("$dir/update/new/bin")?
+        std.sys.Fs.make_dir_all("$dir/versions/0.0.9/bin")?
+        let data = archive(RUNS)?
+        let pages = [page(LATEST, bytes(answer(at, NEW, sha256(data), false))), page("/archive", data)].to_vec()
+        let t = travel(dir, listener, pages)
+        assert t.found == "bbbb222" && t.release.date == DATE && !t.release.ready && t.prepared == "ready"
+        // Nothing changes before the user says so.
+        assert read("$dir/bin/example") == "old" && names("$dir/versions") == "$OLD $PLACE" && !std.sys.Fs.exists("$dir/update")?
+        // Asked again at once, it remembers.
+        let again = travel(dir, listener, pages)
+        assert again.asked == 0 && again.release.ready && again.prepared == "ready"
+
+        let s = source(at)
+        switch_to(s, dir, t.release)?
+        assert read(program_path(s, dir)) == RUNS && linked(dir, PREVIOUS) == OLD
+        assert read("$dir/current/share/applications/example.desktop") == "[Desktop Entry]\nExec=\"$dir/bin/example\"\n[New]\nExec=\"$dir/bin/example\" --new\n"
+        assert is_installed(dir, "$dir/bin/example") && !is_installed(dir, "/bin/sh")
+        // The new build finds nothing, also when only the date tells.
+        assert check(Source { commit: "bbbb222", ..source(at) }, dir)? is .Nothing && check(Source { commit: "?", ..source(at) }, dir)? is .Nothing
+        // Back to the one before, which offers the new one again without a download.
+        put_link(dir, CURRENT, OLD)?
+        assert check(s, dir)? is .Update(r) && r.ready
+    }
+}
+
+test "a bad release changes nothing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks } {
+        let listener = bx.fetch.local_listener()?
+        defer std.os.close_quiet(move listener)
+        let at = bx.fetch.local_address(listener)
+        let good = archive(RUNS)?
+        let zeros = "0".repeat(64)
+        let cases: Vec<(str, Vec<bx.fetch.Page>)> = []
+        cases.push(("no checksum", [page(LATEST, bytes(answer(at, NEW, "", false)))].to_vec()))
+        cases.push(("checksum is wrong", [page(LATEST, bytes(answer(at, NEW, zeros, false))), page("/archive", good)].to_vec()))
+        cases.push(("checksum is wrong", [page(LATEST, bytes(answer(at, NEW, "", true))), page("/sums", bytes("$zeros  $ARCHIVE\n")), page("/archive", good)].to_vec()))
+        cases.push(("error 404", [page(LATEST, bytes(answer(at, NEW, "", true))), page("/archive", good)].to_vec()))
+        cases.push(("no checksum", [page(LATEST, bytes(answer(at, NEW, "", true))), page("/sums", bytes("<html>")), page("/archive", good)].to_vec()))
+        for (why, data) in [
+            ("libmissing.so.1", archive("#!/bin/sh\necho 'libmissing.so.1: cannot open shared object' >&2\nexit 127\n")?)
+            ("doesn't run here", pack([("example-linux/share/text", "x")])?)
+            ("doesn't belong there", pack([("example-linux/bin/example", RUNS), ("example-linux/install.sh", "evil")])?)
+            ("PathRejected", pack([("../bin/example", "evil")])?)
+            ("damaged", bytes("not an archive"))
+        ] { cases.push((why.clone(), [page(LATEST, bytes(answer(at, NEW, sha256(data), false))), page("/archive", data)].to_vec())) }
+        cases.push(("makes no sense", [page(LATEST, bytes("<html>"))].to_vec()))
+        cases.push(("hourly limit", [bx.fetch.Page { path: LATEST, answers: [bx.fetch.Answer { status: 403 }] }].to_vec()))
+        cases.push(("nothing", [page(LATEST, bytes(answer(at, OLD, zeros, false)))].to_vec()))
+        cases.push(("nothing", []))
+        for (why, pages) in cases {
+            let temp = std.r#test.TempDir.with_prefix("updater")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            install_old(temp.path())?
+            let t = travel(temp.path(), listener, pages)
+            let said = "${t.found} ${t.prepared}"
+            if !said.contains(why) { let _ = dbg("$why: $said") }
+            assert said.contains(why)
+            assert is_untouched(temp.path())
+        }
+    }
+}
+
+test "a download that breaks off is tried again, and then given up" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks } {
+        let listener = bx.fetch.local_listener()?
+        defer std.os.close_quiet(move listener)
+        let at = bx.fetch.local_address(listener)
+        let data = archive(RUNS)?
+        let latest = page(LATEST, bytes(answer(at, NEW, sha256(data), false)))
+        for recovers in [true, false] {
+            let temp = std.r#test.TempDir.with_prefix("updater")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            install_old(temp.path())?
+            let answers = [bx.fetch.Answer { body: data.clone(), is_cut: true }].to_vec()
+            if recovers { answers.push(bx.fetch.Answer { body: data.clone() }) }
+            let t = travel(temp.path(), listener, [latest.clone(), bx.fetch.Page { path: "/archive", answers }])
+            assert (t.prepared == "ready") == recovers && t.asked == if recovers { 3 } else { 4 }
+            if !recovers { assert is_untouched(temp.path()) }
+        }
+    }
+}
+
+test "a crash while installing leaves a whole version" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let (dir, s) = (temp.path().clone(), source(""))
+        install_old(dir)?
+        let new = Release { commit: "bbbb222", date: DATE }
+        std.sys.Fs.make_dir_all("$dir/versions/$PLACE/bin")?
+        std.sys.write_text("$dir/versions/$PLACE/bin/example", "new")?
+        // After the first link, and in the middle of the second.
+        put_link(dir, PREVIOUS, OLD)?
+        std.sys.Fs.symlink("nowhere", "$dir/current.new")?
+        assert read("$dir/bin/example") == "old"
+        switch_to(s, dir, new)?
+        assert read("$dir/bin/example") == "new" && linked(dir, PREVIOUS) == OLD && names(dir) == "bin current previous versions"
+        assert (try switch_to(s, dir, Release { commit: "cccc333", date: DATE })) is .Err(_) && read("$dir/bin/example") == "new"
+    }
+}
+
+test "a full or locked folder is told" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        install_old(dir)?
+        let r = Release { commit: "bbbb222", date: DATE, address: "http://127.0.0.1:1/x", sha256: "0".repeat(64) }
+        let other = std.sys.Fs.open("$dir/$LOCK", .ReadWriteCreateNoFollow)?
+        let is_locked = (try std.sys.Fs.lock(other, .ExclusiveNonBlocking)).is_ok()
+        let said = work(source(""), dir, .Prepare(r.clone()))
+        std.sys.Fs.close_quiet(move other)
+        assert is_locked && said == .Failed(Problem.Busy.text())
+        assert work(source(""), "/dev/null", .Prepare(r)) is .Failed(_)
+    }
+}
+
+test "only installed copies are updated" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let temp = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        // As a build that was only copied there.
+        std.sys.Fs.make_dir_all("${temp.path()}/bin")?
+        std.sys.write_text("${temp.path()}/bin/example", "x")?
+        assert !is_installed(temp.path(), "${temp.path()}/bin/example") && !is_installed("${temp.path()}/none", "/bin/sh")
+        assert is_commit(NEW) && is_commit(OLD) && !is_commit("main") && !is_commit("abc") && !is_commit("abcdefg")
+    }
+}
+
+test "without curl it is said once" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let s = Source { curl: "no-such-curl", ..source("http://127.0.0.1:1") }
+        assert work(s, temp.path(), .Check) == .NoCurl
+        std.sys.write_text("${temp.path()}/$LAST_CHECK", read("${temp.path()}/$LAST_CHECK").replace("\"at\":", "\"at\":1,\"was\":"))?
+        assert work(s, temp.path(), .Check) == .Nothing
+    }
+}
+
+test "the commit is looked up when the release only names a branch" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks } {
+        let listener = bx.fetch.local_listener()?
+        defer std.os.close_quiet(move listener)
+        let at = bx.fetch.local_address(listener)
+        let latest = page(LATEST, bytes(answer(at, "main", "0".repeat(64), false)))
+        for (sha, found) in [(NEW, "bbbb222"), ("${OLD}2222", "nothing"), ("", "nightly")] {
+            let temp = std.r#test.TempDir.with_prefix("updater")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            install_old(temp.path())?
+            let t = travel(temp.path(), listener, [latest.clone(), page("/commits/nightly", bytes("{\"sha\":\"$sha\"}"))])
+            assert t.found == found
+            // From then on, the date is enough.
+            if found == "nothing" { assert installed_date(temp.path()) == DATE }
+        }
+    }
+}

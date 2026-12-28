@@ -1,0 +1,114 @@
+/// These start real shells. Those that this machine doesn't have are skipped.
+namespace bx.launch
+
+priv const LONG: u64 = 20_000
+
+/// Reads until `text` arrived, and answers the questions that some shells ask first.
+priv fn wait_for(mut s: Shell, mut seen: std.bytes.Bytes, text: str) -> bool needs { std.sys.Clock, std.os.Libc, pty.PtySys } {
+    let until = std.sys.Clock.now() + LONG * 1_000_000
+    loop {
+        if std.text.from_utf8_lossy(seen).contains(text) { return true }
+        let now = std.sys.Clock.now()
+        if now >= until { return false }
+        let new = std.bytes.Bytes.new()
+        let got = (try s.pty.read_within(mut new, std.time.nanos(until - now))).ok() ?? 0
+        if got == 0 { return false }
+        let asked = std.text.from_utf8_lossy(new)
+        if asked.contains("\x1b[c") || asked.contains("\x1b[0c") { let _ = try s.write("\x1b[?62c") }
+        if asked.contains("\x1b[6n") { let _ = try s.write("\x1b[1;1R") }
+        seen.push_bytes(new)
+    }
+}
+
+priv fn enter(mut s: Shell, line: str) needs { std.os.Libc, pty.PtySys } {
+    let _ = try s.write("$line\r")
+}
+
+/// Waits until the shell has `n` programs running.
+priv fn wait_running(id: bx.procs.Id, n: u64) -> Vec<bx.procs.Running> needs { std.sys.Clock, std.sys.Fs } {
+    for _ in 0..LONG / 5 {
+        let found = bx.procs.running(id)
+        if found.len() == n { return found }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    bx.procs.running(id)
+}
+
+priv fn is_installed(program: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") { if is_kind(std.path.join(dir, program), .File) { return true } }
+    false
+}
+
+/// A home folder with settings of the user for each shell.
+priv fn make_home(home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for dir in [".zsh", ".config/fish", ".config/nushell", "wei rd%41/sub"] { std.sys.Fs.make_dir_all("$home/$dir")? }
+    std.sys.write_text("$home/.bash_profile", ". ~/.bashrc; export MINE_LOGIN=yes\n")?
+    std.sys.write_text("$home/.bashrc", "PS1='> '; export MINE=bash; PROMPT_COMMAND='true;'\nPS0='\\e]666;x\\e\\\\'\n")?
+    std.sys.write_text("$home/.zshenv", "ZDOTDIR=$$HOME/.zsh\n")?
+    std.sys.write_text("$home/.zsh/.zprofile", "MINE_FIRST=ye\n")?
+    std.sys.write_text("$home/.zsh/.zshrc", "PS1='> '; export MINE=zsh\n")?
+    std.sys.write_text("$home/.zsh/.zlogin", "export MINE_LOGIN=$${MINE_FIRST}s\n")?
+    std.sys.write_text("$home/.config/fish/config.fish", "set -gx MINE fish; status is-login; and set -gx MINE_LOGIN yes\n")?
+    std.sys.write_text("$home/.config/nushell/config.nu", "$$env.MINE = 'nu'; $$env.config.show_banner = false\n")?
+}
+
+priv fn order_at(home: str, command: Vec<str>) -> Order {
+    Order { command: command.clone(), folder: .Some(home.clone()), scripts: .Some("$home/scripts"), ..an_order() }
+}
+
+/// The environment of a user whose home is `home`.
+priv fn user(home: str, path: str) -> std.sys.EnvMap {
+    std.sys.EnvMap.from([("HOME", home.clone()), ("PATH", path.clone()), ("EXAMPLE_DEV", "1"), ("XDG_DATA_DIRS", "/usr/share")]) ?? std.sys.EnvMap.empty()
+}
+
+/// Uses a shell with integration as a user would, and returns what went wrong.
+priv fn try_shell(shell: str, home: str) -> str needs { Shells, std.sys.Clock, std.os.Libc, pty.PtySys } fails { std.sys.IoError } {
+    let s = Shells.start(order_at(home, [shell.clone(), "-l"]))?
+    let print = match shell {
+        "fish" => "echo \"$$XDG_DATA_DIRS [$$MINE $$MINE_LOGIN\" (set -q EXAMPLE_DEV; or echo none)]"
+        "nu" => "print $$\"($$env.XDG_DATA_DIRS) [($$env.MINE) yes ($$env.EXAMPLE_DEV? | default none)]\""
+        _ => "echo \"$$XDG_DATA_DIRS [$$MINE $$MINE_LOGIN $${EXAMPLE_DEV:-none}]\""
+    }
+    // What to type, and what has to come back.
+    let steps: Vec<(str, str)> = [
+        ("", "\x1b]133;A"), ("", "\x1b]7;file://"), (print, "[$shell yes none]"), ("", "\x1b]133;D;0")
+        ("sh -c 'exit 7'", "\x1b]133;C"), ("", "\x1b]133;D;7"), ("cd 'wei rd%41/sub'", "rd%2541/sub"), ("", "\x1b]133;D;0")
+    ]
+    let all = std.bytes.Bytes.new()
+    let problem = ""
+    let seen = std.bytes.Bytes.new()
+    for (line, answer) in steps {
+        if !line.is_empty() {
+            seen.clear()
+            enter(mut s, line)
+        }
+        let came = wait_for(mut s, mut seen, answer)
+        if !came {
+            problem = "no $answer after '$line', but ${std.text.from_utf8_lossy(seen)}"
+            break
+        }
+        all.push_bytes(seen)
+    }
+    let look = Shells.look(s.id)
+    if problem.is_empty() && (look.ended || look.folder != .Some("$home/wei rd%41/sub") || look.program is .Some(_)) { problem = "looks like $look" }
+    if problem.is_empty() && std.text.from_utf8_lossy(all).contains("$home/scripts") { problem = "our folder is still in the environment" }
+    enter(mut s, "exit 3")
+    if problem.is_empty() && wait_for(mut s, mut seen, "this never comes") { problem = "goes on" }
+    let code = Shells.end(move s)
+    if problem.is_empty() && code != 3 { problem = "ended with $code" }
+    if problem.is_empty() { "" } else { "$shell: $problem" }
+}
+
+test "Bash, Zsh, Fish and Nushell report what they do and keep the user's settings" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, pty.PtySys } {
+        for shell in ["bash", "zsh", "fish", "nu"] {
+            if !is_installed(shell) { continue }
+            let td = std.r#test.TempDir.with_prefix("launch_$shell")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let home = std.sys.Fs.resolve(td.path())?
+            make_home(home)?
+            let map = user(home, std.sys.Env.var("PATH") ?? "")
+            provide { std.sys.Env.Fixed(move map), Shells.Local } { assert try_shell(shell, home)? == "" }
+        }
+    }
+}

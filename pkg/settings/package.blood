@@ -1,0 +1,8 @@
+Package {
+    name: "bx.settings"
+    caps: []
+    test_caps: [.Env, .Fs]
+    deps: [
+        Dep { name: "bx.core", caps: [] }
+    ]
+}

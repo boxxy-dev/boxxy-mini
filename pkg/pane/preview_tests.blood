@@ -1,0 +1,17 @@
+namespace bx.pane
+
+test "pictures shrink to the limits and never grow" {
+    assert fit_size(1200.0, 600.0, 300.0, 200.0) == (300.0, 150.0)
+    assert fit_size(400.0, 800.0, 300.0, 200.0) == (100.0, 200.0)
+    assert fit_size(64.0, 32.0, 300.0, 200.0) == (64.0, 32.0)
+}
+
+test "only pictures and videos get a preview" {
+    assert media("file:///a/b.PNG") == .Some(false) && media("https://e.com/v.mp4?t=3#x") == .Some(true)
+    assert media("https://e.com/") is .None && media("file:///a.txt") is .None
+}
+
+test "a large picture is halved until it fits" {
+    let i = shrink(image.Image { w: 4000, h: 2, pixels: [100u8; 32000].to_vec() }, MAX_SIDE)
+    assert i.w == 2000 && i.h == 1 && i.pixels.len() == 8000 && i.pixels[0] == 100
+}

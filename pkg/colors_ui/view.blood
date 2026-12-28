@@ -1,0 +1,61 @@
+namespace bx.colors_ui
+
+priv const PAGE_KEY: str = "colors"
+priv const ROW: f32 = 36.0
+priv const ROW_GAP: f32 = 10.0
+priv const SWATCH: f32 = 11.0
+priv const CHECK: bx.icons.Want = bx.icons.Want { icon: .ObjectSelect, size: 10.0 }
+
+/// The icons of the page, besides those of the widgets.
+pub fn wants() -> Vec<bx.icons.Want> { [CHECK] }
+
+fn field_id(scope: ui.Id) -> ui.Id { bx.kit.search_id(scope.child(PAGE_KEY), "search") }
+
+pub fn Colors.page(c: Colors, k: bx.kit.Kit, mut v: ui.View<Event>) {
+    let t = k.tokens
+    let field = field_id(v.scope_id())
+    v.col(PAGE_KEY, ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 12.0 } }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Escape)
+        v.key(.Enter, ui.Mods {}, .Leave)
+        v.key(.Up, ui.Mods {}, .Step(-1))
+        v.key(.Down, ui.Mods {}, .Step(1))
+        v.key(.PageUp, ui.Mods {}, .Step(0 - PAGE))
+        v.key(.PageDown, ui.Mods {}, .Step(PAGE))
+        let count = c.found.len()
+        k.search_field(mut v, "search", bx.kit.SearchField { hint: "Search $count palettes…", below: t.sidebar, badge: "$count", steers: true }, c.search, .ClearSearch, |move e| .Search(move e))
+        if count == 0 {
+            let look = ui.Style { radius: 8.0, bg: .Some(bx.kit.paint(t.panel(t.card, t.sidebar))), border: .Some(bx.kit.paint(t.panel_border)), border_w: t.border }
+            v.col("none", ui.Box { pad: ui.Insets.xy(12.0, 14.0), style: v.style(look) }) { mut v =>
+                k.text(mut v, "text", "No terminal palettes match your search.", bx.theme.BODY, t.card_text.alpha(0.72))
+            }
+        } else {
+            k.scroll(mut v, "list", ui.Box { h: .Fill, gap: ROW_GAP, pad: ui.Insets { left: 0.0, top: 2.0, right: 8.0, bottom: 2.0 } }) { mut v =>
+                for i in c.found { row(k, mut v, i, c.active == .Some(i), field) }
+            }
+        }
+    }
+}
+
+priv fn solid(c: u32) -> ui.Color { bx.kit.paint(bx.theme.Rgb.from_u32(c).color()) }
+
+/// A palette in its own colors.
+priv fn row(k: bx.kit.Kit, mut v: ui.View<Event>, i: u64, active: bool, field: ui.Id) {
+    let t = k.tokens
+    let p = bx.palettes.at(i)
+    let look = bx.kit.shaded(ui.Style {
+        radius: 7.0, bg: .Some(solid(p.background)), border: .Some(bx.kit.paint(if active { t.accent } else { t.ink })), border_w: t.border, reveal: active
+    }, t.shadow_control, t.press_shift)
+    v.row_ix(i, ui.Box { h: .Fixed(ROW), gap: 5.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: v.style(look) }) { mut v =>
+        if active {
+            let round = ui.Style { corners: .Circle, bg: .Some(bx.kit.paint(t.accent)), border: .Some(bx.kit.paint(t.ink)), border_w: 1.2 }
+            v.row("check", ui.Box { align: .Center, justify: .Center, style: v.style(round), ..ui.Box.fixed(15.0, 15.0) }) { mut v => k.icon(mut v, "icon", CHECK, t.accent_text) }
+        }
+        v.text_box("name", p.name, .Fill, .Fixed(k.line_of(bx.theme.HEADING)), v.style(ui.Style { font: k.font(bx.theme.HEADING), color: .Some(solid(p.foreground)) }))
+        for n in 1..7 {
+            let swatch = ui.Style { radius: 3.0, bg: .Some(solid(p.colors[n])), border: .Some(bx.kit.paint(t.ink.alpha(0.65))), border_w: 1.0 }
+            v.row_at("swatch", n, ui.Box { style: v.style(swatch), ..ui.Box.fixed(SWATCH, SWATCH) }) { _v => }
+        }
+    }
+    v.on_click(.Pick { palette: i, field })
+    v.describe_click_label(p.name)
+}

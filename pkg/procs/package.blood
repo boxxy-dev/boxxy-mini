@@ -1,0 +1,5 @@
+Package {
+    name: "bx.procs"
+    caps: []
+    test_caps: [.Clock, .Env, .Fs, .Process]
+}

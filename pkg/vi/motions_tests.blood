@@ -1,0 +1,137 @@
+namespace bx.vi
+
+/// Rows of text. One that ends in `\` goes on in the next, and `$` in front stands for a prompt.
+priv struct Page { lines: Vec<Vec<Cell>>, wraps: Vec<bool>, prompts: Vec<bool>, width: u64 }
+
+impl Grid for Page {
+    fn rows(g: Self) -> u64 { g.lines.len() }
+    fn cols(g: Self) -> u64 { g.width }
+    fn cell(g: Self, row: u64, col: u64) -> Cell { g.lines[row][col] }
+    fn wraps(g: Self, row: u64) -> bool { g.wraps[row] }
+    fn has_prompt(g: Self, row: u64) -> bool { g.prompts[row] }
+}
+
+priv fn page(width: u64, lines: [str]) -> Page {
+    let g = Page { lines: [], wraps: [], prompts: [], width }
+    for l in lines {
+        let cells: Vec<Cell> = []
+        let wraps = l.ends_with("\\")
+        for c in l.chars() {
+            if c == '\\' { continue }
+            let wide = c >= 0x2e80
+            cells.push(Cell { sign: c, width: if wide { .Wide } else { .One } })
+            if wide { cells.push(Cell { sign: ' ', width: .Tail }) }
+        }
+        while cells.len() < width { cells.push(Cell { sign: ' ' }) }
+        g.lines.push(cells)
+        g.wraps.push(wraps)
+        g.prompts.push(l.starts_with("$$"))
+    }
+    g
+}
+
+priv fn at(row: u64, col: u64) -> Place { Place { row, col } }
+
+/// The columns that a movement reaches one after the other in the first row.
+priv fn walk(g: Page, from: u64, m: Motion, times: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let p = at(0, from)
+    for _ in 0..times {
+        p = go(g, Screen { top: 0, rows: g.rows() }, p, m, 1)
+        out.push(p.col)
+    }
+    out
+}
+
+priv fn move_in(g: Page, p: Place, m: Motion, count: u64 = 1) -> Place { go(g, Screen { top: 0, rows: g.rows() }, p, m, count) }
+
+test "simple movements stop at the edges" {
+    let g = page(20, ["", "", ""])
+    assert move_in(g, at(0, 0), .Right, 3) == at(0, 3) && move_in(g, at(0, 1), .Left, 5) == at(0, 0)
+    assert move_in(g, at(0, 4), .Down) == at(1, 4) && move_in(g, at(0, 4), .Down, 50) == at(2, 4) && move_in(g, at(2, 4), .Up, 50) == at(0, 4)
+}
+
+test "a wide letter is one step" {
+    let g = page(10, ["a汉a"])
+    assert move_in(g, at(0, 1), .Right) == at(0, 3) && move_in(g, at(0, 2), .Left) == at(0, 0)
+}
+
+test "the start and the end of a line, and of one over several rows" {
+    let g = page(6, [" x y  \\", "      \\", "z", ""])
+    assert move_in(g, at(0, 0), .Last) == at(0, 3) && move_in(g, at(3, 0), .Last) == at(3, 5)
+    assert move_in(g, at(0, 5), .Last) == at(2, 0)
+    assert move_in(g, at(2, 3), .First) == at(2, 0) && move_in(g, at(2, 0), .First) == at(0, 0)
+    assert move_in(g, at(2, 1), .FirstText) == at(2, 0) && move_in(g, at(2, 0), .FirstText) == at(0, 1)
+    assert move_in(g, at(0, 5), .Right) == at(1, 0) && move_in(g, at(1, 0), .Left) == at(0, 5)
+}
+
+test "the top, the middle and the end of the screen" {
+    let g = page(8, ["", "a", "", " b", "", "  c", ""])
+    let s = Screen { top: 1, rows: 5 }
+    assert go(g, s, at(0, 0), .High, 1) == at(1, 0) && go(g, s, at(0, 0), .Middle, 1) == at(2, 0) && go(g, s, at(0, 0), .Low, 1) == at(5, 2)
+}
+
+test "brackets lead to each other, over others inside" {
+    let g = page(12, ["(a (b) [c]", ") <x"])
+    assert move_in(g, at(0, 0), .Bracket) == at(1, 0) && move_in(g, at(1, 0), .Bracket) == at(0, 0)
+    assert move_in(g, at(0, 7), .Bracket) == at(0, 9) && move_in(g, at(0, 1), .Bracket) == at(0, 1) && move_in(g, at(1, 2), .Bracket) == at(1, 2)
+}
+
+test "parts of words end at signs" {
+    let g = page(16, ["x xx  : x:x  : x"])
+    assert walk(g, 0, .PartEnd, 7) == [3, 6, 8, 9, 10, 13, 15]
+    assert walk(g, 0, .Part, 7) == [2, 6, 8, 9, 10, 13, 15]
+    assert walk(g, 15, .PartBack, 7) == [13, 10, 9, 8, 6, 2, 0]
+    assert walk(g, 15, .PartBackEnd, 7) == [13, 10, 9, 8, 6, 3, 0]
+}
+
+test "words end at spaces" {
+    let g = page(12, ["a;  a;"])
+    assert walk(g, 0, .WordEnd, 2) == [1, 5] && walk(g, 5, .WordBack, 2) == [4, 0]
+    assert walk(g, 0, .Word, 1) == [4] && walk(g, 4, .WordBackEnd, 1) == [1]
+}
+
+test "words with wide letters" {
+    let g = page(12, ["a 汉 a"])
+    for m in [Motion.Part, Motion.Word] { assert move_in(g, at(0, 2), m) == at(0, 5) }
+    for m in [Motion.PartBack, Motion.WordBack] { assert move_in(g, at(0, 3), m) == at(0, 0) }
+}
+
+test "without text, words lead to the ends of the history" {
+    let g = page(20, ["", "", "", ""])
+    for m in [Motion.PartBack, Motion.PartBackEnd, Motion.WordBack, Motion.WordBackEnd] { assert move_in(g, at(2, 0), m) == at(0, 0) }
+    for m in [Motion.Part, Motion.PartEnd, Motion.Word, Motion.WordEnd] { assert move_in(g, at(2, 0), m) == at(3, 19) }
+}
+
+test "paragraphs end at empty lines" {
+    let g = page(4, ["a", "", "b", "b", "", "", "c"])
+    assert move_in(g, at(0, 0), .ParagraphDown) == at(1, 0) && move_in(g, at(1, 0), .ParagraphDown) == at(4, 0) && move_in(g, at(4, 0), .ParagraphDown) == at(6, 0)
+    assert move_in(g, at(6, 0), .ParagraphUp) == at(1, 0) && move_in(g, at(1, 0), .ParagraphUp) == at(0, 0)
+}
+
+test "a letter in the row, and the place before it" {
+    let g = page(20, ["alpha beta gamma"])
+    assert find(g, at(0, 0), 'a', true, false, 1) == .Some(at(0, 4))
+    assert find(g, at(0, 4), 'a', true, true, 2) == .Some(at(0, 11))
+    assert find(g, at(0, 11), 'b', false, false, 1) == .Some(at(0, 6))
+    assert find(g, at(0, 0), 'z', true, false, 1) is .None && find(g, at(0, 0), 'l', true, true, 1) is .None
+}
+
+test "prompts, of which one may take several rows" {
+    let g = page(10, ["", "$$ first", "", "", "$$ second", "$$", "", "$$ third"])
+    assert prompt(g, at(0, 0), true, 2) == .Some(at(4, 0)) && prompt(g, at(4, 0), true, 1) == .Some(at(7, 0))
+    assert prompt(g, at(7, 0), false, 2) == .Some(at(1, 0)) && prompt(g, at(7, 0), true, 1) is .None
+}
+
+test "scrolling stays in the history and goes to the text" {
+    let g = page(8, ["", " a", "", "b"])
+    assert scrolled(g, at(3, 5), 2) == at(1, 1) && scrolled(g, at(3, 0), 99) == at(0, 0) && scrolled(g, at(0, 0), -99) == at(3, 0)
+    let s = Screen { top: 0, rows: 2 }
+    assert aligned(g, s, at(2, 0), .Top) == 2 && aligned(g, s, at(2, 0), .Bottom) == 1 && aligned(g, s, at(3, 0), .Top) == 2 && aligned(g, s, at(0, 0), .Center) == 0
+}
+
+test "the word at the cursor, and its pattern" {
+    let g = page(12, ["see 'a_1' \\", "x"])
+    assert word_at(g, at(0, 1)) == .Some((at(0, 0), at(0, 2))) && word_at(g, at(0, 3)) is .None && word_at(g, at(0, 6)) == .Some((at(0, 5), at(0, 7)))
+    assert pattern_of("--flag") == "--flag\\b" && pattern_of("alpha_1") == "\\balpha_1\\b" && pattern_of("a.b/") == "\\ba\\.b/"
+}

@@ -1,0 +1,145 @@
+/// Draws the rows of a page.
+namespace bx.prefs_ui
+
+/// The icon at the end of a row that is a button.
+const END: f32 = 15.0
+priv const ARROW: f32 = 14.0
+priv const DOT: f32 = 14.0
+priv const THEME: f32 = 56.0
+priv const TAG_GAP: f32 = 8.0
+/// The space of a row beside its content.
+priv const SIDES: f32 = 28.0
+
+/// `room` is the width of the row.
+fn Prefs.row_view(p: Prefs, k: bx.kit.Kit, r: Row, room: f32, mut v: ui.View<Event>) {
+    let t = k.tokens
+    let ink = t.card_text
+    match r.kind {
+        .Turn { on, event } => k.row(mut v, r.title, r.detail) { mut v => k.toggle(mut v, "switch", r.title, on, false, event.clone()) }
+        .Button { label, danger, event } => k.row(mut v, r.title, r.detail) { mut v =>
+            k.button(mut v, "button", bx.kit.Button { label: label.clone(), tone: if danger { .Destructive } else { .Plain }, name: "${r.title}: $label" }, event.clone())
+        }
+        .Open { icon, event } => k.row_button(mut v, r.title, r.detail, event.clone()) { mut v =>
+            let size = if icon == .Right { ARROW } else { END }
+            k.icon(mut v, "icon", bx.icons.Want { icon, size }, ink.alpha(0.85))
+        }
+        .Plain => k.row(mut v, r.title, r.detail) { _v => }
+        .Stepper { value, what } => k.row(mut v, r.title, r.detail) { mut v => k.stepper(mut v, "stepper", r.title, value, |up| .Step { what, up }) }
+        .Segments(parts) => v.col("content", ui.Box { gap: 6.0, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
+            v.row("top", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                k.labels(mut v, r.title, "")
+                k.segments(mut v, "parts", [bx.kit.Segment { label: part.label.clone(), selected: part.on } for part in parts], |i| parts[i].event.clone())
+            }
+            k.text(mut v, "detail", r.detail, bx.theme.SUBTITLE, ink.alpha(0.60))
+        }
+        .Image => k.row(mut v, r.title, r.detail) { mut v =>
+            if p.settings.background_image_path is .Some(_) { k.row_action(mut v, "clear", .EditClear, "Clear Background Image", false, .ClearImage) }
+            k.button(mut v, "browse", bx.kit.Button { label: "Browse...", name: "Browse Background Image" }, .Want(.PickImage))
+        }
+        .Opacity => k.row(mut v, r.title, r.detail) { mut v =>
+            let percent = std.f64.round(std.num.clamp<f64>(p.settings.opacity, 0.1, 1.0) * 100.0).to_f32()
+            k.slider(mut v, "slider", bx.kit.Slider { name: r.title.clone(), value: percent, min: 10.0 }, |to| .Opacity(to))
+        }
+        .Scheme => k.row_button(mut v, r.title, r.detail, .Want(.ShowColors)) { mut v =>
+            if bx.palettes.find(p.settings.palette) is .Some(c) { dots(k, mut v, 4.0, [bx.theme.Rgb.from_u32(n) for n in [c.background, c.colors[1], c.colors[2], c.colors[4]]]) }
+            k.icon(mut v, "icon", bx.icons.Want { icon: .Right, size: ARROW }, ink.alpha(0.80))
+        }
+        .Quick => p.quick(k, room - SIDES, mut v)
+        .Shape => k.row(mut v, r.title, r.detail) { mut v =>
+            let name = ""
+            for (shape, label) in SHAPES { if shape == p.settings.cursor_shape { name = label.clone() } }
+            k.dropdown(mut v, "choice", bx.kit.DropdownButton { label: name, name: "Cursor Shape", flat: true }, p.shape.open is .Some(_), |move e| .Shape(move e))
+        }
+        .Trigger => k.row(mut v, r.title, r.detail) { mut v =>
+            let name = ""
+            for (trigger, label) in TRIGGERS { if trigger == p.settings.image_preview_trigger { name = label.clone() } }
+            k.dropdown(mut v, "choice", bx.kit.DropdownButton { label: name, name: r.title.clone(), flat: true }, p.trigger.open is .Some(_), |move e| .Trigger(move e))
+        }
+        .CursorColor => {
+            let own = p.settings.cursor_color_override
+            v.row("content", ui.Box { min_h: 52.0, gap: 12.0, align: .Center, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
+                // Without its own color the button would change nothing that shows.
+                if own { k.color_button(mut v, "color", "Cursor Color", p.cursor, false, |move e| .CursorColor(move e)) } else {
+                    v.row("color", ui.Box { align: .Center, justify: .Center, style: v.style(ui.Style { opacity: 0.48 }), ..ui.Box.fixed(28.0, 28.0) }) { mut v => k.plain_dot(mut v, p.cursor.color.rgb().color(), 16.0) }
+                }
+                k.labels(mut v, r.title, r.detail)
+                k.toggle(mut v, "switch", r.title, own, false, .Flip(.CursorColor))
+            }
+        }
+        .Accent => p.accent_row(k, r, mut v)
+        .Theme(i) => p.theme_row(k, i, r, mut v)
+        .NoThemes => k.row_button(mut v, r.title, r.detail, .Want(.OpenThemes)) { mut v => k.icon(mut v, "icon", bx.icons.Want { icon: .Plus, size: ARROW }, ink.alpha(0.70)) }
+        .KeysFile => k.row(mut v, r.title, r.detail) { mut v =>
+            k.button(mut v, "edit", bx.kit.Button { label: "Edit File", icon: .Some(.DocumentEdit) }, .Want(.OpenKeysFile))
+            k.button(mut v, "reset", bx.kit.Button { label: "Reset All", tone: .Destructive, disabled: p.keymap.overrides.is_empty() }, .AskKeys)
+        }
+        .Shortcut(a) => p.shortcut_view(k, a, r.title, mut v)
+        .Command => k.entry_row(mut v, bx.kit.Entry { title: r.title.clone(), hint: "e.g. fish --private", mono: true }, p.command, |move e| .Command(move e)) { mut v =>
+            k.toggle(mut v, "switch", r.title, p.settings.use_custom_command, false, .Flip(.CustomCommand))
+        }
+        .Regex => k.entry_row(mut v, bx.kit.Entry { title: r.title.clone(), mono: true, invalid: p.bad_regex }, p.regex, |move e| .Regex(move e)) { _v => }
+    }
+}
+
+priv fn dots(k: bx.kit.Kit, mut v: ui.View<Event>, after: f32, colors: [bx.theme.Rgb]) {
+    v.row("dots", ui.Box { w: .Hug, gap: 4.0, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: after, bottom: 0.0 } }) { mut v =>
+        for i in 0..colors.len() { v.row_ix(i, ui.Box { w: .Hug }) { mut v => k.plain_dot(mut v, colors[i].color(), DOT) } }
+    }
+}
+
+/// The palettes that are one click away, in as many lines as they need.
+priv fn Prefs.quick(p: Prefs, k: bx.kit.Kit, room: f32, mut v: ui.View<Event>) {
+    let widths = [v.measure_text(name, k.font(bx.theme.HEADING)) + 24.0 for name in QUICK]
+    let lines = bx.kit.lines_of(widths, TAG_GAP, room)
+    let now = std.text.lower(p.settings.palette)
+    v.col("content", ui.Box { gap: TAG_GAP, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
+        for n in 0..lines.len() {
+            v.row_ix(n, ui.Box { gap: TAG_GAP }) { mut v =>
+                for i in lines[n] { k.button(mut v, QUICK[i], bx.kit.Button { label: QUICK[i].clone(), tone: if std.text.lower(QUICK[i]) == now { .Suggested } else { .Plain } }, .Palette(QUICK[i].clone())) }
+            }
+        }
+    }
+}
+
+priv fn Prefs.accent_row(p: Prefs, k: bx.kit.Kit, r: Row, mut v: ui.View<Event>) {
+    let own = p.own_accent()
+    k.row(mut v, r.title, r.detail) { mut v =>
+        v.row("accents", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            for i in 0..bx.theme.ACCENTS.len() {
+                let a = bx.theme.ACCENTS[i].clone()
+                k.dot(mut v, a.name, a.name, a.color.color(), own == .Some(a.color), .SetAccent(.Some(a.color)))
+            }
+        }
+        k.color_button(mut v, "own", "Pick a custom accent color", p.accent, own is .Some(_), |move e| .Accent(move e))
+        k.button(mut v, "default", bx.kit.Button { label: "Default", disabled: own is .None, name: "Use the accent color of the theme" }, .SetAccent(.None))
+    }
+}
+
+/// A theme with its main colors. The user's own ones can be removed.
+priv fn Prefs.theme_row(p: Prefs, k: bx.kit.Kit, i: u64, r: Row, mut v: ui.View<Event>) {
+    let t = k.tokens
+    let all = p.all_themes()
+    let theme = all[i].clone()
+    let own = i >= 2
+    // Following the desktop is a choice of its own among the official ones.
+    let chosen = p.uses(theme.id) && (own || !p.settings.follow_system_scheme)
+    v.row("line", ui.Box { align: .Center, gap: 4.0, pad: ui.Insets { left: 0.0, top: 0.0, right: if own { 10.0 } else { 0.0 }, bottom: 0.0 } }) { mut v =>
+        let look = ui.Style { hover_bg: .Some(bx.kit.paint(t.window)), focus_ring_only: true, focus_for: v.scope_id().child("theme") }
+        v.row("theme", ui.Box { min_h: THEME, gap: 12.0, align: .Center, pad: ui.Insets { left: 14.0, top: 10.0, right: if own { 6.0 } else { 14.0 }, bottom: 10.0 }, style: v.style(look) }) { mut v =>
+            v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+                v.row("title", ui.Box { gap: TAG_GAP, align: .Center }) { mut v =>
+                    k.text(mut v, "name", theme.name, bx.theme.BODY, t.card_text)
+                    let tag = if !own { if theme.dark { "Dark" } else { "Light" } } else if theme.version is .Some(n) { "v${if n.starts_with("v") { n[1..].clone() } else { n.clone() }}" } else { "Local" }
+                    k.tag(mut v, "tag", tag, own && theme.version is .Some(_))
+                }
+                if !r.detail.is_empty() { k.text(mut v, "detail", r.detail, bx.theme.SUBTITLE, t.card_text.alpha(0.68)) }
+            }
+            dots(k, mut v, 0.0, [theme.colors.window, theme.colors.accent, theme.colors.secondary, theme.colors.highlight])
+            if chosen { k.icon(mut v, "check", bx.icons.Want { icon: .ObjectSelect, size: END }, t.accent) } else { v.spacer("check", .Fixed(END), .Fixed(END)) }
+        }
+        v.on_click(.Theme(theme.id.clone()))
+        v.describe_click_label(theme.name)
+        v.describe_radio(chosen)
+        if own { k.row_action(mut v, "remove", .UserTrash, "Remove ${theme.name}", true, .AskTheme(theme.id.clone())) }
+    }
+}

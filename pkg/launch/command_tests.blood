@@ -1,0 +1,68 @@
+namespace bx.launch
+
+priv fn an_order() -> Order {
+    Order { size: Size { columns: 80, rows: 24 }, terminal: Terminal { name: "Example", version: "1.2", env: "EXAMPLE" } }
+}
+
+priv const ZSH: str = "/bin/zsh"
+
+test "a terminal runs the command, the user's own command or the shell" {
+    assert argv_of(an_order(), ZSH, false) == [ZSH.clone()]
+    assert argv_of(Order { login: true, custom: "  ", ..an_order() }, ZSH, false) == [ZSH.clone(), "-l"]
+    let custom = Order { login: true, custom: "fish -C 'echo hi there'", ..an_order() }
+    assert argv_of(custom, ZSH, false) == ["fish", "-C", "echo hi there"]
+    assert argv_of(Order { custom: "echo 'open", ..an_order() }, ZSH, false) == ["/bin/sh", "-c", "echo 'open"]
+    assert argv_of(Order { command: ["htop", "-d", "5"], ..custom }, ZSH, false) == ["htop", "-d", "5"]
+    let line = Order { command: ["make && echo done"], ..an_order() }
+    assert argv_of(line, ZSH, false) == [ZSH.clone(), "-c", "make && echo done"] && argv_of(line, ZSH, true) == ["make && echo done"]
+}
+
+test "a line is split like in a shell" {
+    assert split_words("a  'b c'\"d $$e\\\"\"\\ f '' # rest\n g") == .Some(["a", "b cd $$e\" f", "", "g"])
+    assert split_words("\"a\\n\\$$\" a#b ü") == .Some(["a\\n$$", "a#b", "ü"])
+    assert split_words(" # only this") == .Some([])
+    for open in ["'a", "\"a", "a\\", "\"a\\"] { assert split_words(open) is .None }
+}
+
+test "a shell gets the environment without what was meant for others" {
+    let env = environment([
+        ("PATH", "/bin"), ("TERM", "dumb"), ("EXAMPLE_DEV", "1"), ("EXAMPLE_SHELL_INTEGRATION", "off"), ("TMUX_PANE", "%1")
+        ("VTE_VERSION", "7600"), ("XDG_ACTIVATION_TOKEN", "x"), ("BX_SHELL_LOGIN", "1"), ("EXAMPLES", "stay"), ("KITTY_PID", "2")
+    ], an_order().terminal)
+    let expected: Vec<(str, str)> = [
+        ("PATH", "/bin"), ("TERM", "xterm-256color"), ("EXAMPLE_SHELL_INTEGRATION", "off"), ("EXAMPLES", "stay")
+        ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "Example"), ("TERM_PROGRAM_VERSION", "1.2")
+    ]
+    assert env == expected
+    assert environment([("EXAMPLE_SHELL_INTEGRATION", "1")], an_order().terminal).len() == 4
+}
+
+test "the login shell comes from the user's own line" {
+    let passwd = "root:x:0:0::/root:/bin/sh\nme:x:1000:1000:Me:/home/me:/usr/bin/fish\nold:x:7:7::/:\n"
+    assert login_shell(passwd, "1000") == .Some("/usr/bin/fish") && login_shell(passwd, "100") is .None && login_shell(passwd, "7") is .None
+}
+
+/// The command and the environment that the integration makes of these.
+priv fn integrated(argv: Vec<str>, env: Vec<(str, str)>) -> (Vec<str>, Vec<(str, str)>) {
+    let a = argv.clone()
+    let e = env.clone()
+    integrate(mut a, mut e, "/s")
+    (a, e)
+}
+
+test "interactive shells are led to their script" {
+    let bash = integrated(["/bin/bash", "-l", "-i"], [])
+    assert bash.0 == ["/bin/bash", "--rcfile", "/s/bash/integration.bash", "-i"] && value_of(bash.1, "BX_SHELL_LOGIN") == .Some("1")
+    let zsh = integrated(["zsh"], [("ZDOTDIR", "/z")])
+    assert value_of(zsh.1, "ZDOTDIR") == .Some("/s/zsh") && value_of(zsh.1, "BX_SHELL_ZDOTDIR") == .Some("/z")
+    assert value_of(integrated(["fish"], []).1, "XDG_DATA_DIRS") == .Some("/s/fish:/usr/local/share:/usr/share")
+    assert value_of(integrated(["nu"], [("XDG_DATA_DIRS", "/d")]).1, "XDG_DATA_DIRS") == .Some("/s/nushell:/d")
+}
+
+test "commands, scripts and other programs are left alone" {
+    for argv in [["bash", "-c", "ls"], ["bash", "deploy.sh", "x"], ["zsh", "-f", "-i"], ["bash", "--norc", "-i"], ["vim", "-l", "-i"]] {
+        let same: Vec<str> = [a.clone() for a in argv]
+        let got = integrated(same, [])
+        assert got.0 == same && got.1.is_empty()
+    }
+}

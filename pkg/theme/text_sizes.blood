@@ -1,0 +1,21 @@
+/// The text sizes of the interface, in logical pixels: those of GTK for its default font of 11
+/// points. The zoom of the window follows the user's font size, so it doesn't belong here.
+namespace bx.theme
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Text { pub size: f32, pub weight: u32 }
+
+pub const BASE_SIZE: f32 = 14.666667
+
+pub const TITLE_1: Text = Text { size: 26.546667, weight: 800 }
+/// Also the heading of questions.
+pub const TITLE_2: Text = Text { size: 19.946667, weight: 800 }
+pub const TITLE_3: Text = Text { size: 19.946667, weight: 700 }
+pub const TITLE_4: Text = Text { size: 17.306667, weight: 700 }
+/// Also button labels and the titles of header bars.
+pub const HEADING: Text = Text { size: 14.666667, weight: 700 }
+pub const BODY: Text = Text { size: 14.666667, weight: 400 }
+/// The second line of rows.
+pub const SUBTITLE: Text = Text { size: 12.222222, weight: 400 }
+pub const CAPTION: Text = Text { size: 12.026667, weight: 400 }
+pub const CAPTION_HEADING: Text = Text { size: 12.026667, weight: 700 }

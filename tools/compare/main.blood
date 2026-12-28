@@ -1,0 +1,115 @@
+/// Compares two pictures of the same scene, usually one from Boxxy and one from Mini.
+namespace bx.compare
+
+@derive(cli.Command, std.Default)
+@cli.Command(about: "Compare two PNGs of the same size. Exits with 1 if too many pixels differ")
+priv struct Args {
+    @cli.Command(positional: true, value_name: "EXPECTED", help: "the picture to match") expected: str
+    @cli.Command(positional: true, value_name: "ACTUAL", help: "the picture to check") actual: str
+    @cli.Command(value_name: "X,Y,W,H", help: "compare only this part, in pixels") crop: Option<str>
+    @cli.Command(value_name: "0-255", help: "how far a color may be off (default 8)") tolerance: Option<u8>
+    @cli.Command(value_name: "PERCENT", help: "how many pixels may be off by more than that (default 0)") allow: Option<f64>
+    @cli.Command(value_name: "PATH", help: "write both pictures and their differences side by side") sheet: Option<str>
+}
+
+@derive(Copy)
+pub struct Verdict {
+    /// The average difference per color channel, from 0 to 255.
+    pub mean: f64
+    pub largest: u8
+    /// The share of pixels that are off by more than the tolerance.
+    pub off_percent: f64
+    /// The part of the picture with all of those pixels.
+    pub area: Option<image.Rect>
+}
+
+priv enum Fault { Usage(str), Picture(str) }
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs } {
+        cli.run_as<Args>("compare", "", |args| {
+            try { run(args)? } catch {
+                Fault.Usage(why) | Fault.Picture(why) => {
+                    std.sys.Stdio.eprintln("compare: $why")
+                    2
+                }
+            }
+        })
+    }
+}
+
+priv fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Fault } {
+    let a = load(args.expected)?
+    let b = load(args.actual)?
+    if args.crop is .Some(text) {
+        let r = parse_rect(text) ?? fail Fault.Usage("--crop needs four numbers, such as 0,0,200,100")
+        a = crop(a, r) ?? fail Fault.Usage("--crop reaches outside of ${args.expected}")
+        b = crop(b, r) ?? fail Fault.Usage("--crop reaches outside of ${args.actual}")
+    }
+    if a.w != b.w || a.h != b.h { fail Fault.Picture("the sizes differ: ${a.w}x${a.h} and ${b.w}x${b.h}") }
+    let v = compare(a, b, args.tolerance ?? 8) ?? fail Fault.Picture("the pictures are too large")
+    let area = match v.area { .Some(r) => " within ${r.x},${r.y},${r.w},${r.h}", .None => "" }
+    std.sys.Stdio.eprintln("mean ${std.text.fmt_f64_fixed(v.mean, 2)} · largest ${v.largest} · off ${std.text.fmt_f64_fixed(v.off_percent, 3)}%$area")
+    if args.sheet is .Some(path) {
+        let png = image.png.encode(sheet(a, b)) ?? fail Fault.Picture("cannot encode $path")
+        std.sys.Fs.write(path, png) ?? fail Fault.Picture("cannot write $path")
+    }
+    if v.off_percent > (args.allow ?? 0.0) { 1 } else { 0 }
+}
+
+priv fn load(path: str) -> image.Image needs { std.sys.Fs } fails { Fault } {
+    let bytes = std.sys.Fs.read(path) ?? fail Fault.Picture("cannot read $path")
+    image.decode(bytes, image.Caps {}) ?? fail Fault.Picture("$path is not a picture")
+}
+
+pub fn parse_rect(text: str) -> Option<image.Rect> {
+    let n: Vec<u32> = []
+    for part in text.split(",") {
+        let value = std.num.parse_u64(part.trim()) ?? return .None
+        if value > 65535 { return .None }
+        n.push(value.to_u32())
+    }
+    if n.len() != 4 || n[2] == 0 || n[3] == 0 { return .None }
+    .Some(image.Rect { x: n[0], y: n[1], w: n[2], h: n[3] })
+}
+
+pub fn crop(i: view image.Image, r: image.Rect) -> Option<image.Image> {
+    if r.x + r.w > i.w || r.y + r.h > i.h { return .None }
+    let out: Vec<u8> = Vec.with_capacity<u8>(r.w.to_u64() * r.h.to_u64() * 4)
+    for y in r.y..r.y + r.h {
+        let from = (y.to_u64() * i.w.to_u64() + r.x.to_u64()) * 4
+        for at in from..from + r.w.to_u64() * 4 { out.push(i.pixels[at]) }
+    }
+    .Some(image.Image { w: r.w, h: r.h, pixels: move out })
+}
+
+/// Both pictures must have the same size.
+pub fn compare(a: view image.Image, b: view image.Image, tolerance: u8) -> Verdict fails { image.Error } {
+    let report = image.diff(a, b, image.DiffOptions.within(tolerance))?
+    let sum: u64 = 0
+    for i in 0..a.pixels.len() { if i % 4 != 3 { sum += apart(a.pixels[i], b.pixels[i]).to_u64() } }
+    let pixels = std.num.max(report.total_pixels(), 1).to_f64()
+    Verdict {
+        mean: sum.to_f64() / (pixels * 3.0)
+        largest: report.max_delta
+        off_percent: report.mismatched.to_f64() * 100.0 / pixels
+        area: report.dirty
+    }
+}
+
+priv fn apart(a: u8, b: u8) -> u8 { if a > b { a - b } else { b - a } }
+
+/// Expected, actual, and how far they are apart, eight times as strong so that small faults show.
+pub fn sheet(a: view image.Image, b: view image.Image) -> image.Image {
+    let row = a.w.to_u64() * 4
+    let out: Vec<u8> = Vec.with_capacity<u8>(row * 3 * a.h.to_u64())
+    for y in 0..a.h.to_u64() {
+        let at = y * row
+        for i in at..at + row { out.push(a.pixels[i]) }
+        for i in at..at + row { out.push(b.pixels[i]) }
+        for i in at..at + row {
+            out.push(if i % 4 == 3 { 255 } else { std.num.min(apart(a.pixels[i], b.pixels[i]).to_u32() * 8, 255).to_u8() })
+        }
+    }
+    image.Image { w: a.w * 3, h: a.h, pixels: move out }
+}

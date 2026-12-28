@@ -1,0 +1,89 @@
+namespace bx.procs.tests
+
+test "programs are sorted into kinds, and shells are none" {
+    let kinds = [bx.procs.kind_of(n, true) for n in ["nvim", "btop", "lazygit", "yazi", "less", "tmux", "SSH", "my-tui"]]
+    assert kinds == [.Editor, .Monitor, .Git, .FileManager, .Pager, .Multiplexer, .Remote, .FullScreen]
+    assert bx.procs.kind_of("cargo", false) == .Command && bx.procs.kind_of("vi nvim", false) == .Command
+    assert bx.procs.is_shell("-fish") && bx.procs.is_shell("/usr/bin/Bash") && !bx.procs.is_shell("bashful") && !bx.procs.is_shell("")
+}
+
+test "a command is known by the program that it is about" {
+    assert bx.procs.command_name(["/usr/bin/btop"]) == .Some("btop")
+    assert bx.procs.command_name(["sudo", "-u", "root", "-E", "vim", "notes"]) == .Some("vim")
+    assert bx.procs.command_name(["env", "A=1", "nice", "-n", "10", "htop"]) == .Some("htop")
+    assert bx.procs.command_name(["sudo", "-v"]) == .Some("sudo")
+    assert bx.procs.command_name(["python3.13", "-u", "/usr/bin/ranger"]) == .Some("ranger")
+    assert bx.procs.command_name(["node", "/home/me/node_modules/.bin/tool.js"]) == .Some("tool")
+    assert bx.procs.command_name(["python", "build.py"]) == .Some("python")
+    assert bx.procs.command_name(["nginx: worker process"]) == .Some("nginx:") && bx.procs.command_name([]) is .None
+}
+
+test "tabs with the same name get their folder added" {
+    let home = "/users/demo"
+    let names = bx.procs.name_tabs([
+        bx.procs.Tab { folder: .Some("/users/demo/projects/one/src") }
+        bx.procs.Tab { folder: .Some("~/projects/two/src") }
+        bx.procs.Tab { folder: .Some("/users/demo/projects/one"), program: .Some("nvim"), full_screen: true }
+        bx.procs.Tab { title: .Some("ops@prod-01: /var/log/nginx"), program: .Some("ssh") }
+        bx.procs.Tab { custom: .Some("Deploy"), folder: .Some("/users/demo/projects/one/src") }
+        bx.procs.Tab { title: .Some("fish"), program: .Some("-fish") }
+    ], true, home, "workstation")
+    assert [n.title.clone() for n in names] == ["src · one", "src · two", "nvim", "prod-01 · nginx", "Deploy", "Terminal"]
+    assert [n.kind for n in names] == [.Idle, .Idle, .Editor, .Remote, .Idle, .Idle]
+    assert names[1].tooltip == "/users/demo/projects/two/src" && names[3].tooltip == "prod-01:/var/log/nginx"
+    let plain = bx.procs.name_tabs([bx.procs.Tab { title: .Some("make: all"), folder: .Some("/src") }, bx.procs.Tab { folder: .Some("~") }], false, home, "")
+    assert plain[0].title == "make: all" && plain[0].tooltip == "/src" && plain[1].title == home
+}
+
+priv fn read(title: str) -> bx.procs.Said { bx.procs.read_title(title, "box.lan", false) }
+
+test "titles tell the computer, the program and the folder" {
+    assert read("me@box: ~/src") == bx.procs.Said { path: .Some("~/src") }
+    assert read("me@far.example:~") == bx.procs.Said { host: .Some("far.example"), path: .Some("~") }
+    assert read("a.txt (~/src) - NVIM") == bx.procs.Said { program: .Some("nvim"), path: .Some("~/src") }
+    assert read("ssh -p 22 me@far") == bx.procs.Said { host: .Some("far") }
+    assert read("make test - ~/src") == bx.procs.Said { program: .Some("make"), path: .Some("~/src") }
+    assert read("fish: ~/src") == bx.procs.Said { path: .Some("~/src") } && read("~/src — zsh") == read("fish: ~/src")
+    assert read("Terminal") == bx.procs.Said {} && read("  ") == bx.procs.Said {} && read(" — ") == bx.procs.Said { program: .Some("—") }
+    assert bx.procs.read_title("me@box: ~", "box", true).host == .Some("box")
+}
+
+priv fn process(pid: u32, parent: u32, session: u32) -> bx.procs.Process {
+    bx.procs.Process { id: bx.procs.Id { pid, started: 7 }, name: "x", parent, group: pid, session, front: 0, ended: false }
+}
+
+priv fn pids(family: Vec<bx.procs.Process>) -> Vec<u32> { [p.id.pid for p in family] }
+
+test "the family of a shell is its session and all children of that" {
+    let shell = bx.procs.Id { pid: 10, started: 7 }
+    // 12 lost its parent, 13 has a session of its own, and 14 is a child of that.
+    let procs: Vec<bx.procs.Process> = [process(1, 0, 1), process(14, 13, 13), process(13, 11, 13), process(12, 1, 10), process(11, 10, 10), process(10, 1, 10), process(20, 1, 20)]
+    assert pids(bx.procs.family(procs, shell, [])) == [14, 13, 12, 11, 10]
+    // Everything but 14 ended, which only someone who knew it can tell.
+    let orphan: Vec<bx.procs.Process> = [process(14, 1, 13), process(20, 1, 20)]
+    assert pids(bx.procs.family(orphan, shell, [])).is_empty()
+    assert pids(bx.procs.family(orphan, shell, [bx.procs.Id { pid: 14, started: 7 }])) == [14]
+    // Another shell got the number.
+    let later = bx.procs.Process { id: bx.procs.Id { pid: 10, started: 9 }, ..process(10, 1, 10) }
+    assert pids(bx.procs.family([later, process(11, 10, 10)], shell, [])).is_empty()
+}
+
+test "a process with a strange name is read, and broken text is not" {
+    let rest = "S 1 42 42 34816 77 4194304 1 0 0 0 0 0 0 0 20 0 1 0 5555 8192 1"
+    let .Some(p) = bx.procs.parse_stat("42 (a) S (b) $rest") else { assert false; return }
+    assert p.name == "a) S (b" && p.front == 77 && p.id == bx.procs.Id { pid: 42, started: 5555 } && !p.ended
+    let .Some(z) = bx.procs.parse_stat("42 (a) ${rest.replace("S 1", "Z 1").replace(" 77 ", " -1 ")}") else { assert false; return }
+    assert z.ended && z.front == 0
+    for bad in ["", "42", ")(", "42 (a)", "42 (a) S 1 2", "x (a) $rest"] { assert bx.procs.parse_stat(bad) is .None }
+}
+
+test "this process is found in /proc" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let pid = std.sys.Process.pid()
+        let .Some(me) = bx.procs.find(pid) else { assert false; return }
+        assert me.id.pid == pid && bx.procs.is_running(me.id) && !bx.procs.is_running(bx.procs.Id { pid, started: 1 })
+        assert !bx.procs.args(pid).is_empty() && bx.procs.folder(pid) is .Some(_)
+        assert bx.procs.all().contains(me) || bx.procs.family(bx.procs.all(), me.id, []).len() > 0
+        assert bx.procs.find(std.u32.MAX) is .None && bx.procs.foreground(std.u32.MAX) is .None
+    }
+}

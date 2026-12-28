@@ -1,0 +1,198 @@
+/// Draws the selected theme: its picture, what can be done with it, what goes with it, and its colors.
+namespace bx.store_ui
+
+priv const PICTURE: f32 = 196.0
+priv const LEFT: f32 = 16.0
+priv const RIGHT: f32 = 20.0
+priv const TAG_GAP: f32 = 6.0
+priv const CHIP: f32 = 30.0
+priv const CHIP_DOT: f32 = 14.0
+
+/// What the buttons of a theme are.
+struct Offer {
+    label: str
+    /// What the main button does. Without anything, it only says how things are.
+    press: Option<Event> = .None
+    suggested: bool = false
+    install_only: bool = false
+    removable: bool = false
+    hint: str
+}
+
+fn Store.offer(s: Store, item: bx.store.Item) -> Offer {
+    let slug = item.theme.id.clone()
+    let state = s.stock.state(slug)
+    if s.stock.job(slug) is .Some(j) && s.stock.is_busy(slug) {
+        return Offer { label: if state.is_outdated() { "Updating…" } else { "Installing…" }, suggested: true, hint: if j.stage == .Waiting { "Waiting for the other themes…" } else { "Downloading and checking the theme…" } }
+    }
+    match state {
+        .Missing => {
+            let size = bx.store.size_text(item.size)
+            Offer { label: if size.is_empty() { "Install and Apply" } else { "Install and Apply ($size)" }, press: .Some(.Install { slug, apply: true }), suggested: true, install_only: true, hint: "Applies immediately across all open windows." }
+        }
+        .Installed { local, edited, .. } => {
+            let used = s.stock.is_used(slug)
+            Offer {
+                label: if used { "Active Theme" } else { "Apply Theme" }, press: if used { .None } else { .Some(.Want(.Apply(local.clone()))) }, suggested: !used, removable: true
+                hint: if edited { "Up to date · Contains local edits in THEME.toml" } else if used { "Currently active app theme." } else { "Installed and ready to apply." }
+            }
+        }
+        .Outdated { version, edited, .. } => {
+            let (from, to) = (number(version), number(item.theme.version.clone() ?? ""))
+            Offer {
+                label: if from == to { "Update" } else { "Update (v$from → v$to)" }, press: .Some(.Install { slug, apply: false }), suggested: true, removable: true
+                hint: if edited { "${state.changes()} · Local edits detected" } else { state.changes() }
+            }
+        }
+    }
+}
+
+/// `width` is that of the card.
+fn Store.detail(s: Store, k: bx.kit.Kit, width: f32, mut v: ui.View<Event>) {
+    let .Some(item) = s.stock.item(s.selected) else { return }
+    let t = k.tokens
+    let room = width - LEFT - RIGHT
+    // The theme stays on show when nothing matches the filters, but can't be used then.
+    let hidden = s.found().is_empty()
+    let look = v.style(ui.Style { opacity: if hidden { 0.5 } else { 1.0 } })
+    // Each theme starts at the top.
+    k.scroll(mut v, "${item.theme.id}-${s.visit}", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets { left: LEFT, top: 14.0, right: RIGHT, bottom: 14.0 }, style: look }) { mut v =>
+        k.miniature(mut v, "picture", item.theme, PICTURE, true)
+        identity(k, item.theme, mut v)
+        s.actions(k, item, hidden, mut v)
+        if !item.theme.description.is_empty() { k.text(mut v, "about", item.theme.description, bx.theme.BODY, t.popover_text) }
+        s.partner_bar(k, item, hidden, mut v)
+        s.palette_bar(k, item, hidden, mut v)
+        tags(k, item.theme.tags, room, mut v)
+        k.text(mut v, "colors-title", "Color Tokens (click to copy hex)", bx.theme.HEADING, t.popover_text)
+        chips(k, item.theme.colors, room, mut v)
+    }
+}
+
+priv fn identity(k: bx.kit.Kit, theme: bx.theme.Theme, mut v: ui.View<Event>) {
+    let t = k.tokens
+    let facts: Vec<str> = []
+    if !theme.author.is_empty() { facts.push("by ${theme.author}") }
+    if theme.version is .Some(n) { facts.push("v${number(n)}") }
+    if theme.license is .Some(l) { facts.push(l.clone()) }
+    v.row("identity", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+            v.row("title", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                k.text(mut v, "name", theme.name, bx.theme.TITLE_3, t.popover_text)
+                pill(k, mut v, "mode", if theme.dark { "Dark" } else { "Light" }, t.secondary, t.secondary_text, t.control_border)
+            }
+            k.text(mut v, "facts", std.text.join(facts, "  ·  "), bx.theme.CAPTION, t.popover_text.alpha(QUIET))
+        }
+        v.row("dots", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+            let c = [theme.colors.window, theme.colors.accent, theme.colors.secondary, theme.colors.highlight]
+            for i in 0..c.len() { v.row_ix(i, ui.Box { w: .Hug }) { mut v => k.plain_dot(mut v, c[i].color(), 16.0) } }
+        }
+    }
+}
+
+/// How a line with buttons looks.
+priv fn bar(k: bx.kit.Kit) -> ui.Style {
+    let t = k.tokens
+    ui.Style { radius: 8.0, bg: .Some(bx.kit.paint(t.panel(t.window, t.window))), border: .Some(bx.kit.paint(t.panel_border)), border_w: t.thin_border, clip_children: true }
+}
+
+priv fn Store.actions(s: Store, k: bx.kit.Kit, item: bx.store.Item, hidden: bool, mut v: ui.View<Event>) {
+    let o = s.offer(item)
+    let slug = item.theme.id
+    v.row("actions", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 8.0), style: v.style(bar(k)) }) { mut v =>
+        k.button(mut v, "main", bx.kit.Button { label: o.label.clone(), size: .Call, tone: if o.suggested { .Suggested } else { .Plain }, disabled: hidden || o.press is .None }, o.press.clone() ?? .Select(slug.clone()))
+        if o.install_only { k.button(mut v, "install", bx.kit.Button { label: "Install Only", disabled: hidden }, .Install { slug: slug.clone(), apply: false }) }
+        if o.removable { k.button(mut v, "remove", bx.kit.Button { label: "Remove", tone: .Destructive, disabled: hidden }, .AskRemove(slug.clone())) }
+        v.col("words", ui.Box {}) { mut v => k.text(mut v, "hint", o.hint, bx.theme.CAPTION, k.tokens.popover_text.alpha(QUIET)) }
+        s.web_button(k, slug, mut v)
+    }
+}
+
+/// Opens the page of a theme.
+fn Store.web_button(s: Store, k: bx.kit.Kit, slug: str, mut v: ui.View<Event>) {
+    k.row_action(mut v, "web", .ExternalLink, "Open this theme in your browser", false, .Want(.OpenAddress("${s.web}#$slug")))
+}
+
+/// Something that goes with the theme, and what to do with it.
+priv fn companion(k: bx.kit.Kit, mut v: ui.View<Event>, key: str, text: str, label: str, press: Option<Event>) {
+    let t = k.tokens
+    v.stack(key, ui.Box { style: v.style(bar(k)) }) { mut v =>
+        v.row("line", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets { left: 14.0, top: 8.0, right: 11.0, bottom: 8.0 } }) { mut v =>
+            v.col("words", ui.Box {}) { mut v => k.text(mut v, "text", text, bx.theme.BODY, t.popover_text) }
+            k.button(mut v, "button", bx.kit.Button { label: label.clone(), disabled: press is .None }, press.clone() ?? .Leave)
+        }
+        v.rect("mark", ui.Box { style: v.style(ui.Style { bg: .Some(bx.kit.paint(t.secondary)) }), w: .Fixed(3.0), h: .Fill })
+    }
+}
+
+/// The same theme in the other mode, which Follow System can switch to.
+priv fn Store.partner_bar(s: Store, k: bx.kit.Kit, item: bx.store.Item, hidden: bool, mut v: ui.View<Event>) {
+    let .Some(other) = s.stock.partner(item) else { return }
+    let (slug, partner) = (item.theme.id.clone(), other.theme.id.clone())
+    let (label, press): (str, Option<Event>) = if s.stock.is_used(slug) && s.stock.is_used(partner) { ("Following System", .None) }
+        else if s.stock.state(slug).local() is .Some(local) && s.stock.state(partner).is_installed() { ("Follow System", .Some(.Want(.Follow(local.clone())))) }
+        else { ("Show Theme", .Some(.Reveal(partner.clone()))) }
+    companion(k, mut v, "partner", "${if other.theme.dark { "Dark" } else { "Light" }} Version: ${other.theme.name}", label, if hidden { .None } else { press })
+}
+
+/// The palette of the terminal that goes with the theme.
+priv fn Store.palette_bar(s: Store, k: bx.kit.Kit, item: bx.store.Item, hidden: bool, mut v: ui.View<Event>) {
+    let .Some(wanted) = item.theme.palette.clone() else { return }
+    let name = wanted.clone()
+    let label = "Palette Not Found"
+    let press: Option<Event> = .None
+    if bx.palettes.find(wanted) is .Some(p) {
+        name = p.name.clone()
+        let is_used = std.text.eq_ignore_ascii_case(s.stock.palette, name)
+        label = if is_used { "Palette Active" } else { "Apply Terminal Palette" }
+        if !is_used && !hidden { press = .Some(.Want(.Palette(name.clone()))) }
+    }
+    companion(k, mut v, "palette", "Recommended Terminal Palette: $name", label, press)
+}
+
+priv fn tags(k: bx.kit.Kit, tags: [str], room: f32, mut v: ui.View<Event>) {
+    if tags.is_empty() { return }
+    let t = k.tokens
+    let widths = [v.measure_text("#$tag", k.font(SMALL)) + 20.0 for tag in tags]
+    let lines = bx.kit.lines_of(widths, TAG_GAP, room)
+    v.col("tags", ui.Box { gap: TAG_GAP }) { mut v =>
+        for n in 0..lines.len() { v.row_ix(n, ui.Box { gap: TAG_GAP }) { mut v => for i in lines[n] { pill(k, mut v, "tag$i", "#${tags[i]}", t.secondary, t.secondary_text, t.control_border) } } }
+    }
+}
+
+/// The colors that say the most about a theme, by their names in `THEME.toml`.
+fn tokens_of(c: bx.theme.Colors) -> [(str, bx.theme.Rgb); 14] {
+    [
+        ("window_bg", c.window), ("window_fg", c.window_text), ("headerbar_bg", c.header), ("sidebar_bg", c.sidebar), ("card_bg", c.card), ("popover_bg", c.popover), ("accent", c.accent)
+        ("accent_fg", c.accent_text), ("secondary", c.secondary), ("secondary_fg", c.secondary_text), ("highlight", c.highlight), ("highlight_fg", c.highlight_text), ("ink_border", c.ink), ("shadow", c.shadow)
+    ]
+}
+
+/// The colors of a theme. Each is copied with a click.
+priv fn chips(k: bx.kit.Kit, c: bx.theme.Colors, room: f32, mut v: ui.View<Event>) {
+    let t = k.tokens
+    let all = tokens_of(c)
+    let mono = k.mono(bx.theme.CAPTION)
+    let widths = [v.measure_text(name, k.font(bx.theme.CAPTION)) + v.measure_text(color.hex(), mono) + CHIP_DOT + 34.0 for (name, color) in all]
+    let lines = bx.kit.lines_of(widths, TAG_GAP, room)
+    let fill = t.panel(t.window, t.window)
+    v.col("chips", ui.Box { gap: TAG_GAP }) { mut v =>
+        for n in 0..lines.len() { v.row_ix(n, ui.Box { gap: TAG_GAP }) { mut v =>
+            for i in lines[n] {
+                let (name, color) = (all[i].0.clone(), all[i].1)
+                let hex = color.hex()
+                let look = ui.Style {
+                    radius: 9.0, bg: .Some(bx.kit.paint(fill)), hover_bg: .Some(bx.kit.paint(t.hover_on(fill, t.window_text))), border: .Some(bx.kit.paint(t.control_border)), border_w: t.thin_border
+                    focus_ring_only: true, focus_for: v.scope_id().child(name)
+                }
+                v.row(name, ui.Box { w: .Hug, h: .Fixed(CHIP), gap: 6.0, align: .Center, pad: ui.Insets.xy(9.0, 0.0), style: v.style(bx.kit.shaded(look, t.lift(1.5, 2.0), t.press_shift)) }) { mut v =>
+                    k.plain_dot(mut v, color.color(), CHIP_DOT)
+                    k.text(mut v, "name", name, bx.theme.CAPTION, t.window_text)
+                    v.text("hex", hex, v.style(ui.Style { color: .Some(bx.kit.paint(t.window_text.alpha(0.6))), font: mono }))
+                }
+                v.on_click(.Want(.Copy { text: hex.clone(), note: "Copied $hex ($name)" }))
+                v.describe_click_label("Copy $name ($hex)")
+            }
+        } }
+    }
+}

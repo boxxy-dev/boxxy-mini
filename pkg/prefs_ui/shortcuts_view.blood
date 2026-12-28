@@ -1,0 +1,212 @@
+/// Draws the shortcuts: the keys of each action, and the recorder.
+namespace bx.prefs_ui
+
+const CONFLICT: bx.icons.Want = bx.icons.Want { icon: .Vibe, size: 12.0 }
+priv const KEYS: bx.theme.Text = bx.theme.Text { size: bx.theme.BASE_SIZE * 0.82, weight: 600 }
+priv const LARGE_KEYS: bx.theme.Text = bx.theme.Text { size: bx.theme.BASE_SIZE * 1.05, weight: 600 }
+priv const SMART: bx.theme.Text = bx.theme.Text { size: bx.theme.BASE_SIZE * 0.70, weight: 700 }
+priv const UNBOUND: bx.theme.Text = bx.theme.Text { size: bx.theme.BASE_SIZE * 0.78, weight: 400 }
+
+/// What is above the list: its own search, and what is wrong with the file.
+fn Prefs.shortcuts_top(p: Prefs, k: bx.kit.Kit, mut v: ui.View<Event>) {
+    let problems = [(if w.key.is_empty() { w.message.clone() } else { "${w.key}: ${w.message}" }) for w in p.keymap.warnings]
+    if p.is_searching() && problems.is_empty() { return }
+    v.col("top", ui.Box { gap: 12.0 }) { mut v =>
+        if !p.is_searching() { k.search_field(mut v, "filter", bx.kit.SearchField { hint: "Search shortcuts by name or keys", below: k.tokens.window }, p.filter, .ClearFilter, |move e| .Filter(move e)) }
+        if !problems.is_empty() { k.notice(mut v, "problems", "Problem in keybindings.toml — ${std.text.join(problems, " · ")}") { _v => } }
+    }
+}
+
+priv fn keys_text(k: bx.kit.Kit, mut v: ui.View<Event>, c: bx.keys.Chord, t: bx.theme.Text, ink: bx.theme.Color) {
+    let caps = c.keycaps()
+    v.row("keys", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        for i in 0..caps.len() {
+            if i > 0 { k.text(mut v, "plus$i", "+", t, ink.alpha(0.48)) }
+            k.text(mut v, "key$i", caps[i], t, ink)
+        }
+    }
+}
+
+priv fn pill(k: bx.kit.Kit) -> ui.Style {
+    let t = k.tokens
+    ui.Style { radius: 6.0, bg: .Some(bx.kit.paint(t.window)), border: .Some(bx.kit.paint(t.ink.alpha(0.72))), border_w: t.thin_border }
+}
+
+priv fn pill_box(style: ui.StyleId) -> ui.Box { ui.Box { w: .Hug, gap: 4.0, align: .Center, pad: ui.Insets.xy(9.0, 3.0), style } }
+
+priv fn capsule(k: bx.kit.Kit, mut v: ui.View<Event>, key: str, label: str, t: bx.theme.Text, x: f32, y: f32) {
+    let look = ui.Style { corners: .Capsule, bg: .Some(bx.kit.paint(k.tokens.secondary_faint)) }
+    v.row(key, ui.Box { w: .Hug, pad: ui.Insets.xy(x, y), style: v.style(look) }) { mut v => k.text(mut v, "text", label, t, k.tokens.secondary_readable) }
+}
+
+/// Keys that another action gets first.
+priv fn lost_keys(k: bx.kit.Kit, mut v: ui.View<Event>, c: bx.keys.Chord) {
+    let t = k.tokens
+    let look = ui.Style { bg: .Some(bx.kit.paint(t.highlight_faint)), border: .Some(bx.kit.paint(t.highlight.alpha(0.6))), border_w: 1.5, ..pill(k) }
+    v.row("lost", pill_box(v.style(look))) { mut v =>
+        k.icon(mut v, "icon", CONFLICT, t.highlight_readable)
+        v.stack("name", ui.Box { w: .Hug }) { mut v =>
+            let name = plain_name(c)
+            k.text(mut v, "text", name, KEYS, t.highlight_readable)
+            let w = v.measure_text(name, k.font(KEYS))
+            v.col("through", ui.Box { justify: .Center, ..ui.Box.fixed(w, k.line_of(KEYS)) }) { mut v =>
+                v.rect("line", ui.Box { style: v.style(ui.Style { bg: .Some(bx.kit.paint(t.highlight_readable)) }), ..ui.Box.fixed(w, 1.5) })
+            }
+        }
+    }
+}
+
+/// An action with its keys, and whether they are the user's own or in the way of others. Opens the
+/// recorder.
+fn Prefs.shortcut_view(p: Prefs, k: bx.kit.Kit, a: bx.keys.Action, title: str, mut v: ui.View<Event>) {
+    let t = k.tokens
+    let statuses = p.keymap.statuses(a)
+    let own = p.keymap.is_customized(a)
+    k.row_button(mut v, title, "", .Record(.Some(a))) { mut v =>
+        if !p.keymap.costs(a).is_empty() {
+            let look = ui.Style { corners: .Capsule, bg: .Some(bx.kit.paint(t.highlight)), border: .Some(bx.kit.paint(t.control_border)), border_w: t.thin_border }
+            v.row("costs", ui.Box { w: .Hug, pad: ui.Insets.xy(6.0, 4.0), style: v.style(look) }) { mut v => k.icon(mut v, "icon", CONFLICT, t.highlight_text) }
+        }
+        if own { capsule(k, mut v, "own", "Custom", bx.theme.CAPTION_HEADING, 8.0, 2.0) }
+        for i in 0..statuses.len() {
+            let s = statuses[i]
+            v.row_ix(i, ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                if s.loser_to is .Some(_) { lost_keys(k, mut v, s.chord) } else { v.row("pill", pill_box(v.style(pill(k)))) { mut v => keys_text(k, mut v, s.chord, KEYS, t.card_text) } }
+                if s.chord.performable { capsule(k, mut v, "smart", "smart", SMART, 7.0, 1.0) }
+            }
+        }
+        if statuses.is_empty() {
+            let look = ui.Style { radius: 6.0, bg: .Some(bx.kit.paint(t.card_text.alpha(0.05))) }
+            v.row("none", pill_box(v.style(look))) { mut v => k.text(mut v, "text", "Unbound", UNBOUND, t.card_text.alpha(0.52)) }
+        }
+        if own { k.row_action(mut v, "reset", .ViewRefresh, "Reset $title", false, .ResetKeys(a)) }
+    }
+}
+
+/// What takes the next keys, what they get in the way of, and the present shortcuts.
+fn Prefs.recorder_view(p: Prefs, k: bx.kit.Kit, r: Recorder, room: f32, mut v: ui.View<Event>) {
+    let t = k.tokens
+    let dim = t.window_text.alpha(0.60)
+    let spec = p.spec(r.action)
+    let back = v.scope_id().child("press").child("capture")
+    // The dialog would close, when a button has the keyboard.
+    v.key(.Escape, ui.Mods {}, .Record(.None))
+    v.col("head", ui.Box { gap: 3.0 }) { mut v =>
+        k.text(mut v, "title", spec.title, bx.theme.TITLE_3, t.window_text, .Center)
+        k.text(mut v, "default", "Default: ${default_names(spec)}", bx.theme.CAPTION, dim, .Center)
+    }
+    v.col("press", ui.Box { gap: 8.0 }) { mut v =>
+        p.capture_view(k, r, mut v)
+        k.text(mut v, "hint", if r.pending is .Some(_) { "Enter to save · Backspace to clear · Esc to cancel" } else { "Esc to cancel · Backspace to disable" }, bx.theme.CAPTION, dim, .Center)
+    }
+    p.present_view(k, r, room, back, mut v)
+    if r.pending is .Some(_) && spec.conditional {
+        k.list(mut v, "smart", 1, t.window) { mut v, _i =>
+            k.row(mut v, "Smart Shortcut", "Pass the keys to the terminal when there is nothing to do") { mut v => k.toggle(mut v, "switch", "Smart Shortcut", r.smart, false, .Recorder { what: .ToggleSmart, back }) }
+        }
+    }
+    if r.refused is .Some(c) { k.notice(mut v, "refused", c.refusal() ?? "") { _v => } } else if r.pending is .Some(_) {
+        let all = p.warnings(r)
+        for i in 0..all.len() { v.col_ix(i, ui.Box {}) { mut v => k.notice(mut v, "warning", all[i]) { _v => } } }
+    } else { p.present_conflicts(k, r.action, back, mut v) }
+    p.recorder_buttons(k, r, back, mut v)
+}
+
+priv fn Prefs.capture_view(p: Prefs, k: bx.kit.Kit, r: Recorder, mut v: ui.View<Event>) {
+    let t = k.tokens
+    let dim = t.window_text.alpha(0.60)
+    let some = r.pending is .Some(_)
+    let look = ui.Style { radius: 10.0, bg: .Some(bx.kit.paint(t.accent.alpha(if some { 0.10 } else { 0.06 }))), border: .Some(bx.kit.paint(t.accent.alpha(if some { 1.0 } else { 0.70 }))), border_w: 1.5 }
+    v.col("capture", ui.Box { min_h: 96.0, gap: 8.0, align: .Center, justify: .Center, pad: ui.Insets.xy(16.0, 20.0), style: v.style(look) }) { mut v =>
+        if r.pending is .Some(c) {
+            let strong = ui.Style { radius: 8.0, bg: .Some(bx.kit.paint(t.accent.alpha(0.16))), border: .Some(bx.kit.paint(t.accent)), border_w: 1.5 }
+            v.row("pill", ui.Box { w: .Hug, align: .Center, pad: ui.Insets.xy(14.0, 6.0), style: v.style(strong) }) { mut v => keys_text(k, mut v, c, LARGE_KEYS, t.window_text) }
+            k.text(mut v, "more", "Press another combination to change", bx.theme.CAPTION, dim)
+        } else { k.text(mut v, "none", "Press a key combination…", bx.theme.BODY, dim) }
+    }
+    v.on_input_masked(ui.InputMask.of(.Key).with(.KeyUp).with(.Text), |move e| match e.kind {
+        // Tab goes on to the buttons.
+        .Key { key: .Tab, .. } => if e.mods.cmd || e.mods.opt || e.mods.ctrl { .Send(.Press { key: .Tab, mods: e.mods }) } else { .Pass }
+        .Key { key, repeat } => if repeat { .Take } else { .Send(.Press { key, mods: e.mods }) }
+        .KeyUp { .. } => .Take
+        .Text { .. } => .Send(.Typed)
+        _ => .Pass
+    })
+    v.describe_click_label(if r.pending is .Some(c) { "${plain_name(c)}. Press another combination to change" } else { "Press a key combination" })
+}
+
+/// The present shortcuts, each with a button to remove it.
+priv fn Prefs.present_view(p: Prefs, k: bx.kit.Kit, r: Recorder, room: f32, back: ui.Id, mut v: ui.View<Event>) {
+    let t = k.tokens
+    let chords = p.keymap.chords_for(r.action)
+    if chords.is_empty() { return }
+    let font = k.font(KEYS)
+    let widths: Vec<f32> = [v.measure_text("Current", k.font(bx.theme.CAPTION))]
+    for c in chords {
+        let w: f32 = 9.0 + 4.0 + 20.0 + 4.0
+        let caps = c.keycaps()
+        for i in 0..caps.len() { w += v.measure_text(caps[i], font) + if i > 0 { v.measure_text("+", font) + 8.0 } else { 0.0 } }
+        if c.performable { w += v.measure_text("smart", k.font(SMART)) + 18.0 }
+        widths.push(w)
+    }
+    let lines = bx.kit.lines_of(widths, 8.0, room)
+    v.col("present", ui.Box { gap: 8.0 }) { mut v =>
+        for n in 0..lines.len() {
+            v.row_at("line", n, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                for i in lines[n] {
+                    if i == 0 { k.text(mut v, "title", "Current", bx.theme.CAPTION, t.window_text.alpha(0.60)) } else {
+                        let c = chords[i - 1]
+                        v.row_ix(i, ui.Box { w: .Hug, gap: 4.0, align: .Center, pad: ui.Insets { left: 9.0, top: 3.0, right: 4.0, bottom: 3.0 }, style: v.style(pill(k)) }) { mut v =>
+                            keys_text(k, mut v, c, KEYS, t.card_text)
+                            if c.performable { capsule(k, mut v, "smart", "smart", SMART, 7.0, 1.0) }
+                            let round = ui.Style { radius: 6.0, hover_bg: .Some(bx.kit.paint(t.hover)), focus_ring_only: true, focus_for: v.scope_id().child("remove") }
+                            v.row("remove", ui.Box { align: .Center, justify: .Center, style: v.style(round), ..ui.Box.fixed(20.0, 20.0) }) { mut v => k.icon(mut v, "icon", bx.icons.Want { icon: .CrossSmall, size: 14.0 }, t.card_text.alpha(0.82)) }
+                            v.on_click(.Recorder { what: .Remove(c), back })
+                            v.describe_click_label("Remove ${plain_name(c)}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What the present shortcuts get in the way of, and what gets their keys first.
+priv fn Prefs.present_conflicts(p: Prefs, k: bx.kit.Kit, a: bx.keys.Action, back: ui.Id, mut v: ui.View<Event>) {
+    let statuses = p.keymap.statuses(a)
+    for i in 0..statuses.len() {
+        let .Some(winner) = statuses[i].loser_to else { continue }
+        let other = p.spec(winner).title
+        k.notice(mut v, "lost$i", "${plain_name(statuses[i].chord)} runs $other instead, which comes first.") { mut v => go_to(k, mut v, other, winner) }
+    }
+    let costs = p.keymap.costs(a)
+    for i in 0..costs.len() {
+        match costs[i] {
+            .Action { chord, action, has_other } => {
+                let other = p.spec(action).title
+                k.notice(mut v, "cost$i", "${plain_name(chord)} comes before $other.${if has_other { " Its other shortcut still works." } else { "" }}") { mut v => go_to(k, mut v, other, action) }
+            }
+            .Terminal { chord, what, could_share } => k.notice(mut v, "cost$i", "${plain_name(chord)} overrides $what while the terminal is focused.") { mut v =>
+                if could_share { k.button(mut v, "smart", bx.kit.Button { label: "Make Smart", size: .Compact }, .Recorder { what: .MakeSmart(chord), back }) }
+            }
+        }
+    }
+}
+
+priv fn go_to(k: bx.kit.Kit, mut v: ui.View<Event>, title: str, a: bx.keys.Action) { k.button(mut v, "go", bx.kit.Button { label: "Go to $title", size: .Compact }, .Record(.Some(a))) }
+
+priv fn Prefs.recorder_buttons(p: Prefs, k: bx.kit.Kit, r: Recorder, back: ui.Id, mut v: ui.View<Event>) {
+    let chords = p.keymap.chords_for(r.action)
+    v.row("buttons", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        if !chords.is_empty() { k.button(mut v, "disable", bx.kit.Button { label: "Disable", tone: .Destructive }, .Recorder { what: .Disable, back }) }
+        if p.keymap.is_customized(r.action) { k.button(mut v, "reset", bx.kit.Button { label: "Reset" }, .Recorder { what: .Reset, back }) }
+        v.space()
+        k.button(mut v, "cancel", bx.kit.Button { label: "Cancel" }, .Record(.None))
+        let label = "Save"
+        if r.pending is .Some(c) {
+            if !chords.is_empty() && !chords.any({ o => o.same_keys(c) }) { k.button(mut v, "add", bx.kit.Button { label: "Add", name: "Keep the current shortcut and add this one" }, .Recorder { what: .Add, back }) }
+            if !p.owners(r.action, c).is_empty() { label = "Replace" }
+        }
+        k.button(mut v, "save", bx.kit.Button { label, tone: .Suggested, disabled: r.pending is .None }, .Recorder { what: .Save, back })
+    }
+}

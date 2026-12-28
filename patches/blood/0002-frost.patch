@@ -1,0 +1,774 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Boxxy Mini <boxxy@localhost>
+Date: Sat, 26 Dec 2026 20:06:15 +0200
+Subject: [PATCH] ui.linux: blur behind frosted overlays
+
+---
+ pkg/ui/AGENTS.md               |   2 +-
+ pkg/ui/README.md               |   2 +-
+ pkg/ui/examples/frost.blood    |  90 +++++++++++
+ pkg/ui/linux/shaders.wgsl.inc  | 103 +++++++++++++
+ pkg/ui/linux/shell_linux.c     |   2 +-
+ pkg/ui/linux/wgpu_linux.c      | 262 ++++++++++++++++++++++++++++-----
+ pkg/ui/linux_shell_tests.blood |  89 +++++++++++
+ pkg/ui/window_host_tests.blood |   2 +-
+ 8 files changed, 514 insertions(+), 38 deletions(-)
+ create mode 100644 pkg/ui/examples/frost.blood
+
+diff --git a/pkg/ui/AGENTS.md b/pkg/ui/AGENTS.md
+index b0c7563..2497b1e 100644
+--- a/pkg/ui/AGENTS.md
++++ b/pkg/ui/AGENTS.md
+@@ -123,7 +123,7 @@ Retained UI toolkit layered over `abi`, `color`, `gpu`, `motion`, `ui.authority`
+   on Metal and D3D12; Linux `wgpu` ignores them and does not antialias exposed triangle edges.
+ - **Commands** — `cmds.after(delay, msg)` clamps negative durations to zero; `cmds.focus(key)` works in the same update that reveals an enabled target (dispatch refreshes the draft declaration before running effects), or clears focus when passed `ui.Id.none()`. Consecutive `cmds.send` calls drain depth-first (FIFO within each frame) before `draw`, stopping at any non-`Send` effect so `cmds.focus`/`animate`/`authority` still see the refreshed draft declaration.
+ - **Single-line `TextField`** — `set`, `paste`, and `commit` normalize through `ui.field_single_line` (tabs and line breaks — CR, LF, CRLF as one, U+0085, U+2028, U+2029 — become spaces; other C0, DEL, and C1 controls are dropped). `set` moves the caret to the end and clears undo/redo; a changing `paste` adds a separate undo step and clears redo (pre-edit values exceeding `ui.FIELD_HISTORY_BYTES` clear the entire undo stack instead of being retained), and an empty normalized paste returns `.Handled` without changing selection.
+-- **Two-layer rendering & frost** — frames render in two layers (base and `Style.overlay: true`), each assigning ascending 8-bit draw bands (`0..=ui.engine.MAX_DRAW_BAND`, 255) and advancing the band when a later lower-rank primitive overlaps an earlier higher-rank primitive's clipped bounds, so `quad -> tri -> image -> stroke -> icon -> glyph` holds within each band (or once band 255 saturates). On macOS (`UI_CAP_QUAD_FROST`, bit 18), `ui.engine.QUAD_FROST` blurs the base layer once between the base pass and the overlay render pass, paints the `PIPE_FROST` backdrops before the overlay bands in that same pass, applies only to overlay quads, caps at `MAX_FROSTED` (8) per frame, skips `kind == 1`, opaque `kind == 0` (`fill[3] >= 0.996`), frost alpha not `> 0.004`, and sub-1 pt extents, and uses per-corner `radii`.
++- **Two-layer rendering & frost** — frames render in two layers (base and `Style.overlay: true`), each assigning ascending 8-bit draw bands (`0..=ui.engine.MAX_DRAW_BAND`, 255) and advancing the band when a later lower-rank primitive overlaps an earlier higher-rank primitive's clipped bounds, so `quad -> tri -> image -> stroke -> icon -> glyph` holds within each band (or once band 255 saturates). On macOS and Linux (`UI_CAP_QUAD_FROST`, bit 18), `ui.engine.QUAD_FROST` blurs the base layer once between the base pass and the overlay render pass, paints the `PIPE_FROST` backdrops before the overlay bands in that same pass, applies only to overlay quads, caps at `MAX_FROSTED` (8) per frame, skips `kind == 1`, opaque `kind == 0` (`fill[3] >= 0.996`), frost alpha not `> 0.004`, and sub-1 pt extents, and uses per-corner `radii`. Linux (`linux/wgpu_linux.c`) blurs in overlay order and again when a frosted quad overlaps an earlier one, so a menu also blurs the dialog under it.
+ - **Host events & wheel input** — `Window.post_event` takes raw `i32` `a`/`b` arguments carrying `ui.engine.EV_MOVE`/`EV_DOWN`/`EV_UP` coordinates, `EV_RESIZE` sizes, and `EV_SCROLL` deltas in sixteenths of a point, and native hosts coalesce adjacent queued `EV_MOVE` events with matching `mods`. `ui.engine.HostEvent.input` negates `EV_SCROLL` deltas into `ui.Input.Wheel` (`dx`, `dy`, `phase`, `momentum_phase`, `precise`), while the default wheel handler consumes only `x`, `y`, and `dy`; `Input.Wheel` omits modifiers, so decode `ui.engine.HostEvent.mods` with `ui.engine.mac_mods` (on macOS `EV_SCROLL` also packs wheel-phase and `precise` bits into the upper bits).
+ - **Text overflow, wrapping & measurement** — `lint_layout_frame` passes empty `run_advances` and skips `AuditKind.TextOverflow`; call `ui.audit_frame_panes` with one advance in points per `fb.runs` entry (and `check_all_text_runs: true` to cover left-aligned single-line runs). Text runs taller than `size_pt * 2.2` take the wrapped multiline path unless `Style.text_trim: .Cap` is set on a non-field label; single-line fields keep `RUN_TRIM_CAP` unset and instead clamp and vertically center their encoded `TextRun.rect` below that threshold (scaled by effective vertical presentation scale `zoom_y`); `TextRun.clip` stays on the full inner text rect, while native backends still intersect it with the clamped `TextRun.rect` when `fade_y <= 0.0`. `v.measure_text`/`v.measure_bytes` cache strings up to 4096 bytes and may trigger up to 3 resolve-and-redraw retries (4 passes total), so avoid making stateful-control existence depend on an uncached measurement; snap manual fit offsets with `ui.snap_utf8_cluster`.
+ - **Layout helpers** — `v.hstack` adds `align: .Center` and `v.zstack` sets `h: .Fill` on top of the plain `ui.Box` defaults (`w: .Fill, h: .Hug, align: .Start`). `v.col_rev`/`v.row_rev` open the container inside `begin_memo`, so the container's own `Box` and style are also replayed until `rev` changes. `v.list` ignores `Box.gap`. `v.spring(...)` and `v.editor` (even an absent one) also cancel enclosing memo recording.
+diff --git a/pkg/ui/README.md b/pkg/ui/README.md
+index 93e8f74..a57f739 100644
+--- a/pkg/ui/README.md
++++ b/pkg/ui/README.md
+@@ -272,7 +272,7 @@ test "clicking Add counts up" {
+   built-in controls and text fields act only on the left button, and extra buttons beyond middle
+   are not delivered.
+ - Single-line text fields turn tabs and line breaks into spaces and drop other control characters.
+-- The `frost` style works only on macOS. It needs `overlay: true` and a fill that is not fully opaque, and at most 8 frosted nodes draw per frame.
++- The `frost` style works on macOS and Linux. It needs `overlay: true` and a fill that is not fully opaque, and at most 8 frosted nodes draw per frame.
+ - On Linux there is no screen reader support, no input method under Wayland, and no horizontal scrolling. Triangle edges are not antialiased.
+ 
+ ## Further reading
+diff --git a/pkg/ui/examples/frost.blood b/pkg/ui/examples/frost.blood
+new file mode 100644
+index 0000000..721993b
+--- /dev/null
++++ b/pkg/ui/examples/frost.blood
+@@ -0,0 +1,90 @@
++/// Frosted panels over moving text (`ui.frost_demo.main`): a dialog blurs the text behind it, and
++/// a menu that hangs over its edge blurs the dialog too.
++namespace ui.frost_demo
++
++const LINES: [str; 6] = [
++    "$ blood build bterm.main -o bterm            ok in 4.5 s",
++    "drwxr-xr-x  me  me   4096  Dec 26  19:38  pkg/terminal",
++    "error[E0308]: mismatched types at src/window/tabs.rs:42",
++    "commit 727f218  ui: keep the caret visible while scrolling",
++    "PING 1.1.1.1 56(84) bytes of data. time=11.4 ms ttl=57",
++    "warning: 3 packages can be upgraded. Run +doctor for more",
++]
++const LINE_H: f32 = 22.0
++const TICK_MS: i64 = 16
++
++@derive(Copy, Eq) pub enum Msg { Tick, Pause, Dialog, Menu, Quit }
++@derive(Copy) pub struct State {
++    pub shift: f32 = 0.0
++    pub run: bool = false
++    pub dialog: bool = true
++    pub menu: bool = true
++}
++
++fn glass(alpha: f32, radius: f32) -> ui.Style {
++    ui.Style {
++        overlay: true, frost: 1.0, radius, bg: .Some(ui.Color.srgb(30, 30, 38, alpha))
++        border_w: 1.0, border: .Some(ui.Color.srgb(255, 255, 255, 0.18))
++        shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.35, pad: ui.Insets.all(18.0)
++    }
++}
++
++fn at(x: f32, y: f32) -> ui.Insets { ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }
++
++pub fn draw(s: State, mut v: ui.View<Msg>) {
++    let vp = v.vp()
++    let small = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }
++    let title = v.style(ui.Style { overlay: true, font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD) })
++    let plain = v.style(ui.Style { overlay: true })
++    v.key(ui.KeyIn.Escape, ui.Mods {}, .Quit)
++    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.srgb(12, 12, 16, 1.0)), clip_children: true }) }) { mut v =>
++        let rows = (vp.h / LINE_H).to_u64() + 2
++        let first = (s.shift / LINE_H).to_u64()
++        let gap = LINE_H - (s.shift - first.to_f32() * LINE_H)
++        v.col("text", ui.Box { h: .Fill, pad: ui.Insets { left: 12.0, top: gap, right: 0.0, bottom: 0.0 } }) { mut v => for i in 0..rows {
++            let ix = (first + i) % 6
++            let ink = if ix == 2 { ui.Color.srgb(255, 90, 90, 1.0) } else if ix == 3 { ui.Color.srgb(250, 200, 80, 1.0) } else { ui.Color.srgb(130, 230, 150, 1.0) }
++            let style = v.style(ui.Style { color: .Some(ink), font: ui.Font { face: ui.FACE_MONO, scale: 1.0 } })
++            v.stack_ix(i, ui.Box { h: .Fixed(LINE_H) }) { mut v => v.text("line", LINES[ix], style) }
++        } }
++        if s.dialog {
++            v.stack("dialog_at", ui.Box { h: .Fill, pad: at((vp.w - 380.0) * 0.5, 90.0) }) { mut v => v.col("dialog", ui.Box { w: .Fixed(380.0), h: .Fixed(200.0), gap: 12.0, style: v.style(glass(0.45, 16.0)) }) { mut v =>
++                v.text("title", "Frosted dialog", title)
++                v.text("body", "The text behind this is blurred.", plain)
++                v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
++                    ui.kit.button(mut v, "pause", if s.run { "Pause" } else { "Run" }, small, .Dark, .Pause)
++                    ui.kit.button(mut v, "menu", "Menu", small, .Dark, .Menu)
++                    ui.kit.button(mut v, "close", "Close", small, .Dark, .Dialog)
++                }
++            } }
++        }
++        if s.menu {
++            v.stack("menu_at", ui.Box { h: .Fill, pad: at(vp.w * 0.5 - 60.0, 230.0) }) { mut v => v.col("list", ui.Box { w: .Fixed(320.0), h: .Fixed(150.0), gap: 10.0, style: v.style(glass(0.35, 12.0)) }) { mut v =>
++                v.text("one", "A menu over the dialog", plain)
++                v.text("two", "It blurs the dialog and the text", plain)
++            } }
++        }
++    }
++}
++
++pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
++    match msg {
++        .Tick => if s.run {
++            s.shift += 0.6
++            if s.shift >= LINE_H * 6.0 { s.shift -= LINE_H * 6.0 }
++            cmds.after(std.time.millis(TICK_MS), .Tick)
++        }
++        .Pause => {
++            s.run = !s.run
++            if s.run { cmds.after(std.time.millis(TICK_MS), .Tick) }
++        }
++        .Dialog => { s.dialog = false; s.menu = false }
++        .Menu => s.menu = !s.menu
++        .Quit => cmds.quit()
++    }
++    move cmds
++}
++
++pub fn main() -> u8 {
++    provide { ui.WindowHost } { ui.run("Frost", 640.0, 440.0, State {}, draw, on) }
++}
+diff --git a/pkg/ui/linux/shaders.wgsl.inc b/pkg/ui/linux/shaders.wgsl.inc
+index e3183d5..042f0ab 100644
+--- a/pkg/ui/linux/shaders.wgsl.inc
++++ b/pkg/ui/linux/shaders.wgsl.inc
+@@ -813,6 +813,109 @@ fn image_fs(in: ImageVOut) -> @location(0) vec4<f32> {
+     return out_col;
+ }
+ 
++// Frosted backdrop, the port of mac/shaders.metal.inc: what is drawn so far, shrunk to half-point
++// resolution, then six passes of a 9-tap separable Gaussian. The instance index names the pass.
++struct ScreenVOut {
++    @builtin(position) pos: vec4<f32>,
++    @location(0) uv: vec2<f32>,
++    @location(1) @interpolate(flat) pass_ix: u32,
++}
++
++@vertex
++fn screen_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> ScreenVOut {
++    let p = vec2<f32>(f32((vid << 1u) & 2u), f32(vid & 2u));
++    var out: ScreenVOut;
++    out.pos = vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
++    out.uv = vec2<f32>(p.x, 1.0 - p.y);
++    out.pass_ix = iid;
++    return out;
++}
++
++@fragment
++fn copy_fs(in: ScreenVOut) -> @location(0) vec4<f32> {
++    return textureLoad(image_tex, vec2<i32>(in.pos.xy), 0);
++}
++
++// Averages every source pixel under a target texel, so thin text does not flicker as it moves.
++@fragment
++fn shrink_fs(in: ScreenVOut) -> @location(0) vec4<f32> {
++    let texel = fwidth(in.uv);
++    var acc = vec4<f32>(0.0);
++    for (var y = 0u; y < 4u; y++) {
++        for (var x = 0u; x < 4u; x++) {
++            let o = (vec2<f32>(f32(x), f32(y)) - 1.5) * 0.25;
++            acc += textureSampleLevel(image_tex, image_samp, in.uv + o * texel, 0.0);
++        }
++    }
++    return acc / 16.0;
++}
++
++@fragment
++fn blur_fs(in: ScreenVOut) -> @location(0) vec4<f32> {
++    var weights = array<f32, 5>(0.2270270270, 0.1945945946, 0.1216216216, 0.0540540541, 0.0162162162);
++    var spacing = array<f32, 3>(1.5, 3.2, 6.0);
++    let axis = select(vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0), (in.pass_ix & 1u) == 1u);
++    let texel = axis * spacing[min(in.pass_ix / 2u, 2u)] / vec2<f32>(textureDimensions(image_tex));
++    var acc = textureSampleLevel(image_tex, image_samp, in.uv, 0.0) * weights[0];
++    for (var i = 1u; i < 5u; i++) {
++        let o = texel * f32(i);
++        acc += (textureSampleLevel(image_tex, image_samp, in.uv + o, 0.0)
++              + textureSampleLevel(image_tex, image_samp, in.uv - o, 0.0)) * weights[i];
++    }
++    return acc;
++}
++
++// How much of the backdrop the frosted quad replaces here, and its signed edge distance.
++fn frost_coverage(q: QuadInst, pt: vec2<f32>) -> vec2<f32> {
++    let aa = 0.5 / max(u.scale, 1.0);
++    var clip_cov = 1.0;
++    if ((q.flags & 32u) != 0u) {
++        let cslot = q.flags >> 16u;
++        if (cslot >= arrayLength(&clips)) { return vec2<f32>(0.0); }
++        clip_cov = clip_coverage(clips[cslot], pt, aa);
++    } else if (clipped(q.clip, pt)) {
++        return vec2<f32>(0.0);
++    }
++    let half_sz = q.rect.zw * 0.5;
++    let p = pt - (q.rect.xy + half_sz);
++    let r4 = f16x4(q.radii);
++    let d = sdf_rrect(p, half_sz, quad_corner_radius(p, r4), (q.flags & 1u) != 0u);
++    var cov = clamp(0.5 - d / (2.0 * aa), 0.0, 1.0);
++    if (max(max(r4.x, r4.y), max(r4.z, r4.w)) <= 0.01) {
++        cov = select(0.0, 1.0, abs(p.x) <= half_sz.x && abs(p.y) <= half_sz.y);
++    }
++    return vec2<f32>(cov * clip_cov * clamp(f16x4(q.border).w, 0.0, 1.0), d);
++}
++
++// The Mac blends color and alpha by separate factors in one draw. Here frost_cut_fs first removes
++// the sharp backdrop and frost_fs adds the blurred one, so a see-through window stays see-through.
++@fragment
++fn frost_cut_fs(in: QuadVOut) -> @location(0) vec4<f32> {
++    let k = frost_coverage(quads[in.iid], in.pt).x;
++    if (k <= 0.0005) { discard; }
++    return vec4<f32>(0.0, 0.0, 0.0, k);
++}
++
++// Bent toward the centre near the rim as a thick pane refracts, a little less colorful, lifted
++// toward the top, with a thin light along the rim.
++@fragment
++fn frost_fs(in: QuadVOut) -> @location(0) vec4<f32> {
++    let q = quads[in.iid];
++    let cov = frost_coverage(q, in.pt);
++    if (cov.x <= 0.0005) { discard; }
++    let half_sz = q.rect.zw * 0.5;
++    let across = (in.pt - (q.rect.xy + half_sz)) / max(half_sz, vec2<f32>(1.0));
++    let edge = exp(-max(-cov.y, 0.0) / 5.0);
++    let bent = in.pt - across * (edge * 3.0);
++    let b = textureSampleLevel(image_tex, image_samp, bent / max(u.viewport_pt, vec2<f32>(1.0)), 0.0);
++    let lum = dot(b.rgb, vec3<f32>(0.2126390, 0.7151687, 0.0721923));
++    let top_t = clamp(1.0 - (in.pt.y - q.rect.y) / max(q.rect.w, 1.0), 0.0, 1.0);
++    let lift = (0.008 + 0.012 * top_t * top_t) * b.a;
++    let spec = edge * edge * (0.25 + 0.75 * clamp(-across.y, 0.0, 1.0)) * 0.06;
++    let col = vec4<f32>(mix(b.rgb, vec3<f32>(lum), 0.28) + vec3<f32>(lift + spec), b.a) * cov.x;
++    return vec4<f32>(ign_dither_srgb(in.pos.xy, col), col.a);
++}
++
+ // Premultiplied linear corner colors. Fixed-function rasterization owns shared
+ // edges; a diagonal never double blends when a gradient spans two triangles.
+ @group(0) @binding(8) var<storage, read> triangles: array<TriInst>;
+diff --git a/pkg/ui/linux/shell_linux.c b/pkg/ui/linux/shell_linux.c
+index 23c677a..067fc6c 100644
+--- a/pkg/ui/linux/shell_linux.c
++++ b/pkg/ui/linux/shell_linux.c
+@@ -2201,7 +2201,7 @@ uint64_t blood_ui_capabilities(void) {
+     return 0uLL;
+ #endif
+ #if UI_LINUX_HAS_WGPU
+-    uint64_t caps = UI_CAP_UI_SCALE;
++    uint64_t caps = UI_CAP_UI_SCALE | UI_CAP_QUAD_FROST;
+     // Before open, only an X11-only session guarantees positioning. Window.open
+     // also probes the selected backend in case Wayland falls back to X11.
+     const char *wl = getenv("WAYLAND_DISPLAY");
+diff --git a/pkg/ui/linux/wgpu_linux.c b/pkg/ui/linux/wgpu_linux.c
+index e131f42..f138fb9 100644
+--- a/pkg/ui/linux/wgpu_linux.c
++++ b/pkg/ui/linux/wgpu_linux.c
+@@ -87,7 +87,32 @@ static void on_device_lost(WGPUDevice const *d, WGPUDeviceLostReason reason, WGP
+     if (dl) atomic_store_explicit(&dl->lost, true, memory_order_release);
+ }
+ 
++// At most this many overlay quads flagged QUAD_FROST get a frosted backdrop in one frame, as on the Mac.
++#define MAX_FROSTED        8u
++#define QUAD_FROST         16u
++// Frames without frost before its textures are freed.
++#define FROST_IDLE_FRAMES  240u
++// Texels a blur reaches from a point: 4 taps at 1.5, 3.2 and 6.0 texels, and the bend at the rim.
++#define FROST_REACH        46u
++
++// Textures live while frames frost; the rest is the frame being drawn.
++typedef struct {
++    Image    scene;   // what is drawn so far: a texture of its own, or the headless target
++    Image    blur[2];
++    uint32_t px_w, px_h, w, h;
++    uint32_t idle;
++    bool     on;
++    bool     blurred;
++    WGPUCommandEncoder enc;
++    WGPUTextureView    dst;
++    uint32_t box[4];  // the texels under any frosted quad, grown by FROST_REACH: x, y, w, h
++    float    seen[MAX_FROSTED][4]; // rects frosted since the last blur
++    uint32_t seen_n, drawn_n;
++} Frost;
++
+ struct UiGpu {
++    Frost               frost;
++    WGPURenderPipeline  copy_pso, shrink_pso, blur_pso, frost_cut_pso, frost_pso;
+     UiLinuxPostPass     post_next;
+     void               *post_ctx;
+     WGPUInstance        instance;
+@@ -275,10 +300,10 @@ static void on_map(WGPUMapAsyncStatus st, WGPUStringView msg, void *u1, void *u2
+     map_wait_release(w);
+ }
+ 
+-static WGPURenderPipeline make_pso_with_blend(UiGpu *g, WGPUPipelineLayout pl, const char *vs, const char *fs, WGPUBlendState blend) {
++static WGPURenderPipeline make_pso_for(UiGpu *g, WGPUPipelineLayout pl, const char *vs, const char *fs, WGPUTextureFormat format, const WGPUBlendState *blend) {
+     WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
+-    target.format = g->view_fmt;
+-    target.blend = &blend;
++    target.format = format;
++    target.blend = blend;
+     target.writeMask = WGPUColorWriteMask_All;
+     WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
+     frag.module = g->shader;
+@@ -297,6 +322,10 @@ static WGPURenderPipeline make_pso_with_blend(UiGpu *g, WGPUPipelineLayout pl, c
+     return wgpuDeviceCreateRenderPipeline(g->device, &desc);
+ }
+ 
++static WGPURenderPipeline make_pso_with_blend(UiGpu *g, WGPUPipelineLayout pl, const char *vs, const char *fs, WGPUBlendState blend) {
++    return make_pso_for(g, pl, vs, fs, g->view_fmt, &blend);
++}
++
+ // Standard pipelines blend premultiplied source-over, as metal_mac.m's do.
+ static WGPURenderPipeline make_pso(UiGpu *g, WGPUPipelineLayout pl, const char *vs, const char *fs) {
+     WGPUBlendState blend = {
+@@ -540,6 +569,16 @@ static bool make_pipelines(UiGpu *g) {
+     g->tri_pso = make_pso(g, g->frame_pl, "tri_vs", "tri_fs");
+     g->stroke_pso = make_pso(g, g->frame_pl, "stroke_vs", "stroke_fs");
+     g->image_pso = make_pso(g, g->image_pl, "image_vs", "image_fs");
++    WGPUBlendState add = {
++        .color = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_One, .dstFactor = WGPUBlendFactor_One },
++        .alpha = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_One, .dstFactor = WGPUBlendFactor_One },
++    };
++    g->copy_pso = make_pso_for(g, g->image_pl, "screen_vs", "copy_fs", g->view_fmt, NULL);
++    g->shrink_pso = make_pso_for(g, g->image_pl, "screen_vs", "shrink_fs", WGPUTextureFormat_RGBA16Float, NULL);
++    g->blur_pso = make_pso_for(g, g->image_pl, "screen_vs", "blur_fs", WGPUTextureFormat_RGBA16Float, NULL);
++    g->frost_cut_pso = make_pso_with_blend(g, g->image_pl, "quad_vs", "frost_cut_fs", vib_blend);
++    g->frost_pso = make_pso_with_blend(g, g->image_pl, "quad_vs", "frost_fs", add);
++    if (!g->copy_pso || !g->shrink_pso || !g->blur_pso || !g->frost_cut_pso || !g->frost_pso) return false;
+     return g->tri_pso && g->quad_pso && g->vibrancy_pso && g->glyph_pso && g->stroke_pso && g->image_pso;
+ }
+ 
+@@ -947,6 +986,16 @@ static void drop_image(Image *im) {
+     memset(im, 0, sizeof(*im));
+ }
+ 
++static WGPUBindGroup make_image_group(UiGpu *g, WGPUTextureView view) {
++    WGPUBindGroupEntry be[2];
++    memset(be, 0, sizeof(be));
++    be[0].binding = 0; be[0].textureView = view;
++    be[1].binding = 1; be[1].sampler = g->linear;
++    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
++    bgd.layout = g->image_bgl; bgd.entryCount = 2; bgd.entries = be;
++    return wgpuDeviceCreateBindGroup(g->device, &bgd);
++}
++
+ // External slots are disjoint from persistent still images, including auto allocation.
+ static uint32_t image_index(uint32_t id) {
+     uint32_t slot = id & ~UI_IMAGE_EXTERNAL;
+@@ -1016,13 +1065,7 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
+     push_scopes(g);
+     Image im = { .tex = wgpuDeviceCreateTexture(g->device, &td) };
+     im.view = im.tex ? wgpuTextureCreateView(im.tex, NULL) : NULL;
+-    WGPUBindGroupEntry be[2];
+-    memset(be, 0, sizeof(be));
+-    be[0].binding = 0; be[0].textureView = im.view;
+-    be[1].binding = 1; be[1].sampler = g->linear;
+-    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+-    bgd.layout = g->image_bgl; bgd.entryCount = 2; bgd.entries = be;
+-    im.group = im.view ? wgpuDeviceCreateBindGroup(g->device, &bgd) : NULL;
++    im.group = im.view ? make_image_group(g, im.view) : NULL;
+     pop_scopes(g, &failed);
+     if (failed || !im.group || !fill_texture(g, im.tex, rgba, w, h)) { drop_image(&im); return 0; }
+     drop_image(&g->images[slot]);
+@@ -1055,6 +1098,148 @@ static void draw_images(UiGpu *g, WGPURenderPassEncoder rp, uint32_t first, uint
+     }
+ }
+ 
++static void drop_frost(UiGpu *g) {
++    drop_image(&g->frost.scene);
++    drop_image(&g->frost.blur[0]);
++    drop_image(&g->frost.blur[1]);
++    g->frost = (Frost){ 0 };
++}
++
++static bool make_frost_texture(UiGpu *g, Image *im, uint32_t w, uint32_t h, WGPUTextureFormat format) {
++    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
++    td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
++    td.size = (WGPUExtent3D){ w, h, 1 };
++    td.format = format;
++    im->tex = wgpuDeviceCreateTexture(g->device, &td);
++    im->view = im->tex ? wgpuTextureCreateView(im->tex, NULL) : NULL;
++    im->group = im->view ? make_image_group(g, im->view) : NULL;
++    return im->group != NULL;
++}
++
++// The scene at full size and two blur targets at half-point resolution. False when there is no
++// memory for them: the frame then draws without frost.
++static bool ensure_frost_textures(UiGpu *g) {
++    Frost *f = &g->frost;
++    if (f->scene.group && f->px_w == g->px_w && f->px_h == g->px_h) return true;
++    drop_frost(g);
++    f->px_w = g->px_w;
++    f->px_h = g->px_h;
++    float per = 2.0f * (g->scale > 0.5f ? g->scale : 0.5f);
++    f->w = (uint32_t)fmaxf(1.0f, roundf((float)g->px_w / per));
++    f->h = (uint32_t)fmaxf(1.0f, roundf((float)g->px_h / per));
++    bool failed = false;
++    push_scopes(g);
++    // A swapchain texture may not be readable, so a window draws the frame here and copies it over.
++    bool ok = g->headless ? (f->scene.group = make_image_group(g, g->target_view)) != NULL
++                          : make_frost_texture(g, &f->scene, g->px_w, g->px_h, g->view_fmt);
++    ok = ok && make_frost_texture(g, &f->blur[0], f->w, f->h, WGPUTextureFormat_RGBA16Float)
++            && make_frost_texture(g, &f->blur[1], f->w, f->h, WGPUTextureFormat_RGBA16Float);
++    pop_scopes(g, &failed);
++    if (ok && !failed) return true;
++    drop_frost(g);
++    return false;
++}
++
++// A panel no one can see through needs no backdrop.
++static bool wants_frost(const QuadInst *q) {
++    return (q->flags & QUAD_FROST) != 0u && q->kind != 1u && (float)q->border[3] > 0.0005f && !(q->kind == 0u && (float)q->fill[3] >= 0.999f);
++}
++
++// Decides whether this frame frosts, and which part of the blur targets it needs.
++static void begin_frost(UiGpu *g, uint32_t first, uint32_t count) {
++    Frost *f = &g->frost;
++    f->on = false;
++    float x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
++    for (uint32_t i = first, n = 0u; i < first + count && n < MAX_FROSTED; i++) {
++        const QuadInst *q = &g->quads[i];
++        if (!wants_frost(q)) continue;
++        n++;
++        x0 = fminf(x0, q->rect[0]); y0 = fminf(y0, q->rect[1]);
++        x1 = fmaxf(x1, q->rect[0] + q->rect[2]); y1 = fmaxf(y1, q->rect[1] + q->rect[3]);
++    }
++    x0 = fmaxf(x0, 0.0f); y0 = fmaxf(y0, 0.0f);
++    x1 = fminf(x1, (float)g->width_pt); y1 = fminf(y1, (float)g->height_pt);
++    if (!(x1 > x0 && y1 > y0) || !ensure_frost_textures(g)) {
++        if (f->scene.group && ++f->idle >= FROST_IDLE_FRAMES) drop_frost(g);
++        return;
++    }
++    float sx = (float)f->w / (float)g->width_pt, sy = (float)f->h / (float)g->height_pt;
++    uint32_t bx = (uint32_t)(x0 * sx), by = (uint32_t)(y0 * sy);
++    uint32_t ex = (uint32_t)ceilf(x1 * sx) + FROST_REACH, ey = (uint32_t)ceilf(y1 * sy) + FROST_REACH;
++    bx = bx > FROST_REACH ? bx - FROST_REACH : 0u;
++    by = by > FROST_REACH ? by - FROST_REACH : 0u;
++    f->box[0] = bx;
++    f->box[1] = by;
++    f->box[2] = (ex < f->w ? ex : f->w) - bx;
++    f->box[3] = (ey < f->h ? ey : f->h) - by;
++    f->idle = f->seen_n = f->drawn_n = 0u;
++    f->blurred = false;
++    f->on = true;
++}
++
++static WGPURenderPassEncoder open_pass(UiGpu *g, WGPUCommandEncoder enc, WGPUTextureView view, WGPULoadOp load, WGPUColor clear) {
++    WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
++    ca.view = view;
++    ca.loadOp = load;
++    ca.storeOp = WGPUStoreOp_Store;
++    ca.clearValue = clear;
++    WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
++    rpd.colorAttachmentCount = 1;
++    rpd.colorAttachments = &ca;
++    WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
++    if (rp) wgpuRenderPassEncoderSetBindGroup(rp, 0, g->frame_bg, 0, NULL);
++    return rp;
++}
++
++static void close_pass(WGPURenderPassEncoder *rp) {
++    if (!*rp) return;
++    wgpuRenderPassEncoderEnd(*rp);
++    wgpuRenderPassEncoderRelease(*rp);
++    *rp = NULL;
++}
++
++// One full-target pass from src into view; `box` limits what it writes.
++static bool screen_pass(UiGpu *g, WGPUCommandEncoder enc, WGPURenderPipeline pso, const Image *src, WGPUTextureView view, const uint32_t *box, uint32_t pass_ix) {
++    WGPURenderPassEncoder rp = open_pass(g, enc, view, WGPULoadOp_Clear, (WGPUColor){ 0 });
++    if (!rp) return false;
++    if (box) wgpuRenderPassEncoderSetScissorRect(rp, box[0], box[1], box[2], box[3]);
++    wgpuRenderPassEncoderSetPipeline(rp, pso);
++    wgpuRenderPassEncoderSetBindGroup(rp, 1, src->group, 0, NULL);
++    wgpuRenderPassEncoderDraw(rp, 3, 1, 0, pass_ix);
++    close_pass(&rp);
++    return true;
++}
++
++// Lays the blur of everything drawn so far under quad i. One blur serves all frosted quads until
++// one overlaps an earlier one, such as a menu over a dialog: it has to blur that one as well.
++static void draw_frost(UiGpu *g, WGPURenderPassEncoder *rp, uint32_t i) {
++    Frost *f = &g->frost;
++    if (f->drawn_n >= MAX_FROSTED) return;
++    const float r[4] = { g->quads[i].rect[0], g->quads[i].rect[1], g->quads[i].rect[2], g->quads[i].rect[3] };
++    for (uint32_t k = 0u; f->blurred && k < f->seen_n; k++) {
++        const float *o = f->seen[k];
++        if (r[0] < o[0] + o[2] && o[0] < r[0] + r[2] && r[1] < o[1] + o[3] && o[1] < r[1] + r[3]) f->blurred = false;
++    }
++    if (!f->blurred) {
++        close_pass(rp);
++        bool ok = screen_pass(g, f->enc, g->shrink_pso, &f->scene, f->blur[1].view, f->box, 0u);
++        for (uint32_t p = 0u; ok && p < 6u; p++) {
++            ok = screen_pass(g, f->enc, g->blur_pso, &f->blur[(p & 1u) ^ 1u], f->blur[p & 1u].view, f->box, p);
++        }
++        *rp = open_pass(g, f->enc, f->dst, WGPULoadOp_Load, (WGPUColor){ 0 });
++        if (!*rp || !ok) return;
++        f->blurred = true;
++        f->seen_n = 0u;
++    }
++    wgpuRenderPassEncoderSetBindGroup(*rp, 1, f->blur[1].group, 0, NULL);
++    wgpuRenderPassEncoderSetPipeline(*rp, g->frost_cut_pso);
++    wgpuRenderPassEncoderDraw(*rp, 6, 1, 0, i);
++    wgpuRenderPassEncoderSetPipeline(*rp, g->frost_pso);
++    wgpuRenderPassEncoderDraw(*rp, 6, 1, 0, i);
++    memcpy(f->seen[f->seen_n++], r, sizeof(r));
++    f->drawn_n++;
++}
++
+ static void draw(WGPURenderPassEncoder rp, WGPURenderPipeline pso, uint32_t first, uint32_t count) {
+     if (count == 0) return;
+     wgpuRenderPassEncoderSetPipeline(rp, pso);
+@@ -1062,16 +1247,19 @@ static void draw(WGPURenderPassEncoder rp, WGPURenderPipeline pso, uint32_t firs
+ }
+ 
+ // Coalesces contiguous runs of regular quads vs QUAD_VIBRANCY (kind == 1) hole punches while
+-// preserving exact painter's order.
+-static void draw_quads(UiGpu *g, WGPURenderPassEncoder rp, uint32_t first, uint32_t count) {
++// preserving exact painter's order. A frosted quad first closes the pass in *rp to blur what is
++// behind it, and opens another.
++static void draw_quads(UiGpu *g, WGPURenderPassEncoder *rp, uint32_t first, uint32_t count) {
+     if (count == 0) return;
+     uint32_t i = first, end = first + count;
+     while (i < end) {
++        if (g->frost.on && wants_frost(&g->quads[i])) draw_frost(g, rp, i);
++        if (!*rp) return;
+         bool is_vib = g->quads[i].kind == 1u;
+         uint32_t j = i + 1;
+-        while (j < end && (g->quads[j].kind == 1u) == is_vib) j++;
+-        wgpuRenderPassEncoderSetPipeline(rp, is_vib ? g->vibrancy_pso : g->quad_pso);
+-        wgpuRenderPassEncoderDraw(rp, 6, j - i, 0, i);
++        while (j < end && (g->quads[j].kind == 1u) == is_vib && !(g->frost.on && wants_frost(&g->quads[j]))) j++;
++        wgpuRenderPassEncoderSetPipeline(*rp, is_vib ? g->vibrancy_pso : g->quad_pso);
++        wgpuRenderPassEncoderDraw(*rp, 6, j - i, 0, i);
+         i = j;
+     }
+ }
+@@ -1147,7 +1335,7 @@ static uint32_t shape_layer_glyphs(
+ }
+ 
+ static void draw_layer(
+-    UiGpu *g, WGPURenderPassEncoder rp,
++    UiGpu *g, WGPURenderPassEncoder *pass,
+     uint32_t q_start, uint32_t q_count,
+     uint32_t t_start, uint32_t t_count,
+     uint32_t i_start, uint32_t i_count,
+@@ -1161,7 +1349,9 @@ static void draw_layer(
+     const uint32_t *g_first, const uint32_t *g_count_by_band
+ ) {
+     if (max_band == 0u) {
+-        draw_quads(g, rp, q_start, q_count);
++        draw_quads(g, pass, q_start, q_count);
++        WGPURenderPassEncoder rp = *pass;
++        if (!rp) return;
+         if (t_count) {
+             wgpuRenderPassEncoderSetPipeline(rp, g->tri_pso);
+             wgpuRenderPassEncoderDraw(rp, 3, t_count, 0, t_start);
+@@ -1179,9 +1369,11 @@ static void draw_layer(
+     for (uint32_t b = ui_band_mask_next(mask, 0u); b <= UI_MAX_DRAW_BAND; b = ui_band_mask_next(mask, b + 1u)) {
+         if (qi < qe) {
+             uint32_t q_end = ui_quad_band_end(g->quads, qi, qe, b);
+-            draw_quads(g, rp, qi, q_end - qi);
++            draw_quads(g, pass, qi, q_end - qi);
+             qi = q_end;
+         }
++        WGPURenderPassEncoder rp = *pass;
++        if (!rp) return;
+         if (ti < te) {
+             uint32_t t_end = ui_tri_band_end(g->tris, ti, te, b);
+             if (t_end > ti) {
+@@ -1513,39 +1705,37 @@ uint64_t ui_gpu_render_scene(
+ 
+     bool transparent = g->alpha_mode == WGPUCompositeAlphaMode_Premultiplied ||
+                        g->alpha_mode == WGPUCompositeAlphaMode_Inherit;
+-    WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+-    ca.view = view;
+-    ca.loadOp = WGPULoadOp_Clear;
+-    ca.storeOp = WGPUStoreOp_Store;
+-    ca.clearValue = (transparent || g->post_next) ? (WGPUColor){0}
++    WGPUColor clear = (transparent || g->post_next) ? (WGPUColor){0}
+         : g->theme_light
+             ? (WGPUColor){ srgb_to_lin(236), srgb_to_lin(236), srgb_to_lin(236), 1.0 }
+             : (WGPUColor){ srgb_to_lin(22), srgb_to_lin(22), srgb_to_lin(24), 1.0 };
+-    WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+-    rpd.colorAttachmentCount = 1;
+-    rpd.colorAttachments = &ca;
+-    WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
++    begin_frost(g, base_q, ov_q);
++    bool via_scene = g->frost.on && !g->headless;
++    g->frost.enc = enc;
++    g->frost.dst = via_scene ? g->frost.scene.view : view;
++    WGPURenderPassEncoder rp = open_pass(g, enc, via_scene ? g->frost.dst : view, WGPULoadOp_Clear, clear);
+     if (!rp) {
+         wgpuCommandEncoderRelease(enc);
+         pop_scopes(g, &failed);
+         release_unpresented_frame(g, view, frame_tex);
+         return 0;
+     }
+-    wgpuRenderPassEncoderSetBindGroup(rp, 0, g->frame_bg, 0, NULL);
+-    draw_layer(g, rp, 0u, base_q, 0u, base_t, 0u, base_i, s_src, 0u, base_s,
++    draw_layer(g, &rp, 0u, base_q, 0u, base_t, 0u, base_i, s_src, 0u, base_s,
+         base_g + ov_g, base_ig, 0u, base_g,
+         base_max_band, base_mask, base_ig_mask,
+         (ic_prefix && base_max_band) ? base_ig_first : NULL, (ic_prefix && base_max_band) ? base_ig_count : NULL,
+         base_g_mask,
+         base_max_band ? base_g_first : NULL, base_max_band ? base_g_count : NULL);
+-    draw_layer(g, rp, base_q, ov_q, base_t, ov_t, base_i, ov_i, s_src, base_s, ov_s,
++    draw_layer(g, &rp, base_q, ov_q, base_t, ov_t, base_i, ov_i, s_src, base_s, ov_s,
+         base_g + ov_g + base_ig, ov_ig, base_g, ov_g,
+         ov_max_band, ov_mask, ov_ig_mask,
+         (ic_prefix && ov_max_band) ? ov_ig_first : NULL, (ic_prefix && ov_max_band) ? ov_ig_count : NULL,
+         ov_g_mask,
+         ov_max_band ? ov_g_first : NULL, ov_max_band ? ov_g_count : NULL);
+-    wgpuRenderPassEncoderEnd(rp);
+-    wgpuRenderPassEncoderRelease(rp);
++    bool whole = rp != NULL;
++    close_pass(&rp);
++    if (via_scene) whole = screen_pass(g, enc, g->copy_pso, &g->frost.scene, view, NULL, 0u) && whole;
++    if (!whole) failed = true;
+     if (g->post_next && !is_device_lost(g)) {
+         UiLinuxPostPass fn = g->post_next;
+         void *ctx = g->post_ctx;
+@@ -1993,6 +2183,7 @@ void ui_gpu_destroy(UiGpu *g) {
+     // wgpu destroys a surface that still points at them.
+     if (g->surface && g->surface_configured) wgpuSurfaceUnconfigure(g->surface);
+     for (uint32_t i = 0; i < MAX_IMAGES + UI_MAX_EXTERNAL; i++) drop_image(&g->images[i]);
++    drop_frost(g);
+ #if UI_LINUX_MEASURE_DIRECT_HB
+     ui_measure_forget_text(g->text);
+ #endif
+@@ -2012,8 +2203,11 @@ void ui_gpu_destroy(UiGpu *g) {
+     if (g->atlas_tex) wgpuTextureRelease(g->atlas_tex);
+     WGPUBuffer bufs[6] = { g->uni_buf, g->quad_buf, g->glyph_buf, g->clip_buf, g->stroke_buf, g->image_buf };
+     for (int i = 0; i < 6; i++) if (bufs[i]) wgpuBufferRelease(bufs[i]);
+-    WGPURenderPipeline psos[5] = { g->quad_pso, g->vibrancy_pso, g->glyph_pso, g->stroke_pso, g->image_pso };
+-    for (int i = 0; i < 5; i++) if (psos[i]) wgpuRenderPipelineRelease(psos[i]);
++    WGPURenderPipeline psos[10] = {
++        g->quad_pso, g->vibrancy_pso, g->glyph_pso, g->stroke_pso, g->image_pso,
++        g->copy_pso, g->shrink_pso, g->blur_pso, g->frost_cut_pso, g->frost_pso,
++    };
++    for (int i = 0; i < 10; i++) if (psos[i]) wgpuRenderPipelineRelease(psos[i]);
+     if (g->image_pl) wgpuPipelineLayoutRelease(g->image_pl);
+     if (g->frame_pl) wgpuPipelineLayoutRelease(g->frame_pl);
+     if (g->image_bgl) wgpuBindGroupLayoutRelease(g->image_bgl);
+diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
+index 2c3b4f7..df9c828 100644
+--- a/pkg/ui/linux_shell_tests.blood
++++ b/pkg/ui/linux_shell_tests.blood
+@@ -8053,6 +8053,95 @@ int main(void) {
+     }
+ }
+ 
++test "a Linux frosted panel blurs what is behind it and nothing else, a menu over it blurs it too, and a frame without frost frees the textures" {
++    if std.os.target_os() != 0 { return }
++    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
++        let probe = r##"#define _POSIX_C_SOURCE 200809L
++#include <assert.h>
++#include <webgpu/webgpu.h>
++#include "pkg/ui/linux/wgpu_linux.c"
++
++enum { W = 160, H = 96, BARS = 20, OVERLAY = 4, FROST = 16 };
++static uint8_t px[W * H * 4];
++static int red(int x, int y) { return px[(y * W + x) * 4 + 2]; }
++static int alpha(int x, int y) { return px[(y * W + x) * 4 + 3]; }
++// The widest gap between neighbors along a row: 255 across a sharp bar, little across a blurred one.
++static int contrast(int y, int x0, int x1) {
++    int most = 0;
++    for (int x = x0; x < x1; x++) {
++        int d = abs(red(x + 1, y) - red(x, y));
++        if (d > most) most = d;
++    }
++    return most;
++}
++static void frame(UiGpu *g, const QuadInst *q, uint32_t n) {
++    assert(ui_gpu_render_scene(g, NULL, 0, q, n, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 0.0f) > 0);
++    assert(ui_gpu_read_pixels(g, px, sizeof(px)) == sizeof(px));
++}
++
++int main(void) {
++    UiGpu *g = ui_gpu_create(NULL, W, H, 1.0f);
++    assert(g);
++    g->alpha_mode = WGPUCompositeAlphaMode_Premultiplied;
++    // White bars 4 wide and 4 apart, with a see-through window between them.
++    QuadInst q[BARS + 2] = { 0 };
++    for (int i = 0; i < BARS; i++) q[i] = (QuadInst){ .rect = { (float)i * 8, 0, 4, H }, .fill = { 1, 1, 1, 1 } };
++    QuadInst panel = { .rect = { 40, 24, 64, 48 }, .radii = { 12, 12, 12, 12 }, .border = { 0, 0, 0, 1 }, .flags = OVERLAY | FROST };
++
++    q[BARS] = panel;
++    q[BARS].flags = OVERLAY;
++    frame(g, q, BARS + 1);
++    assert(contrast(48, 44, 100) > 200 && !g->frost.scene.group);
++
++    q[BARS] = panel;
++    frame(g, q, BARS + 1);
++    assert(contrast(48, 46, 98) < 24 && red(70, 48) > 100 && red(70, 48) < 230);
++    assert(contrast(48, 0, 36) > 200 && contrast(48, 108, 158) > 200 && contrast(12, 0, 158) > 200);
++    // Outside the rounded corner the bars stay sharp, and inside the window stays see-through.
++    assert(alpha(41, 24) > 250 && alpha(45, 24) < 5);
++    assert(alpha(70, 48) > 60 && alpha(70, 48) < 190);
++
++    // The panel's border is sharp until a menu lies over it.
++    q[BARS].fill = (blood_f16x4){ 0, 0, 0, (_Float16)0.9f };
++    frame(g, q, BARS + 1);
++    int plain = red(88, 48);
++    q[BARS + 1] = (QuadInst){ .rect = { 80, 32, 64, 40 }, .border = { 0, 0, 0, 1 }, .flags = OVERLAY | FROST };
++    frame(g, q, BARS + 2);
++    assert(plain < 100 && red(88, 48) < 160 && red(138, 48) > red(88, 48) + 15);
++    assert(contrast(48, 82, 140) < 40 && g->frost.drawn_n == 2);
++
++    // More panels than the limit draw without frost.
++    QuadInst many[BARS + MAX_FROSTED + 1];
++    memcpy(many, q, BARS * sizeof(QuadInst));
++    for (uint32_t i = 0; i <= MAX_FROSTED; i++) {
++        many[BARS + i] = (QuadInst){ .rect = { (float)i * 17, 24, 16, 48 }, .border = { 0, 0, 0, 1 }, .flags = OVERLAY | FROST };
++    }
++    frame(g, many, BARS + MAX_FROSTED + 1);
++    assert(contrast(48, 104, 116) < 40 && contrast(48, 137, 151) > 200);
++
++    q[BARS] = panel;
++    ui_gpu_resize(g, W, H, 2.0f);
++    assert(ui_gpu_render_scene(g, NULL, 0, q, BARS + 1, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 0.0f) > 0);
++    assert(g->frost.px_w == W * 2 && g->frost.w == W / 2);
++    ui_gpu_resize(g, W, H, 1.0f);
++
++    // A panel with an opaque fill hides its backdrop, so it needs no blur.
++    q[BARS].fill = (blood_f16x4){ 0, 0, 0, 1 };
++    for (uint32_t i = 1; i < FROST_IDLE_FRAMES; i++) frame(g, q, BARS + 1);
++    assert(red(70, 48) < 5);
++    frame(g, q, BARS + 1);
++    assert(!g->frost.scene.group && !g->frost.blur[0].tex);
++    assert(!is_device_lost(g));
++    ui_gpu_destroy(g);
++    return 0;
++}
++"##
++        let .Some(ran) = run_gpu_probe(probe)? else { return }
++        assert ran.status is .Code(0)
++        assert !ran.stderr.contains("ui wgpu error")
++    }
++}
++
+ test "opening a Linux window with no Vulkan adapter returns NULL before creating a surface" {
+     if std.os.target_os() != 0 { return }
+     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+diff --git a/pkg/ui/window_host_tests.blood b/pkg/ui/window_host_tests.blood
+index 03753c8..8322f9b 100644
+--- a/pkg/ui/window_host_tests.blood
++++ b/pkg/ui/window_host_tests.blood
+@@ -463,7 +463,7 @@ test "Window capability gates short-circuit before FFI when unset and headless/c
+         } else if os == 0u8 {
+             // On Linux, tris/icons/Mac-only caps are never claimed.
+             assert !live_caps.has(ui.CAP_TRIS) && !live_caps.has(ui.CAP_ICONS)
+-            assert !live_caps.has(ui.CAP_GLASS) && !live_caps.has(ui.CAP_QUAD_FROST)
++            assert !live_caps.has(ui.CAP_GLASS)
+             assert !live_caps.has(ui.CAP_HAPTICS) && !live_caps.has(ui.CAP_HOTKEYS) && !live_caps.has(ui.CAP_DOCK_ICON)
+         } else if os == 2u8 {
+             // Windows probes CAP_GLASS at runtime (Windows 11 22H2+ DWMWA_SYSTEMBACKDROP_TYPE);
+-- 
+2.98.0
+

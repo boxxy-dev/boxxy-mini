@@ -1,0 +1,84 @@
+/// The command palette: a search field, which keeps the keyboard, and the commands it finds. It tells
+/// which command was chosen, and runs none itself.
+namespace bx.palette_ui
+
+pub struct Palette {
+    pub open: bool = false
+    search: bx.kit.Input = bx.kit.Input {}
+    entries: Vec<Entry> = []
+    /// The places in `entries` of the commands that show.
+    shown: Vec<u64> = []
+    /// The place in `shown` of the marked one.
+    marked: u64 = 0
+}
+
+pub enum Event {
+    Search(bx.kit.FieldEvent)
+    /// Moves the mark over that many commands. One step goes around the ends.
+    Step(i64)
+    RunMarked
+    /// The command at this place of those that show.
+    Run(u64)
+    Close
+}
+
+const PAGE: i64 = 6
+
+/// Opens it with these commands and without a search.
+pub fn Palette.show(mut p: Palette, move commands: Vec<Command>) {
+    p.open = true
+    p.entries = [Entry.of(c.clone()) for c in commands]
+    p.set_search("")
+}
+
+/// For prepared screens and tests.
+pub fn Palette.set_search(mut p: Palette, text: str) {
+    p.search.text.set(text)
+    p.find()
+}
+
+/// Takes other commands while it is open, as after a bookmark was added.
+pub fn Palette.replace(mut p: Palette, move commands: Vec<Command>) {
+    let marked: Option<Target> = .None
+    if p.marked < p.shown.len() { marked = .Some(p.entries[p.shown[p.marked]].command.target.clone()) }
+    p.entries = [Entry.of(c.clone()) for c in commands]
+    p.find()
+    for i in 0..p.shown.len() { if marked == .Some(p.entries[p.shown[i]].command.target.clone()) { p.marked = i } }
+}
+
+priv fn Palette.find(mut p: Palette) {
+    p.shown = ranked(p.entries, p.search.text.value)
+    p.marked = 0
+}
+
+/// Returns the command that was chosen.
+pub fn Palette.update<Msg>(mut p: Palette, move e: Event, mut cmds: ui.Cmds<Msg>) -> Option<Target> {
+    match move e {
+        .Search(change) => {
+            let before = p.search.text.value.clone()
+            p.search.update(move change, mut cmds)
+            if p.search.text.value != before { p.find() }
+        }
+        .Step(by) => if !p.shown.is_empty() {
+            let last = p.shown.len().to_i64() - 1
+            let to = p.marked.to_i64() + by
+            p.marked = (if by.abs() > 1 { std.num.clamp<i64>(to, 0, last) } else if to < 0 { last } else if to > last { 0i64 } else { to }).to_u64()
+        }
+        .RunMarked => {
+            let at = p.marked
+            return p.choose(at)
+        }
+        .Run(at) => return p.choose(at)
+        .Close => p.open = false
+    }
+    .None
+}
+
+priv fn Palette.choose(mut p: Palette, at: u64) -> Option<Target> {
+    if at >= p.shown.len() { return .None }
+    p.open = false
+    .Some(p.entries[p.shown[at]].command.target.clone())
+}
+
+/// The titles of the commands that show.
+pub fn Palette.titles(p: Palette) -> Vec<str> { [p.entries[i].command.title.clone() for i in p.shown] }

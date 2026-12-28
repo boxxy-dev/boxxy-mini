@@ -1,0 +1,7 @@
+/// Which build this is. `tools/release/stamp.sh` fills in the commit and the channel for a release.
+/// Only the channel `nightly` updates itself.
+namespace bx.mini
+
+priv const VERSION: str = "0.1.0"
+priv const COMMIT: str = ""
+priv const CHANNEL: str = "source"

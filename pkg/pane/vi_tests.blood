@@ -1,0 +1,142 @@
+namespace bx.pane
+
+priv fn vi_type(mut p: Pane, text: str) { for c in text.chars() { p.on_input(ui.InputEvent { kind: .Text { text: std.text.from_scalar(c) }, x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: p.width, h: p.height }, mods: ui.Mods {}, time_ns: 0 }, 0) } }
+
+priv fn vi_key(mut p: Pane, k: ui.KeyIn, m: ui.Mods, action: vt.KeyAction) { p.on_key(k, m, action, 0) }
+
+priv fn vi_sent(mut p: Pane) -> str {
+    let out = std.text.from_utf8_lossy(p.unsent.view_of())
+    p.unsent.clear()
+    out
+}
+
+priv fn vi_copied(mut p: Pane) -> Option<str> {
+    let last: Option<str> = .None
+    for t in p.tasks { if t is .Copy(text) { last = .Some(text.clone()) } }
+    p.tasks.clear()
+    last
+}
+
+/// Twenty lines in the history of a pane of five rows.
+priv fn a_vi_pane() -> Pane {
+    let p = a_pane(30, 5)
+    for i in 10..34 { p.show("line $i alpha\r\n", 0) }
+    p.show("$$ hello world", 0)
+    p.toggle_vi()
+    p.unsent.clear()
+    p
+}
+
+priv fn at(p: Pane) -> (u64, u64) { (p.vi.at.row, p.vi.at.col) }
+
+test "Vi mode begins at the cursor, and no key reaches the program" {
+    let p = a_vi_pane()
+    assert p.is_vi() && at(p) == (24, 13) && p.vi.keys.label() == "VI NORMAL"
+    vi_type(mut p, "0w")
+    vi_key(mut p, .Up, ui.Mods {}, .Press)
+    vi_key(mut p, .Up, ui.Mods {}, .Release)
+    assert at(p) == (23, 2) && vi_sent(mut p).is_empty()
+    assert p.state.snap.cursor is .Visible { row: 3, col: 2, .. }
+    vi_type(mut p, "q")
+    assert !p.is_vi() && p.state.snap.cursor is .Visible { row: 4, col: 13, .. }
+}
+
+test "the program doesn't hear that the key that ended Vi mode is let go" {
+    let p = a_pane(30, 5)
+    p.show("\x1b[>11u", 0)
+    p.toggle_vi()
+    p.unsent.clear()
+    vi_type(mut p, "Y")
+    vi_key(mut p, .Char { ch: 'y' }, ui.Mods {}, .Release)
+    assert vi_sent(mut p).is_empty()
+    vi_key(mut p, .Escape, ui.Mods {}, .Release)
+    assert !vi_sent(mut p).is_empty()
+}
+
+test "the screen follows the cursor, and goes back at the end" {
+    let p = a_vi_pane()
+    vi_type(mut p, "gg")
+    assert at(p) == (0, 0) && p.top() == 0
+    vi_type(mut p, "7G")
+    assert at(p) == (6, 0) && p.top() == 2
+    vi_type(mut p, "zt")
+    assert p.top() == 6
+    vi_key(mut p, .Char { ch: 'd' }, ui.Mods { cmd: true }, .Press)
+    assert at(p) == (8, 0) && p.top() == 8
+    vi_key(mut p, .Escape, ui.Mods {}, .Press)
+    assert p.state.term.viewport_offset() == 0
+}
+
+test "marked text is copied" {
+    let p = a_vi_pane()
+    vi_type(mut p, "bbve")
+    assert p.state.term.selected_text() == "hello" && p.vi.keys.label() == "VI VISUAL"
+    vi_type(mut p, "o")
+    assert at(p) == (24, 2)
+    vi_type(mut p, "y")
+    assert vi_copied(mut p) == .Some("hello") && !p.is_vi() && p.state.term.selection() is .None
+    p.toggle_vi()
+    vi_type(mut p, "kyy")
+    assert vi_copied(mut p) == .Some("line 33 alpha")
+    p.toggle_vi()
+    vi_type(mut p, "kkk0")
+    vi_key(mut p, .Char { ch: 'v' }, ui.Mods { cmd: true }, .Press)
+    vi_type(mut p, "j3ly")
+    assert vi_copied(mut p) == .Some("line\nline")
+}
+
+test "marking changes its shape and stops" {
+    let p = a_vi_pane()
+    vi_type(mut p, "kV")
+    assert p.state.term.selected_text().trim() == "line 33 alpha"
+    vi_type(mut p, "v")
+    assert p.vi.keys.label() == "VI VISUAL" && p.state.term.selection() is .Some(_)
+    vi_type(mut p, "v")
+    assert p.vi.keys.label() == "VI NORMAL" && p.state.term.selection() is .None
+}
+
+test "searching for a text and for the word at the cursor" {
+    let p = a_vi_pane()
+    vi_type(mut p, "?")
+    assert p.is_typing_search() && p.vi.asks == .Some(false)
+    p.search.input = bx.kit.Input.of("line 2")
+    p.search.prepare()
+    p.on_search(.Go, 0)
+    assert at(p) == (19, 0) && !p.is_searching() && p.is_vi() && p.state.term.selection() is .None
+    vi_type(mut p, "n")
+    assert at(p) == (18, 0)
+    vi_type(mut p, "N")
+    assert at(p) == (19, 0)
+    let _ = p.refresh_matches()
+    assert p.is_marking_matches() && !p.search.shown.is_empty()
+    vi_type(mut p, "$$#")
+    assert at(p) == (18, 8)
+    vi_type(mut p, "**")
+    assert at(p) == (20, 8)
+    vi_type(mut p, "q")
+    assert !p.is_marking_matches()
+}
+
+test "the cursor stays at its text while the program writes" {
+    let p = a_vi_pane()
+    vi_type(mut p, "kk0")
+    p.show("\r\nmore\r\nlines", 0)
+    assert at(p) == (22, 0) && p.is_vi()
+    p.state.term.clear_scrollback()
+    p.follow_vi()
+    assert p.vi.at.row < p.state.term.total_rows()
+}
+
+test "a click moves the cursor, and prompts are found" {
+    let p = a_pane(30, 8)
+    p.show("\x1b]133;A\x07$$ \x1b]133;B\x07one\r\n\x1b]133;C\x07out\r\n\x1b]133;D\x07\x1b]133;A\x07$$ \x1b]133;B\x07two", 0)
+    p.toggle_vi()
+    vi_type(mut p, "[[")
+    assert at(p) == (0, 0)
+    vi_type(mut p, "]]")
+    assert at(p) == (2, 0)
+    let rect = ui.Rect { x: 0.0, y: 0.0, w: p.width, h: p.height }
+    p.on_input(ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: 12.0, y: 25.0, rect, mods: ui.Mods {}, time_ns: 0 }, 0)
+    p.on_input(ui.InputEvent { kind: .Up { button: .Left }, x: 12.0, y: 25.0, rect, mods: ui.Mods {}, time_ns: 0 }, 0)
+    assert at(p) == (1, 1)
+}

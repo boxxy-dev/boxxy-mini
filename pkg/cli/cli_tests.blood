@@ -1,0 +1,178 @@
+namespace bx.cli.tests
+
+priv fn refuses(args: [str], own: [bx.cli.Opt] = []) -> str needs { std.sys.Fs } {
+    match try bx.cli.parse(args, "/work", own) { .Ok(_) => "", .Err(e) => "${e.why} ${std.text.join(e.tips, " ")}" }
+}
+
+priv fn read(args: [str]) -> bx.cli.Task needs { std.sys.Fs } fails { bx.cli.Refused } { bx.cli.parse(args, "/work")?.task }
+
+priv fn launch(args: [str]) -> bx.cli.Launch needs { std.sys.Fs } fails { bx.cli.Refused } {
+    match read(args)? { .Launch(l) => l, _ => bx.cli.Launch { title: .Some("no launch") } }
+}
+
+priv fn about() -> bx.cli.About { bx.cli.About { name: "Example App", program: "example-app", version: "1.2.3", commit: "abc1234", channel: "source", env: "EXAMPLE" } }
+
+test "without options a window opens, and a word is its folder" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        assert launch([])? == bx.cli.Launch {} && launch([])?.is_plain()
+        let dir = std.r#test.TempDir.with_prefix("cli")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all("${dir.path()}/project")?
+        std.sys.write_text("${dir.path()}/main.c", "")?
+        // A file means its folder.
+        for (word, want) in [("project", "${dir.path()}/project"), ("./project/..", dir.path().clone()), ("main.c", dir.path().clone()), ("/gone", "/gone"), (".", dir.path().clone())] {
+            let p = bx.cli.parse([word.clone()], dir.path())?
+            assert p.task == .Launch(bx.cli.Launch { folder: .Some(want.clone()) })
+        }
+    }
+}
+
+test "a command takes everything after it" {
+    provide { std.sys.SystemFs } {
+        let l = launch(["--tab", "--hold", "--title", " Build ", "-d", "sub", "-e", "nvim", "-u", "NONE", "+42", "--help", "a.rs"])?
+        assert l.target == .NewTab && l.hold && l.title == .Some("Build") && l.folder == .Some("/work/sub")
+        assert std.text.join(l.command, "|") == "nvim|-u|NONE|+42|--help|a.rs"
+        assert std.text.join(launch(["+new-tab", "--", "cargo", "test", "--lib"])?.command, "|") == "cargo|test|--lib"
+        assert launch(["+new-tab", "--", "cargo"])?.target == .NewTab && launch(["+new-window"])?.target == .NewWindow
+        assert std.text.join(launch(["--command=make all", "x"])?.command, "|") == "make all|x"
+        assert std.text.join(launch(["-ebtop", "-u"])?.command, "|") == "btop|-u"
+        assert std.text.join(launch(["-te", "btop"])?.command, "|") == "btop" && launch(["-te", "btop"])?.target == .NewTab
+        // It works where it was typed.
+        assert launch(["-e", "make"])?.folder == .Some("/work")
+        assert launch(["--"])? == bx.cli.Launch {}
+    }
+}
+
+test "options for development reach the start, before and after an action" {
+    provide { std.sys.SystemFs } {
+        let p = bx.cli.parse(["--dev", "--sync-settings", "--instance=alpha-1", "--ephemeral", "--config-dir", "cfg", "--present"], "/work")?
+        assert p.start == bx.core.StartOptions { dev: true, instance: .Some("alpha-1"), ephemeral: true, sync_settings: true, config_dir: .Some("/work/cfg") }
+        assert p.task == .Launch(bx.cli.Launch { target: .Present })
+        assert bx.cli.parse(["--dev", "+version"], "/")?.task == .Version { json: false }
+        let after = bx.cli.parse(["+doctor", "--json", "--dev"], "/")?
+        assert after.start.dev && after.task == .Doctor { json: true }
+    }
+}
+
+test "actions have their own options" {
+    provide { std.sys.SystemFs } {
+        assert read(["+list-keybinds", "--default"])? == .Keybinds { json: false, only: .Default }
+        assert read(["+keybinds", "--custom", "--json"])? == .Keybinds { json: true, only: .Custom }
+        assert read(["+completions", "nu"])? == .Completions("nushell")
+        assert read(["-h"])? == .Help { action: "", full: false } && read(["--help"])? == .Help { action: "", full: true }
+        assert read(["+doctor", "-h"])? == .Help { action: "doctor", full: false }
+        assert read(["+help", "+env"])? == .Help { action: "env", full: true } && read(["+help"])? == .Help { action: "", full: true }
+        assert read(["-V"])? == .Version { json: false } && read(["--version"])? == .Version { json: false }
+        assert refuses(["+keybinds", "--default", "--custom"]).contains("together")
+        assert refuses(["+completions"]).contains("bash, zsh, fish, nushell") && refuses(["+completions", "tcsh"]).contains("bash")
+    }
+}
+
+test "what can't be used is refused with a tip" {
+    provide { std.sys.SystemFs } {
+        assert refuses(["-e"]).contains("needs a command") && refuses(["--command="]).contains("needs a command")
+        assert refuses(["+docter"]).contains("did you mean '+doctor'?") && refuses(["+docter"]).contains("'./+docter'")
+        assert refuses(["+help", "docter"]).contains("+doctor")
+        assert refuses(["--new-windw"]).contains("did you mean '--new-window'?")
+        assert refuses(["-x"]).contains("no option '-x'") && refuses(["-ä"]).contains("'-ä'")
+        assert refuses(["--json"]).contains("no option") && refuses(["+version", "--tab"]).contains("no option")
+        assert refuses(["--tab", "--present"]).contains("only one") && refuses(["--tab", "+version"]).contains("open a window")
+        assert refuses(["+version", "-e", "ls"]).contains("no option") && refuses(["+doctor", "--", "ls"]).contains("+doctor")
+        assert refuses(["a", "b"]).contains("one word too many") && refuses(["+version", "b"]).contains("too many")
+        assert refuses(["--title"]).contains("needs a value") && refuses(["--hold=1"]).contains("takes no value")
+    }
+}
+
+test "the app's own options come back with their values" {
+    provide { std.sys.SystemFs } {
+        let own = [bx.cli.Opt { name: "scene", kind: .Text, value: "NAME", help: "" }, bx.cli.Opt { name: "list", help: "" }]
+        let p = bx.cli.parse(["--ephemeral", "--scene", "one", "--list"], "/", own)?
+        assert p.value("scene") == .Some("one") && p.has("list") && !p.has("snap")
+        assert refuses(["--scene", "one"]).contains("no option") && refuses(["--scene"], own).contains("--scene NAME")
+    }
+}
+
+priv fn place(dir: str) -> bx.core.Place needs { std.sys.Env } {
+    bx.core.place(bx.core.Product { id: "org.example.App", dir: "example-app", env: "EXAMPLE" }, bx.core.StartOptions { config_dir: .Some(dir.clone()) })
+}
+
+/// What a task prints, and its exit code.
+priv fn printed(task: bx.cli.Task, dir: str, themes: [bx.theme.Entry] = []) -> (str, u8) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.clear_stdout()
+    let code = bx.cli.run(about(), task, place(dir), themes)
+    (std.text.from_utf8_lossy(std.sys.Stdio.Capture.stdout_bytes()), code)
+}
+
+test "help and the version have no colors where nobody looks" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let (help, code) = printed(.Help { action: "", full: true }, "/nowhere")
+        assert code == 0 && !help.contains("\x1b") && help.contains("+doctor") && help.contains("--ephemeral") && help.contains("-e, --command <CMD>")
+        assert !printed(.Help { action: "", full: false }, "/nowhere").0.contains("--ephemeral")
+        assert printed(.Help { action: "keybinds", full: true }, "/nowhere").0.contains("--custom")
+        assert printed(.Version { json: false }, "/nowhere").0.starts_with("Example App 1.2.3+abc1234 (source, linux/")
+        assert printed(.Version { json: true }, "/nowhere").0.contains("\"full_version\": \"1.2.3+abc1234\"") && printed(.Version { json: true }, "/nowhere").0.contains("\"self_update_available\": false")
+    }
+}
+
+test "the environment and the shortcuts are listed" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("EXAMPLE_INSTANCE", "alpha")
+        let (env, _) = printed(.Env { json: false }, "/nowhere")
+        assert env.contains("EXAMPLE_INSTANCE=NAME  (--instance)  [set: alpha]") && env.contains("EXAMPLE_DEV=0|1  (--dev)  (unset)")
+        assert printed(.Env { json: true }, "/nowhere").0.contains("\"now\": \"alpha\"")
+        let dir = std.r#test.TempDir.with_prefix("cli")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text("${dir.path()}/keybindings.toml", "[bindings]\nnew-tab = \"Ctrl+Shift+N\"\n")?
+        let (own, _) = printed(.Keybinds { json: false, only: .Custom }, dir.path())
+        assert own.contains("New Tab") && own.contains("Ctrl+Shift+N [custom]") && own.lines().len() < 8
+        assert !printed(.Keybinds { json: false, only: .Default }, dir.path()).0.contains("[custom]")
+        assert printed(.Keybinds { json: true, only: .All }, dir.path()).0.contains("\"customized\": true")
+    }
+}
+
+test "the doctor finds what is broken, and changes nothing" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let dir = std.r#test.TempDir.with_prefix("cli")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Env.Test.set("WAYLAND_DISPLAY", "wayland-0")
+        let (clean, _) = printed(.Doctor { json: false }, "${dir.path()}/new")
+        assert clean.contains("will be created") && clean.contains("Unknown desktop on Wayland") && !std.sys.Fs.exists("${dir.path()}/new")?
+
+        std.sys.write_text("${dir.path()}/settings.json", "{ \"font_size\": \"big\" }")?
+        std.sys.write_text("${dir.path()}/keybindings.toml", "[bindings]\nno-such-thing = \"Ctrl+Shift+N\"\nnew-tab = \"Ctrl+\"\n")?
+        let (warned, _) = printed(.Doctor { json: false }, dir.path())
+        assert warned.contains("font_size") && warned.contains("[WARN]") && warned.contains("new-tab")
+
+        std.sys.write_text("${dir.path()}/settings.json", "{ no json")?
+        let (broken, code) = printed(.Doctor { json: true }, dir.path())
+        assert code == 1 && broken.contains("\"ok\": false") && broken.contains("\"level\": \"fail\"")
+        std.sys.Fs.remove("${dir.path()}/settings.json")?
+        let theme = bx.theme.Entry { name: "Bad Name", kind: .Folder }
+        let (themes, bad) = printed(.Doctor { json: false }, dir.path(), [theme])
+        assert bad == 1 && themes.contains("Bad Name: invalid slug") && themes.contains("1 theme can't be used")
+    }
+}
+
+/// Runs a script with `text` as its first argument, if this machine has the shell.
+priv fn try_in(shell: str, script: str, text: str) -> Option<str> needs { std.sys.Process } {
+    let c = std.sys.command(shell)
+    c.args = ["-c", script.clone(), shell.clone(), text.clone()]
+    let out: Option<std.sys.Output> = try std.sys.Process.run(c)
+    .Some(out?.stdout)
+}
+
+test "real shells accept their completions" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let bash = "eval \"$$1\"; complete -p example-app; ask() { COMP_WORDS=(example-app \"$$@\"); COMP_CWORD=$$#; _example_app; echo \"<$${COMPREPLY[*]}>\"; }; ask +; ask --new; ask +keybinds --; ask -d /us; ask +completions z; ask -e bas"
+        // The only one that every machine for developing has.
+        let said = try_in("bash", bash, printed(.Completions("bash"), "/").0) ?? ""
+        assert said.contains("-F _example_app example-app") && said.contains("+doctor") && said.contains("<--new-window>")
+        assert said.contains("<--default --custom --json --help>") && said.contains("</usr>") && said.contains("<zsh>") && said.contains("bash")
+        // Without a terminal only the start of a completion runs in these.
+        if try_in("zsh", "autoload -Uz compinit; compinit -D -u; eval \"$$1\"; print $$_comps[example-app]", printed(.Completions("zsh"), "/").0) is .Some(out) { assert out.trim() == "_example_app" }
+        let fish = "eval $$argv[2]; complete -C 'example-app +key'; complete -C 'example-app --new'; complete -C 'example-app +keybinds --cu'; complete -C 'example-app +completions z'"
+        if try_in("fish", "$fish", printed(.Completions("fish"), "/").0) is .Some(out) {
+            assert out.contains("+keybinds") && out.contains("--new-window") && out.contains("--custom") && out.contains("zsh")
+        }
+    }
+}

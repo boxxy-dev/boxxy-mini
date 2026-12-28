@@ -1,0 +1,125 @@
+/// Anonymous numbers: tells the server once per start that the program was used, unless the user switched
+/// that off. A second process of the program sends it, so that the windows don't wait.
+namespace bx.mini
+
+const USAGE_TASK: str = "+usage-task"
+/// The same project as Boxxy. The name of the program tells it where to count.
+priv const USAGE_ADDRESS: str = "https://qfwhesnmixgmczkdnvsu.supabase.co/functions/v1/telemetry-ingest"
+/// Everyone may know it. It only lets messages in.
+priv const USAGE_KEY: str = "sb_publishable_Z-SbIil88PSj3ri24CM7aw_8vzsCFie"
+/// The first seconds belong to the user.
+priv const USAGE_SETTLE: u64 = 3_000_000_000
+
+linear struct Usage {
+    /// None if this copy never tells anything.
+    priv dir: Option<str>
+    priv session: str = ""
+    /// What the settings said last.
+    priv is_on: Option<bool> = .None
+    /// When to tell about this start.
+    priv due: Option<u64> = .None
+    priv job: Option<bx.telemetry.Job> = .None
+    priv next_glance: u64 = 0
+}
+
+fn Usage.none() -> Usage { Usage { dir: .None } }
+
+/// Tests put a server on this computer in the place of the real one.
+priv fn other_address() -> Option<str> needs { std.sys.Env } {
+    let other = std.sys.Env.var_non_empty("BOXXY_MINI_TELEMETRY")?
+    if other.starts_with("http://127.0.0.1:") { .Some(other) } else { .None }
+}
+
+/// Copies that someone works on, or that `--dev` keeps apart, would count as new users.
+fn counts(channel: str, place: bx.core.Place) -> bool { channel != "source" && place.slug is .None && !place.ephemeral }
+
+fn open_usage(place: bx.core.Place) -> Usage needs { std.sys.Env, std.sys.Random } {
+    if !counts(CHANNEL, place) && other_address() is .None { return Usage.none() }
+    let .Ok(session) = try bx.telemetry.new_id() else { return Usage.none() }
+    Usage { dir: .Some(place.config_dir.clone()), session }
+}
+
+/// The second process.
+fn run_usage_task(dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let sent = bx.telemetry.send(bx.telemetry.Target { address: other_address() ?? USAGE_ADDRESS, key: USAGE_KEY, service: NAME, version: VERSION, dir: dir.clone() })
+    if sent { 0 } else { 1 }
+}
+
+/// Whether the user agrees. None while the settings can't be read, because they may say no.
+fn Memory.shares_usage(k: Memory) -> Option<bool> {
+    let .Some(f) = k.file else { return .None }
+    if f.problem is .Some(_) || f.refused.contains("enable_telemetry") { return .None }
+    .Some(k.settings.enable_telemetry)
+}
+
+/// What a message says about this start.
+priv fn launch_facts(k: Memory, dir: str) -> bx.telemetry.Launch needs { std.sys.Env, std.sys.Fs } {
+    let theme = k.theme()
+    let source = if bx.theme.is_official(theme.id) { "boxxy" } else if bx.store.is_from_store(themes_dir(dir), theme.id) { "store" } else { "custom" }
+    bx.telemetry.Launch {
+        os: bx.telemetry.os_name(), arch: match std.os.uname_arch() { .Some(.Aarch64) => "aarch64", .Some(_) => "x86_64", .None => "unknown" }
+        pkg_type: CHANNEL, version: VERSION, shell: bx.launch.user_shell(), desktop: std.sys.Env.var_non_empty("XDG_CURRENT_DESKTOP") ?? ""
+        theme_style: match theme.style { .Tactile => "tactile", .Soft => "soft", .Glass => "glass" }, theme_source: source, theme_mode: if theme.dark { "dark" } else { "light" }
+    }
+}
+
+/// The welcome page can still bring settings from Boxxy that say no.
+fn State.is_welcoming(s: State) -> bool { s.windows.any({ w => w.frame.ext.welcome.open }) }
+
+/// When there is something to do next.
+fn Usage.due(u: Usage, state: State) -> Option<u64> { if u.job is .Some(_) { .Some(u.next_glance) } else if state.is_welcoming() { .None } else { u.due } }
+
+priv fn Usage.stop(mut u: Usage) needs { std.sys.Process } {
+    let old = std.mem.replace(mut u.job, .None)
+    if move old is .Some(j) { j.stop() }
+}
+
+/// Takes over what the settings say. Switched off, it deletes everything at once.
+priv fn Usage.set(mut u: Usage, dir: str, on: bool, now: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if u.is_on == .Some(on) { return }
+    let is_first = u.is_on is .None
+    u.is_on = .Some(on)
+    u.due = if !on { .None } else if is_first { .Some(now + USAGE_SETTLE) } else { .Some(now) }
+    if on { return }
+    u.stop()
+    try { bx.telemetry.forget(dir)? } catch { std.sys.IoError { path, kind } => say("cannot delete $path: $kind") }
+}
+
+/// Keeps the message, so that it isn't lost when nobody answers.
+priv fn Usage.record(mut u: Usage, dir: str, k: Memory) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    u.due = .None
+    try { bx.telemetry.record(dir, u.session, launch_facts(k, dir))? } catch { std.sys.IoError { path, kind } => say("cannot write $path: $kind") }
+}
+
+fn Usage.follow(mut u: Usage, k: Memory, is_welcoming: bool, now: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let .Some(dir) = u.dir.clone() else { return }
+    if k.shares_usage() is .Some(on) { u.set(dir, on, now) }
+    if u.job is .Some(_) && now >= u.next_glance {
+        u.next_glance = now + GLANCE
+        let job = std.mem.replace(mut u.job, .None)
+        if move job is .Some(j) {
+            if j.is_done() { j.stop() } else {
+                let none = std.mem.replace(mut u.job, .Some(move j))
+                if move none is .Some(other) { other.stop() }
+            }
+        }
+    }
+    let .Some(at) = u.due else { return }
+    if is_welcoming || now < at || u.job is .Some(_) { return }
+    u.record(dir, k)
+    let none = std.mem.replace(mut u.job, bx.telemetry.start(OWN_PROGRAM, [USAGE_TASK, dir]))
+    if move none is .Some(j) { j.stop() }
+    u.next_glance = now + GLANCE
+}
+
+fn Shared.follow_usage(mut m: Shared, state: State) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, ui.WindowHost } {
+    if state.windows.is_empty() { return }
+    m.usage.follow(m.kept, state.is_welcoming(), ui.WindowHost.now_ns())
+}
+
+/// A start that was too short to tell about goes with the next one, if it `was_used`.
+fn Usage.close(move u: Usage, k: Memory, was_used: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if was_used && u.due is .Some(_) && u.dir.clone() is .Some(dir) { u.record(dir, k) }
+    let Usage { job, .. } = move u
+    if move job is .Some(j) { j.stop() }
+}

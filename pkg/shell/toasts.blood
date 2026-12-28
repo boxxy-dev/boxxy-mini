@@ -1,0 +1,106 @@
+/// The short messages of a window: which ones wait, which one shows, and for how long. One shows at a
+/// time. Time stands still under the pointer, and while a dialog covers them.
+namespace bx.shell
+
+@derive(std.Eq, std.Show)
+pub struct Message {
+    /// A small colored line above the text.
+    pub title: str = ""
+    pub text: str
+    /// A new message takes the place of the one with the same key.
+    pub key: str = ""
+    /// The label of its button. A message with one stays until it is answered.
+    pub action: str = ""
+}
+
+@derive(std.Eq, std.Show)
+priv struct Waiting { id: u64, message: Message }
+
+pub struct Toasts {
+    priv queue: Vec<Waiting> = []
+    priv next_id: u64 = 1
+    /// Under the pointer.
+    priv over: Option<u64> = .None
+    /// When the one that shows leaves, with its id.
+    priv leaves: Option<(u64, u64)> = .None
+    priv covered: bool = false
+}
+
+priv const SECOND: u64 = 1_000_000_000
+
+priv fn Message.stays(m: Message) -> u64 { if m.title.is_empty() { 3 * SECOND } else { 6 * SECOND } }
+
+pub fn Toasts.push(mut t: Toasts, move m: Message) {
+    let id = t.next_id
+    t.next_id += 1
+    if !m.key.is_empty() {
+        for i in 0..t.queue.len() {
+            if t.queue[i].message.key == m.key {
+                t.queue[i] = Waiting { id, message: move m }
+                return
+            }
+        }
+    }
+    t.queue.push(Waiting { id, message: move m })
+}
+
+/// The place of the one whose turn it is. Those that stay let the others go first.
+priv fn Toasts.next(t: Toasts) -> Option<u64> {
+    for i in 0..t.queue.len() { if t.queue[i].message.action.is_empty() { return .Some(i) } }
+    if t.queue.is_empty() { .None } else { .Some(0) }
+}
+
+/// The one that shows, with its id.
+pub fn Toasts.shown(t: Toasts) -> Option<(u64, Message)> {
+    if t.covered { return .None }
+    let i = t.next()?
+    .Some((t.queue[i].id, t.queue[i].message.clone()))
+}
+
+/// Takes down what was up long enough. Returns whether that changed anything.
+pub fn Toasts.tick(mut t: Toasts, now: u64) -> bool {
+    let i = t.next() ?? 0
+    if t.queue.is_empty() || t.over == .Some(t.queue[i].id) || !t.queue[i].message.action.is_empty() {
+        t.leaves = .None
+        return false
+    }
+    let id = t.queue[i].id
+    let due: Option<u64> = .None
+    if t.leaves is .Some(l) && l.0 == id { due = .Some(l.1) }
+    if due is .None {
+        // What a dialog covers has not been seen yet.
+        t.leaves = if t.covered { .None } else { .Some((id, now + t.queue[i].message.stays())) }
+        return false
+    }
+    if due is .Some(at) && now < at { return false }
+    t.dismiss(id)
+    let _ = t.tick(now)
+    true
+}
+
+/// When `tick` has something to do next.
+pub fn Toasts.due(t: Toasts) -> Option<u64> { if t.leaves is .Some(l) { .Some(l.1) } else { .None } }
+
+/// Whether a dialog covers the messages.
+pub fn Toasts.cover(mut t: Toasts, covered: bool) { t.covered = covered }
+
+pub fn Toasts.point(mut t: Toasts, id: u64, over: bool) {
+    if over { t.over = .Some(id) } else if t.over == .Some(id) { t.over = .None }
+}
+
+pub fn Toasts.is_over(t: Toasts, id: u64) -> bool { t.over == .Some(id) }
+
+/// Whether a message with this key shows or waits.
+pub fn Toasts.has(t: Toasts, key: str) -> bool { t.queue.any({ w => w.message.key == key }) }
+
+/// Whether the message with this key has this text.
+pub fn Toasts.says(t: Toasts, key: str, text: str) -> bool { t.queue.any({ w => w.message.key == key && w.message.text == text }) }
+
+/// Takes down the message with this key.
+pub fn Toasts.withdraw(mut t: Toasts, key: str) { for id in [w.id for w in t.queue if w.message.key == key] { t.dismiss(id) } }
+
+pub fn Toasts.dismiss(mut t: Toasts, id: u64) {
+    t.queue.retain { w => w.id != id }
+    if t.over == .Some(id) { t.over = .None }
+    if t.leaves is .Some(l) && l.0 == id { t.leaves = .None }
+}

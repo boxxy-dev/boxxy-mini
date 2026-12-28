@@ -1,0 +1,205 @@
+/// A key with its modifiers, and how it is written.
+namespace bx.keys
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Mods {
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub shift: bool = false
+    /// The Windows or Command key.
+    pub logo: bool = false
+}
+
+priv const CTRL: Mods = Mods { ctrl: true }
+priv const SHIFT: Mods = Mods { shift: true }
+priv const CTRL_SHIFT: Mods = Mods { ctrl: true, shift: true }
+
+/// A key as the layout names it. `Char` is lowercase.
+@derive(Copy, std.Eq, std.Show)
+pub enum Key {
+    Char(u32)
+    /// From 1 to 35.
+    F(u8)
+    /// A digit on the number pad.
+    PadDigit(u8)
+    Enter, Escape, Backspace, Delete, Insert, Tab, Space, Up, Down, Left, Right, Home, End, PageUp, PageDown
+    Copy, Paste, Cut, Undo, Redo, Menu, Print, Pause, ScrollLock
+    PadAdd, PadSubtract, PadMultiply, PadDivide, PadEnter, PadInsert, PadDelete, PadHome, PadEnd, PadPageUp, PadPageDown
+    PadUp, PadDown, PadLeft, PadRight
+    /// A modifier on its own, which can't be a shortcut.
+    Modifier
+}
+
+/// `performable` leaves the key to the terminal while the action has nothing to do.
+@derive(Copy, std.Eq, std.Show)
+pub struct Chord { pub key: Key, pub mods: Mods, pub performable: bool = false }
+
+/// Why a text is not a shortcut.
+@derive(std.Eq, std.Show)
+pub struct Error { pub reason: str }
+
+/// `names` are lowercase, with spaces between them.
+priv struct KeyName { key: Key, name: str, names: str, label: str = "" }
+
+priv const NAMED: [KeyName; 40] = [
+    KeyName { key: .Enter, name: "Enter", names: "enter return", label: "⏎" }
+    KeyName { key: .Escape, name: "Esc", names: "esc escape", label: "Escape" }
+    KeyName { key: .Backspace, name: "Backspace", names: "backspace bs" }
+    KeyName { key: .Delete, name: "Delete", names: "del delete" }
+    KeyName { key: .Insert, name: "Insert", names: "ins insert" }
+    KeyName { key: .Tab, name: "Tab", names: "tab" }
+    KeyName { key: .Space, name: "Space", names: "space", label: "␣" }
+    KeyName { key: .Up, name: "Up", names: "up arrowup", label: "↑" }
+    KeyName { key: .Down, name: "Down", names: "down arrowdown", label: "↓" }
+    KeyName { key: .Left, name: "Left", names: "left arrowleft", label: "←" }
+    KeyName { key: .Right, name: "Right", names: "right arrowright", label: "→" }
+    KeyName { key: .Home, name: "Home", names: "home" }
+    KeyName { key: .End, name: "End", names: "end" }
+    KeyName { key: .PageUp, name: "PageUp", names: "pageup pgup page_up", label: "Page Up" }
+    KeyName { key: .PageDown, name: "PageDown", names: "pagedown pgdn pgdown page_down", label: "Page Down" }
+    KeyName { key: .Copy, name: "Copy", names: "copy" }
+    KeyName { key: .Paste, name: "Paste", names: "paste" }
+    KeyName { key: .Cut, name: "Cut", names: "cut" }
+    KeyName { key: .Undo, name: "Undo", names: "undo" }
+    KeyName { key: .Redo, name: "Redo", names: "redo" }
+    KeyName { key: .Menu, name: "Menu", names: "menu" }
+    KeyName { key: .Print, name: "Print", names: "print" }
+    KeyName { key: .Pause, name: "Pause", names: "pause" }
+    KeyName { key: .ScrollLock, name: "Scroll_Lock", names: "scroll_lock scrolllock", label: "Scroll Lock" }
+    KeyName { key: .PadAdd, name: "KP_Add", names: "kp_add", label: "KP +" }
+    KeyName { key: .PadSubtract, name: "KP_Subtract", names: "kp_subtract", label: "KP -" }
+    KeyName { key: .PadMultiply, name: "KP_Multiply", names: "kp_multiply", label: "KP *" }
+    KeyName { key: .PadDivide, name: "KP_Divide", names: "kp_divide", label: "KP /" }
+    KeyName { key: .PadEnter, name: "KP_Enter", names: "kp_enter", label: "Enter (keypad)" }
+    KeyName { key: .PadInsert, name: "KP_Insert", names: "kp_insert", label: "Insert (keypad)" }
+    KeyName { key: .PadDelete, name: "KP_Delete", names: "kp_delete", label: "Delete (keypad)" }
+    KeyName { key: .PadHome, name: "KP_Home", names: "kp_home", label: "Home (keypad)" }
+    KeyName { key: .PadEnd, name: "KP_End", names: "kp_end", label: "End (keypad)" }
+    KeyName { key: .PadPageUp, name: "KP_Page_Up", names: "kp_page_up kp_pageup kp_prior", label: "Page Up (keypad)" }
+    KeyName { key: .PadPageDown, name: "KP_Page_Down", names: "kp_page_down kp_pagedown kp_next", label: "Page Down (keypad)" }
+    KeyName { key: .PadUp, name: "KP_Up", names: "kp_up", label: "Up (keypad)" }
+    KeyName { key: .PadDown, name: "KP_Down", names: "kp_down", label: "Down (keypad)" }
+    KeyName { key: .PadLeft, name: "KP_Left", names: "kp_left", label: "Left (keypad)" }
+    KeyName { key: .PadRight, name: "KP_Right", names: "kp_right", label: "Right (keypad)" }
+    KeyName { key: .Modifier, name: "Modifier", names: "shift_l shift_r control_l control_r alt_l alt_r super_l super_r meta_l meta_r hyper_l hyper_r iso_level3_shift caps_lock capslock num_lock numlock" }
+]
+
+/// Names of characters, as X11 and GTK spell them. The character comes first.
+priv const CHARS: [str; 30] = [
+    "+ plus", "- minus hyphen", "= equal equals", "_ underscore", "/ slash", "? question", ", comma", ". period dot"
+    "; semicolon", ": colon", "' apostrophe quote", "\" quotedbl", "[ bracketleft", "] bracketright", "{ braceleft"
+    "} braceright", "| bar pipe", "\\ backslash", "` grave backtick backquote", "~ asciitilde tilde", "! exclam", "@ at"
+    "# numbersign", "$$ dollar", "% percent", "^ asciicircum", "& ampersand", "* asterisk", "( parenleft", ") parenright"
+]
+
+priv const PERFORMABLE: str = "performable:"
+
+/// Reads `Ctrl+Shift+V`, `Ctrl++`, `performable:Ctrl+C`, and the older `<Control><Shift>v`.
+pub fn parse(text: str) -> Chord fails { Error } {
+    let rest = text.trim()
+    if rest == "" { fail Error { reason: "shortcut cannot be empty" } }
+    let performable = std.text.ascii_lower_str(rest).starts_with(PERFORMABLE)
+    if performable { rest = rest[PERFORMABLE.len()..].trim() }
+    if rest == "" { fail Error { reason: "missing key after '$PERFORMABLE'" } }
+    let mods = Mods {}
+    let angled = rest.starts_with("<")
+    loop {
+        // The last `+` of `Ctrl++` is the key.
+        let end = (try rest.find(if angled { ">" } else { "+" })).ok()
+        if angled && !rest.starts_with("<") { break }
+        let .Some(at) = end else {
+            if angled { fail Error { reason: "unclosed '<' in modifier" } }
+            break
+        }
+        if !angled && at + 1 == rest.len() { break }
+        let name = rest[(if angled { 1u64 } else { 0u64 })..at].trim()
+        if !add_modifier(mut mods, name) { fail Error { reason: if angled { "unknown modifier '<$name>'" } else { "unknown modifier '$name'" } } }
+        rest = rest[at + 1..].trim()
+    }
+    if rest == "" { fail Error { reason: "missing key after modifier" } }
+    if std.text.eq_ignore_ascii_case(rest, "iso_left_tab") { return Chord { key: .Tab, mods: Mods { shift: true, ..mods }, performable } }
+    let .Some(key) = parse_key(rest) else { fail Error { reason: "unrecognized key '$rest'" } }
+    if key == .Modifier { fail Error { reason: "shortcut must include a non-modifier key" } }
+    Chord { key, mods, performable }
+}
+
+priv fn add_modifier(mut mods: Mods, name: str) -> bool {
+    match std.text.ascii_lower_str(name) {
+        "ctrl" | "control" | "primary" | "ctl" => { mods.ctrl = true }
+        "shift" | "shft" => { mods.shift = true }
+        "alt" | "opt" | "option" | "mod1" => { mods.alt = true }
+        "super" | "meta" | "win" | "cmd" | "command" | "mod4" => { mods.logo = true }
+        _ => { return false }
+    }
+    true
+}
+
+/// The key of a name, such as `slash`, `/` or `Page_Up`.
+pub fn parse_key(name: str) -> Option<Key> {
+    let name = std.text.ascii_lower_str(name.trim())
+    if name.len() == 1 { return if name.byte(0) > ' ' && name.byte(0) < 127 { .Some(.Char(name.byte(0).to_u32())) } else { .None } }
+    for k in NAMED { if has_word(k.names, name) { return .Some(k.key) } }
+    for c in CHARS { if has_word(c[2..], name) { return .Some(.Char(c.byte(0).to_u32())) } }
+    if name.starts_with("kp_") && name.len() == 4 { return .Some(.PadDigit(number(name[3..], 9)?)) }
+    if name.starts_with("f") {
+        let n = number(name[1..], 35)?
+        if n > 0 { return .Some(.F(n)) }
+    }
+    .None
+}
+
+priv fn has_word(words: str, word: str) -> bool { words.split(" ").contains(word) }
+
+priv fn number(digits: str, most: u64) -> Option<u8> {
+    let n = (try std.text.parse_u64(digits)).ok()?
+    if n <= most { .Some(n.to_u8()) } else { .None }
+}
+
+/// Whether both are the same keys. `performable` doesn't matter.
+pub fn Chord.same_keys(a: Chord, b: Chord) -> bool { a.key == b.key && a.mods == b.mods }
+
+/// How it is written in `keybindings.toml` and in badges, such as `Ctrl+Shift+V`.
+pub fn Chord.text(c: Chord) -> str {
+    let out = if c.performable { PERFORMABLE.clone() } else { "" }
+    if c.mods.ctrl { out.push("Ctrl+") }
+    if c.mods.alt { out.push("Alt+") }
+    if c.mods.shift { out.push("Shift+") }
+    if c.mods.logo { out.push("Super+") }
+    out.push(match c.key {
+        .Char(ch) => std.text.upper(std.text.from_scalar(ch))
+        .F(n) => "F$n"
+        .PadDigit(n) => "KP_$n"
+        key => key_name(key).name
+    })
+    out
+}
+
+/// The text on each keycap in the order they are shown, named as GTK does.
+pub fn Chord.keycaps(c: Chord) -> Vec<str> {
+    let out: Vec<str> = []
+    if c.mods.logo { out.push("Super") }
+    if c.mods.ctrl { out.push("Ctrl") }
+    if c.mods.alt { out.push("Alt") }
+    if c.mods.shift { out.push("Shift") }
+    out.push(match c.key {
+        .Char(ch) => std.text.upper(std.text.from_scalar(ch))
+        .F(n) => "F$n"
+        .PadDigit(n) => "KP $n"
+        key => {
+            let k = key_name(key)
+            if k.label == "" { k.name } else { k.label }
+        }
+    })
+    out
+}
+
+priv fn key_name(key: Key) -> KeyName {
+    for k in NAMED { if k.key == key { return k.clone() } }
+    KeyName { key, name: "?", names: "" }
+}
+
+/// Whether it is F1 to F12 alone, which programs in the terminal use.
+pub fn Chord.is_bare_function_key(c: Chord) -> bool { c.mods == Mods {} && c.key is .F(n) && n <= 12 }
+
+/// Whether it has Ctrl, Alt or Super, so that it doesn't type anything.
+pub fn Chord.is_command(c: Chord) -> bool { c.mods.ctrl || c.mods.alt || c.mods.logo }

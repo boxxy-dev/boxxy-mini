@@ -1,0 +1,172 @@
+namespace bx.theme.tests
+
+priv const STYLES: [bx.theme.Style; 3] = [.Tactile, .Soft, .Glass]
+
+priv fn styled(theme: bx.theme.Theme, style: bx.theme.Style) -> bx.theme.Tokens { bx.theme.Theme { style, ..theme.clone() }.tokens() }
+priv fn official() -> [bx.theme.Theme; 2] { [bx.theme.boxxy_dark(), bx.theme.boxxy_light()] }
+priv fn color(code: u32) -> bx.theme.Color { bx.theme.Rgb.from_u32(code).color() }
+
+test "the tactile style has ink outlines and hard shadows" {
+    let t = bx.theme.boxxy_dark().tokens()
+    assert t.dark && t.card_dark && t.ink == color(0x050505) && t.control == t.card && t.control_border == t.ink
+    assert t.border == 2.0 && t.chrome_border == 2.0 && t.press_shift == 1.0
+    assert t.shadow_control == bx.theme.Shadow { x: 2.0, y: 3.0, blur: 0.0, color: t.shadow }
+    assert t.shadow_popover.x == 4.0 && t.shadow_popover.y == 5.0 && t.shadow_popover.blur == 0.0
+    assert t.hover == t.card.mix(t.accent, 0.82) && t.scroll.thumb == t.window_text.alpha(0.42)
+    let light = bx.theme.boxxy_light().tokens()
+    assert !light.dark && light.scroll.thumb == light.ink.alpha(0.45)
+}
+
+test "outline and shadow keep their own colors" {
+    let theme = bx.theme.boxxy_dark()
+    theme.colors.ink = bx.theme.Rgb.from_u32(0x112233)
+    theme.colors.shadow = bx.theme.Rgb.from_u32(0xaa4488)
+    let t = theme.tokens()
+    assert t.ink == color(0x112233) && t.shadow_popover.color == color(0xaa4488)
+}
+
+test "light cards in a dark theme get status text for light cards" {
+    let theme = bx.theme.boxxy_dark()
+    theme.colors.card = bx.theme.PAPER
+    theme.colors.highlight = bx.theme.Rgb.from_u32(0xffe066)
+    let t = theme.tokens()
+    assert t.dark && !t.card_dark
+    assert t.danger.text == color(0xc01c28) && t.success.text == color(0x1b8553) && t.warning.text == color(0xae7b03)
+    assert t.highlight_readable != t.highlight
+}
+
+test "a theme's status colors replace the usual ones, with readable text" {
+    let theme = bx.theme.boxxy_dark()
+    let own = theme.tokens()
+    theme.status.danger = .Some(bx.theme.Rgb.from_u32(0xffb3b3))
+    let t = theme.tokens()
+    assert t.danger.fill == color(0xffb3b3) && t.danger.on == color(0x111418)
+    assert t.warning == own.warning && t.success == own.success
+}
+
+test "the soft style changes shapes but not colors" {
+    for theme in official() {
+        let a = styled(theme, .Tactile)
+        let b = styled(theme, .Soft)
+        assert a.window == b.window && a.card == b.card && a.accent == b.accent
+        assert b.border == 1.0 && b.press_shift == 0.0 && b.chrome_border == 0.0 && b.ink.a == 1.0 && b.hover_text == b.card_text
+        assert a.tab_gap + 2.0 * a.border == b.tab_gap
+        assert b.control_border == bx.theme.TRANSPARENT && b.shadow_popover.blur > 0.0 && b.shadow_popover.x == 0.0
+        for below in [b.window, b.card, b.popover, b.hover] { assert b.control != below }
+        assert a.hover_on(a.accent, a.accent_text) == a.hover && b.hover_on(b.accent, b.accent_text) != b.hover
+    }
+}
+
+test "soft panels and fields stand out from what is below them" {
+    for theme in official() {
+        let t = styled(theme, .Soft)
+        for below in [t.window, t.popover, t.sidebar, t.card] {
+            for fill in [t.card, t.window] {
+                let panel = t.panel(fill, below)
+                assert bx.theme.gap(panel, below) > 0.04 && panel != t.control
+            }
+            assert t.field(t.card, below) != below
+        }
+        assert t.field_border(false) == bx.theme.TRANSPARENT && t.field_border(true) == t.accent
+        assert t.field_border_or(t.ink, true) == t.accent && t.outline(t.ink) == bx.theme.TRANSPARENT
+        let own = styled(theme, .Tactile)
+        assert own.panel(own.card, own.window) == own.card && own.field(own.card, own.window) == own.card
+        assert own.field_border(false) == own.ink && own.field_border_or(own.ink, true) == own.ink
+    }
+}
+
+test "soft buttons show on every surface of themes with similar grays" {
+    // Window, sidebar, card and popover of Adwaita Light, Yaru Light, Breeze Light and Adwaita Dark.
+    let grays: [[u32; 4]; 4] = [
+        [0xf3f3f5, 0xebebed, 0xffffff, 0xffffff], [0xfafafa, 0xf2f2f2, 0xffffff, 0xf2f2f2]
+        [0xeff0f1, 0xe3e5e7, 0xfcfcfc, 0xe3e5e7], [0x222226, 0x2e2e32, 0x343437, 0x36363a]
+    ]
+    for g in grays {
+        let theme = if g[0] == 0x222226 { bx.theme.boxxy_dark() } else { bx.theme.boxxy_light() }
+        theme.colors.window = bx.theme.Rgb.from_u32(g[0])
+        theme.colors.sidebar = bx.theme.Rgb.from_u32(g[1])
+        theme.colors.card = bx.theme.Rgb.from_u32(g[2])
+        theme.colors.popover = bx.theme.Rgb.from_u32(g[3])
+        let t = styled(theme, .Soft)
+        for below in [t.window, t.sidebar, t.card, t.popover] {
+            for surface in [below, t.panel(t.card, below), t.panel(t.window, below)] { assert bx.theme.gap(t.control, surface) >= 0.04 }
+        }
+    }
+}
+
+test "the header bar continues the terminal with readable text, but not in the tactile style" {
+    let soft = styled(bx.theme.boxxy_dark(), .Soft)
+    let dark = soft.with_header_like(color(0x262427))
+    assert dark.header == color(0x262427) && dark.header_text == soft.header_text
+    assert soft.with_header_like(color(0xfdf6e3)).header_text == bx.theme.BLACK
+    let tactile = bx.theme.boxxy_dark().tokens()
+    assert tactile.with_header_like(color(0xfdf6e3)) == tactile
+}
+
+test "surfaces are solid and only raised ones have an outline" {
+    for theme in official() {
+        for style in [bx.theme.Style.Tactile, bx.theme.Style.Soft] {
+            let t = styled(theme, style)
+            assert t.surface(.Sidebar) == bx.theme.SurfaceLook { fill: t.sidebar }
+            assert t.surface(.Header) == bx.theme.SurfaceLook { fill: t.header }
+            let outline = bx.theme.Outline { width: t.border, edge: bx.theme.Edge { top: t.ink, bottom: t.ink } }
+            for (which, shadow) in [(bx.theme.Surface.Popup, t.shadow_popover), (bx.theme.Surface.Dialog, t.shadow_popover), (bx.theme.Surface.Toast, t.shadow_card), (bx.theme.Surface.FloatingButton, t.shadow_control)] {
+                assert t.surface(which) == bx.theme.SurfaceLook { fill: t.popover, outline: .Some(outline), shadow: .Some(shadow) }
+            }
+        }
+    }
+}
+
+test "text on glass is readable whatever is behind it" {
+    // Besides the official themes: text that is only just readable, and light cards in a dark one.
+    let variants: [(u32, u32); 4] = [(0, 0), (0x808080, 0x111111), (0xf4f4f4, 0x1a1a1a), (0x30343c, 0xa0a4ac)]
+    for theme in official() {
+        for (fill, text) in variants {
+            let own = theme.clone()
+            if fill != text {
+                own.colors.card = bx.theme.Rgb.from_u32(fill)
+                own.colors.popover = own.colors.card
+                own.colors.card_text = bx.theme.Rgb.from_u32(text)
+                own.colors.popover_text = own.colors.card_text
+            }
+            let t = styled(own, .Glass)
+            t.over_desktop = true
+            readable(t.surface(.Popup).fill, t.popover, t.popover_text)
+            readable(t.surface(.Dialog).fill, t.popover, t.popover_text)
+            readable(t.surface(.Sidebar).fill, t.sidebar, t.sidebar_text)
+            readable(t.surface(.DialogSidebar).fill, t.sidebar, t.sidebar_text)
+            readable(t.surface(.DialogContent).fill, t.window, t.window_text)
+            readable(t.surface(.Header).fill, t.header, t.header_text)
+            readable(t.control, t.control.alpha(1.0), t.card_text)
+        }
+    }
+}
+
+priv fn readable(glass: bx.theme.Color, solid: bx.theme.Color, text: bx.theme.Color) {
+    let wanted = std.f32.min(bx.theme.contrast(text, solid), 4.5) - 0.01
+    for behind in [bx.theme.WHITE, bx.theme.BLACK, color(0xff0000), color(0x00ff00)] {
+        assert bx.theme.contrast(text, behind.tint(glass, glass.a)) >= wanted
+    }
+}
+
+test "glass blurs or is solid" {
+    for theme in official() {
+        let t = styled(theme, .Glass)
+        let solid = t.clone()
+        solid.can_blur = false
+        for which in [bx.theme.Surface.Popup, .Toast, .FloatingButton, .Dialog, .DialogFrame, .DialogSidebar, .DialogContent, .Header] {
+            let look = t.surface(which)
+            assert look.fill.a < 1.0 && (look.blur is .Some(_)) == (look.outline is .Some(_))
+            assert solid.surface(which).fill.a == 1.0 && solid.surface(which).blur is .None
+        }
+    }
+}
+
+test "only the glass sidebar shows the desktop" {
+    for style in STYLES {
+        let t = styled(bx.theme.boxxy_dark(), style)
+        assert t.surface(.Sidebar).fill.a == 1.0
+        t.over_desktop = true
+        assert (t.surface(.Sidebar).fill.a < 1.0) == (style == .Glass)
+    }
+}

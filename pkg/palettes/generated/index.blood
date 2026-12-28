@@ -1,0 +1,16 @@
+// Written by tools/palettes. Change that, not this file.
+namespace bx.palettes
+
+pub const COUNT: u64 = 889
+
+/// The palette at `i`, in the order of their names.
+pub fn at(i: u64) -> Palette {
+    if i < 700 { return PART_1[i - 0].clone() }
+    PART_2[i - 700].clone()
+}
+
+/// Its name alone, which is cheaper.
+pub fn name_at(i: u64) -> str {
+    if i < 700 { return PART_1[i - 0].name.clone() }
+    PART_2[i - 700].name.clone()
+}

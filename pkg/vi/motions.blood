@@ -1,0 +1,357 @@
+/// Where the cursor of Vi mode goes.
+namespace bx.vi
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Motion {
+    Up
+    Down
+    Left
+    Right
+    First
+    Last
+    /// The first cell with text.
+    FirstText
+    /// The first line of the screen, the middle one, and the last one.
+    High
+    Middle
+    Low
+    /// Parts of words, which end at signs such as quotes too.
+    Part
+    PartBack
+    PartEnd
+    PartBackEnd
+    /// Words between spaces.
+    Word
+    WordBack
+    WordEnd
+    WordBackEnd
+    Bracket
+    ParagraphUp
+    ParagraphDown
+}
+
+/// A cell. `row` counts from the start of the history.
+@derive(Copy, std.Eq, std.Show)
+pub struct Place { pub row: u64, pub col: u64 }
+
+/// Letters that need two cells have a second one without a letter. One that no longer fits at the
+/// end of a row leaves a gap there.
+@derive(Copy, std.Eq, std.Show)
+pub enum Width { One, Wide, Tail, Gap }
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Cell { pub sign: u32, pub width: Width = .One }
+
+/// The terminal with its history.
+pub trait Grid {
+    fn rows(g: Self) -> u64
+    fn cols(g: Self) -> u64
+    /// An empty cell holds a space.
+    fn cell(g: Self, row: u64, col: u64) -> Cell
+    /// Whether the line goes on in the next row.
+    fn wraps(g: Self, row: u64) -> bool
+    fn has_prompt(g: Self, row: u64) -> bool
+}
+
+/// The rows that are on the screen.
+@derive(Copy, std.Eq, std.Show)
+pub struct Screen { pub top: u64, pub rows: u64 }
+
+/// They end a part of a word.
+priv const SIGNS: str = ",│`|:\"' ()[]{}<>\t"
+
+priv const PAIRS: [(u32, u32); 4] = [('(', ')'), ('[', ']'), ('{', '}'), ('<', '>')]
+
+priv fn cell_at<G: Grid>(g: G, p: Place) -> Cell { g.cell(p.row, p.col) }
+
+priv fn has_letter(c: Cell) -> bool { c.width is .One | .Wide }
+
+priv fn is_space<G: Grid>(g: G, p: Place) -> bool {
+    let c = cell_at(g, p)
+    has_letter(c) && (c.sign == ' ' || c.sign == '\t')
+}
+
+priv fn is_sign<G: Grid>(g: G, p: Place) -> bool {
+    let c = cell_at(g, p)
+    has_letter(c) && SIGNS.contains(std.text.from_scalar(c.sign))
+}
+
+priv fn is_wrap<G: Grid>(g: G, p: Place) -> bool { p.col + 1 == g.cols() && g.wraps(p.row) }
+
+priv fn is_clear<G: Grid>(g: G, row: u64) -> bool { first_text(g, row) is .None }
+
+/// Whether there is no cell after this one.
+priv fn is_end<G: Grid>(g: G, p: Place, back: bool) -> bool {
+    if back { p.row == 0 && p.col == 0 } else { p.row + 1 >= g.rows() && p.col + 1 >= g.cols() }
+}
+
+priv fn step<G: Grid>(g: G, p: Place, back: bool) -> Place {
+    if is_end(g, p, back) { return p }
+    if back { return if p.col > 0 { Place { row: p.row, col: p.col - 1 } } else { Place { row: p.row - 1, col: g.cols() - 1 } } }
+    if p.col + 1 < g.cols() { Place { row: p.row, col: p.col + 1 } } else { Place { row: p.row + 1, col: 0 } }
+}
+
+/// The last cell of a wide letter, or the first one.
+priv fn widen<G: Grid>(g: G, p: Place, back: bool) -> Place {
+    let w = cell_at(g, p).width
+    if !back {
+        if w is .Gap && p.row + 1 < g.rows() { return Place { row: p.row + 1, col: 1 } }
+        if w is .Wide { return Place { row: p.row, col: std.num.min(p.col + 1, g.cols() - 1) } }
+        return p
+    }
+    if !(w is .Wide | .Tail) { return p }
+    let first = if w is .Tail && p.col > 0 { Place { row: p.row, col: p.col - 1 } } else { p }
+    let before = step(g, first, true)
+    if cell_at(g, before).width is .Gap { before } else { first }
+}
+
+priv fn first_text<G: Grid>(g: G, row: u64) -> Option<Place> {
+    for col in 0..g.cols() { if !is_space(g, Place { row, col }) { return .Some(Place { row, col }) } }
+    .None
+}
+
+priv fn last_text<G: Grid>(g: G, row: u64) -> Option<Place> {
+    let col = g.cols()
+    while col > 0 {
+        col -= 1
+        if !is_space(g, Place { row, col }) { return .Some(Place { row, col }) }
+    }
+    .None
+}
+
+/// Where the text of a row begins, or its first cell.
+priv fn start_of<G: Grid>(g: G, row: u64) -> Place { first_text(g, row) ?? Place { row, col: 0 } }
+
+/// The end of the text, then the end of the whole line, then the last column.
+priv fn to_last<G: Grid>(g: G, from: Place) -> Place {
+    let p = widen(g, from, false)
+    let end = last_text(g, p.row) ?? Place { row: p.row, col: 0 }
+    if p.col < end.col { return end }
+    if !is_wrap(g, p) { return Place { row: p.row, col: g.cols() - 1 } }
+    let row = p.row
+    while g.wraps(row) && row + 1 < g.rows() { row += 1 }
+    last_text(g, row) ?? Place { row, col: p.col }
+}
+
+/// Where the text of the row begins, then where that of the whole line does.
+priv fn to_first_text<G: Grid>(g: G, from: Place) -> Place {
+    let p = widen(g, from, true)
+    let first = first_text(g, p.row) ?? Place { row: p.row, col: g.cols() - 1 }
+    if p != first { return first }
+    let best: Option<Place> = .None
+    let row = p.row
+    while row > 0 && g.wraps(row - 1) {
+        row -= 1
+        if first_text(g, row) is .Some(q) { best = .Some(q) }
+    }
+    if best is .Some(b) { return b }
+    row = p.row
+    loop {
+        if first_text(g, row) is .Some(q) { return q }
+        if !g.wraps(row) || row + 1 >= g.rows() { return Place { row, col: g.cols() - 1 } }
+        row += 1
+    }
+}
+
+/// The end of the part of a word at `p`, within its line.
+priv fn part_end<G: Grid>(g: G, p: Place, back: bool) -> Place {
+    let at = p
+    if back {
+        while !is_end(g, at, true) && (at.col > 0 || g.wraps(at.row - 1)) {
+            let next = step(g, at, true)
+            if is_sign(g, next) { break }
+            at = next
+        }
+        // Never the second cell of a letter.
+        while !has_letter(cell_at(g, at)) && at != p { at = step(g, at, false) }
+        return at
+    }
+    while !is_end(g, at, false) && (at.col + 1 < g.cols() || g.wraps(at.row)) {
+        let next = step(g, at, false)
+        if is_sign(g, next) { break }
+        at = next
+    }
+    at
+}
+
+priv fn grow<G: Grid>(g: G, p: Place, back: bool) -> Place { if is_sign(g, p) { p } else { part_end(g, p, back) } }
+
+/// By parts of words. `far` stops at the end that lies in the direction of the movement.
+priv fn by_part<G: Grid>(g: G, from: Place, back: bool, far: bool) -> Place {
+    let p = from
+    if !far && !is_end(g, p, back) { p = grow(g, p, back) }
+    p = widen(g, p, back)
+    while !is_end(g, p, back) && is_space(g, step(g, p, back)) { p = step(g, p, back) }
+    if !is_end(g, p, back) {
+        p = step(g, p, back)
+        if back { p = widen(g, p, true) }
+    }
+    if far && !is_end(g, p, back) { p = grow(g, p, back) }
+    p
+}
+
+priv fn by_word<G: Grid>(g: G, from: Place, back: bool, far: bool) -> Place {
+    let p = widen(g, from, back)
+    if far {
+        while !is_end(g, p, back) && is_space(g, step(g, p, back)) { p = step(g, p, back) }
+        while !is_end(g, p, back) && !is_space(g, step(g, p, back)) { p = step(g, p, back) }
+        return p
+    }
+    while !is_end(g, p, back) && !is_space(g, p) { p = step(g, p, back) }
+    while !is_end(g, p, back) && is_space(g, p) { p = step(g, p, back) }
+    p
+}
+
+priv fn to_bracket<G: Grid>(g: G, from: Place) -> Place {
+    let here = cell_at(g, from).sign
+    for (open, close) in PAIRS {
+        if here != open && here != close { continue }
+        let back = here == close
+        let other = if back { open } else { close }
+        let depth: u64 = 0
+        let p = from
+        while !is_end(g, p, back) {
+            p = step(g, p, back)
+            let c = cell_at(g, p).sign
+            if c == here { depth += 1 }
+            if c == other {
+                if depth == 0 { return p }
+                depth -= 1
+            }
+        }
+    }
+    from
+}
+
+priv fn by_paragraph<G: Grid>(g: G, from: u64, back: bool) -> Place {
+    let last = g.rows() - 1
+    let row = from
+    let text = false
+    if back {
+        while row > 0 {
+            row -= 1
+            if !is_clear(g, row) { text = true } else if text { return Place { row, col: 0 } }
+        }
+        return Place { row: 0, col: 0 }
+    }
+    while row < last {
+        if !is_clear(g, row) { text = true } else if text { return Place { row, col: 0 } }
+        row += 1
+    }
+    Place { row: last, col: 0 }
+}
+
+priv fn once<G: Grid>(g: G, s: Screen, p: Place, m: Motion) -> Place {
+    let last = g.cols() - 1
+    match m {
+        .Up => Place { row: p.row.saturating_sub(1), col: p.col }
+        .Down => Place { row: std.num.min(p.row + 1, g.rows() - 1), col: p.col }
+        .Left => {
+            let q = widen(g, p, true)
+            if q.col > 0 { Place { row: q.row, col: q.col - 1 } } else if q.row > 0 && g.wraps(q.row - 1) { Place { row: q.row - 1, col: last } } else { q }
+        }
+        .Right => {
+            let q = widen(g, p, false)
+            if is_wrap(g, q) && q.row + 1 < g.rows() { Place { row: q.row + 1, col: 0 } } else { Place { row: q.row, col: std.num.min(q.col + 1, last) } }
+        }
+        .First => {
+            let row = p.row
+            if widen(g, p, true).col == 0 { while row > 0 && g.wraps(row - 1) { row -= 1 } }
+            Place { row, col: 0 }
+        }
+        .Last => to_last(g, p)
+        .FirstText => to_first_text(g, p)
+        .High => start_of(g, s.top)
+        .Middle => start_of(g, s.top + (s.rows / 2).saturating_sub(1))
+        .Low => start_of(g, s.top + s.rows - 1)
+        .Part => by_part(g, p, false, false)
+        .PartBack => by_part(g, p, true, true)
+        .PartEnd => by_part(g, p, false, true)
+        .PartBackEnd => by_part(g, p, true, false)
+        .Word => by_word(g, p, false, false)
+        .WordBack => by_word(g, p, true, true)
+        .WordEnd => by_word(g, p, false, true)
+        .WordBackEnd => by_word(g, p, true, false)
+        .Bracket => to_bracket(g, p)
+        .ParagraphUp => by_paragraph(g, p.row, true)
+        .ParagraphDown => by_paragraph(g, p.row, false)
+    }
+}
+
+/// Where a movement leads, done `count` times.
+pub fn go<G: Grid>(g: G, s: Screen, from: Place, m: Motion, count: u64) -> Place {
+    let p = from
+    for _ in 0..std.num.max(count, 1) {
+        let next = once(g, s, p, m)
+        if next == p { break }
+        p = next
+    }
+    p
+}
+
+/// Up by lines, or down below zero, to where the text of the row begins.
+pub fn scrolled<G: Grid>(g: G, from: Place, lines: i64) -> Place {
+    start_of(g, std.num.clamp(from.row.to_i64() - lines, 0, g.rows().to_i64() - 1).to_u64())
+}
+
+/// The first row of the screen after bringing `p` to the wanted height.
+pub fn aligned<G: Grid>(g: G, s: Screen, p: Place, a: Align) -> u64 {
+    let above = match a { .Top => 0, .Center => s.rows / 2, .Bottom => s.rows - 1 }
+    std.num.min(p.row.saturating_sub(above), g.rows() - std.num.min(s.rows, g.rows()))
+}
+
+/// The cell with a letter in the same row. None if it isn't there so often.
+pub fn find<G: Grid>(g: G, from: Place, sign: u32, forward: bool, till: bool, count: u64) -> Option<Place> {
+    let left = std.num.max(count, 1)
+    let p = from
+    loop {
+        if if forward { p.col + 1 >= g.cols() } else { p.col == 0 } { return .None }
+        p = step(g, p, !forward)
+        let c = cell_at(g, p)
+        if !has_letter(c) || c.sign != sign { continue }
+        left -= 1
+        if left == 0 { break }
+    }
+    if till {
+        p = step(g, p, forward)
+        if cell_at(g, p).width is .Tail { p = step(g, p, forward) }
+    }
+    if p == from { .None } else { .Some(p) }
+}
+
+/// The first row of a prompt before or after `from`. None if there is none.
+pub fn prompt<G: Grid>(g: G, from: Place, forward: bool, count: u64) -> Option<Place> {
+    let best: Option<Place> = .None
+    let left = std.num.max(count, 1)
+    let row = from.row
+    while left > 0 && (if forward { row + 1 < g.rows() } else { row > 0 }) {
+        row = if forward { row + 1 } else { row - 1 }
+        if g.has_prompt(row) && (row == 0 || !g.has_prompt(row - 1)) {
+            best = .Some(Place { row, col: 0 })
+            left -= 1
+        }
+    }
+    best
+}
+
+/// The first and the last cell of the word at `p`. None between words.
+pub fn word_at<G: Grid>(g: G, p: Place) -> Option<(Place, Place)> {
+    if is_space(g, p) { .None } else { .Some((part_end(g, p, true), part_end(g, p, false))) }
+}
+
+priv fn is_word_letter(c: std.text.Char) -> bool { c == '_' || (c >= 128 && std.text.is_alphabetic(c)) || (c < 128 && std.text.is_ascii_alnum(c.to_u8())) }
+
+/// A pattern for a word that doesn't match inside of longer ones.
+pub fn pattern_of(word: str) -> str {
+    let out = ""
+    let starts = false
+    let ends = false
+    for c in word.chars() {
+        ends = is_word_letter(c)
+        if out.is_empty() { starts = ends }
+        let s = std.text.from_scalar(c)
+        if "\\.*+?()|[]{}^$$".contains(s) { out.push("\\") }
+        out.push(s)
+    }
+    "${if starts { "\\b" } else { "" }}$out${if ends { "\\b" } else { "" }}"
+}

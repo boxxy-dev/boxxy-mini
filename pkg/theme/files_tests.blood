@@ -1,0 +1,129 @@
+namespace bx.theme.tests
+
+priv const REQUIRED: str = "window_bg = \"#1c2026\"\nwindow_fg = \"#eef2f6\"\naccent = \"#1d4ed8\"\nsecondary = \"#7aa2f7\"\nhighlight = \"#f5b971\"\n"
+priv const UUID: str = "e9b5c624-1f8d-4a37-b54c-3c4d5e6f7a03"
+
+priv fn file(name: str, text: str) -> bx.theme.File { bx.theme.File { name: name.clone(), text: .Some(text.clone()) } }
+
+priv fn package(id: str, mode: str, partner: str, extra: str, custom: str) -> bx.theme.Entry {
+    let window = if mode == "dark" { "#1c2026" } else { "#fff5f8" }
+    let colors = REQUIRED.replace("#1c2026", window)
+    let files: Vec<bx.theme.File> = [
+        file("manifest.toml", "schema_version = 2\n[package]\nversion = \"1.2.0\"\nauthors = [\"alpha\", \" \", \"beta\"]\ndescription = \"Slate\"\nlicense = \"MIT\"\nhomepage = \"https://example.com\"\ntags = [\"dark\"]\n[pairing]\nrecommended_palette = \"Dracula\"\npartner_theme = \"$partner\"\n")
+        file("THEME.toml", "id = \"$UUID\"\nname = \"${id.replace("-", " ")}\"\nmode = \"$mode\"\n[colors]\n$colors$extra")
+    ]
+    if custom != "" { files.push(file("custom.toml", custom)) }
+    bx.theme.Entry { name: id.clone(), kind: .Folder, files }
+}
+
+priv fn single(name: str, text: str) -> bx.theme.Entry { bx.theme.Entry { name: name.clone(), kind: .File, text: .Some(text.clone()) } }
+
+test "a single file fills in what it leaves out" {
+    let t = bx.theme.parse_legacy("synthetic-pastel", "[meta]\nname = \" Pastel \"\nmode = \"light\"\ntags = [\"a\", \" \"]\n[colors]\nwindow_bg = \"#fff5f8\"\nwindow_fg = \"#1e1b24\"\naccent = \"#ff7eb6\"\nsecondary = \"#7cc6fe\"\nhighlight = \"#ffe066\"\n")?
+    assert t.id == "synthetic-pastel" && t.name == "Pastel" && t.author == "community" && t.tags == ["a"]
+    assert !t.dark && t.origin == .Legacy
+    for c in [t.colors.sidebar, t.colors.card, t.colors.header, t.colors.popover] { assert c == t.colors.window }
+    assert t.colors.accent_text == bx.theme.INK && t.colors.ink == bx.theme.INK && t.colors.shadow == bx.theme.INK
+}
+
+test "colors that are given win, and the header and popovers follow the sidebar" {
+    let t = bx.theme.parse_legacy("a", "[colors]\n${REQUIRED}sidebar_bg = \"#203040\"\nsecondary_fg = \"#101828\"\ncard_bg = \"nonsense\"\n")?
+    assert t.name == "a" && t.dark
+    assert t.colors.secondary_text.hex() == "#101828"
+    assert t.colors.header.hex() == "#203040" && t.colors.popover.hex() == "#203040"
+    assert t.colors.card == t.colors.window && t.colors.ink.hex() == "#07080c"
+}
+
+test "themes without their five colors are refused" {
+    for text in ["", "[colors]", "[colors]\n${REQUIRED.replace("#1c2026", "#fff; } * {")}", "[colors]\n${REQUIRED.replace("accent", "acent")}", "[colors]\n${REQUIRED}card_bg = 5"] {
+        assert (try bx.theme.parse_legacy("bad", text)).is_err()
+    }
+}
+
+test "a package wins over a file, and custom.toml changes it before colors are filled in" {
+    let entries = [
+        package("nordic-slate", "dark", "other", "", "[colors]\naccent = \"#ff7eb6\"\n")
+        single("nordic-slate.toml", "[colors]\n$REQUIRED")
+        single("Vintage Paper.toml", "[colors]\n$REQUIRED")
+        single("ignored.txt", "[colors]\n$REQUIRED")
+        single("boxxy-dark.toml", "[colors]\n$REQUIRED")
+        single(".hidden.toml", "[colors]\n$REQUIRED")
+        single("broken.toml", "[colors")
+    ]
+    let themes = bx.theme.installed(entries)
+    assert [t.id.clone() for t in themes] == ["nordic-slate", "vintage-paper"]
+    let t = themes[0].clone()
+    assert t.origin == .Package && t.author == "alpha, beta" && t.version == .Some("1.2.0") && t.palette == .Some("Dracula")
+    assert t.uuid == .Some(UUID) && t.homepage == .Some("https://example.com") && t.partner == .Some("other")
+    assert t.colors.accent.hex() == "#ff7eb6" && t.colors.accent_text == bx.theme.INK
+
+    let reports = bx.theme.check(entries[0..3])
+    assert [r.id.clone() for r in reports] == ["nordic-slate", "nordic-slate", "vintage-paper"]
+    assert reports[0].error is .None && reports[0].warnings == []
+    assert reports[1].legacy && reports[1].warnings[0].contains("shadowed by Themes v2 folder")
+    assert reports[2].warnings[0].contains("legacy v1")
+}
+
+test "follow system uses a theme and its partner when both are there" {
+    let themes = bx.theme.installed([
+        package("slate-dark", "dark", "slate-light", "", "")
+        package("slate-light", "light", "slate-dark", "", "")
+        package("lonely", "dark", "missing", "", "")
+        package("confused", "dark", "slate-dark", "", "")
+    ])
+    for id in ["slate-dark", "slate-light"] {
+        assert bx.theme.effective(id, true, true, "", themes).id == "slate-dark"
+        assert bx.theme.effective(id, true, false, "", themes).id == "slate-light"
+    }
+    for id in ["lonely", "confused", "boxxy-light", ""] {
+        assert bx.theme.effective(id, true, true, "", themes).id == "boxxy-dark"
+        assert bx.theme.effective(id, true, false, "", themes).id == "boxxy-light"
+    }
+    assert bx.theme.effective("slate-light", false, true, "", themes).id == "slate-light"
+    assert bx.theme.effective("Slate Light", false, true, "", themes).id == "slate-light"
+}
+
+test "status colors are optional, checked and can be changed" {
+    let status = "[status]\ndanger = \"#AA0000\"\nsuccess = \"#00aa00\"\n"
+    let e = package("slate", "dark", "slate", status, "[status]\nsuccess = \"#11bb11\"\n")
+    let t = bx.theme.parse_package("slate", e.files)?
+    assert t.status.danger == .Some(bx.theme.Rgb.from_u32(0xaa0000)) && t.status.warning is .None
+    assert t.status.success == .Some(bx.theme.Rgb.from_u32(0x11bb11))
+    let r = bx.theme.check_package(e)
+    assert r.error is .None && r.warnings.len() == 1 && r.warnings[0].contains("partner_theme")
+    let bad = bx.theme.check_package(package("bad", "dark", "slate", "[status]\ndanger = \"red\"\n", ""))
+    assert (bad.error ?? "").contains("[status].danger")
+    let odd = bx.theme.check_package(package("odd", "dark", "slate", "[status]\nalarm = \"#ffffff\"\n", ""))
+    assert odd.error is .None && odd.warnings[0].contains("'alarm'")
+}
+
+test "the style is optional and can be changed" {
+    for (custom, style) in [("", bx.theme.Style.Tactile), ("style = \"soft\"", bx.theme.Style.Soft), ("style = \"glass\"", bx.theme.Style.Glass), ("style = \"paper\"", bx.theme.Style.Tactile)] {
+        let e = package("slate", "dark", "other", "", custom)
+        assert bx.theme.parse_package("slate", e.files)?.style == style
+        assert bx.theme.check_package(e).warnings.len() == if custom.contains("paper") { 1 } else { 0 }
+    }
+}
+
+test "reserved ids, links and ids used twice are reported" {
+    let link = bx.theme.Entry { name: "linked", kind: .Link }
+    let reports = bx.theme.check([package("boxxy-dark", "dark", "x", "", ""), package("alpha", "dark", "x", "", ""), package("beta", "dark", "x", "", ""), link])
+    assert [r.id.clone() for r in reports if r.error is .Some(_)] == ["beta", "boxxy-dark", "linked"]
+    assert (reports[1].error ?? "").contains("already used by 'alpha'")
+}
+
+test "ids and versions are checked" {
+    for id in ["a", "slate-2", "x1-y2"] { assert bx.theme.is_valid_id(id) }
+    for id in ["", "-a", "a-", "a--b", "A", "a b", "ä"] { assert !bx.theme.is_valid_id(id) }
+    for v in ["1.0.0", "0.1.2-beta.1", "1.2.3+a.b", " 1.2.3-rc-1+x "] { assert bx.theme.is_semver(v) }
+    for v in ["", "1", "1.2", "01.2.3", "1.2.3.4", "1.2.x", "1.2.3-", "1.2.3+", "1.2.4294967296"] { assert !bx.theme.is_semver(v) }
+}
+
+test "a theme is removed with everything of its name" {
+    let entries = [
+        bx.theme.Entry { name: "Cotton Candy", kind: .Folder }, bx.theme.Entry { name: "cotton-candy.toml", kind: .File }, bx.theme.Entry { name: "cotton-candy", kind: .Link }
+        bx.theme.Entry { name: "cotton-candy", kind: .File }, bx.theme.Entry { name: ".cotton-candy", kind: .Folder }, bx.theme.Entry { name: "cotton", kind: .Folder }, bx.theme.Entry { name: "boxxy-dark", kind: .Folder }
+    ]
+    assert bx.theme.entries_of("cotton-candy", entries) == ["Cotton Candy", "cotton-candy.toml", "cotton-candy"]
+    assert bx.theme.entries_of("boxxy-dark", entries).is_empty() && bx.theme.entries_of("", entries).is_empty()
+}

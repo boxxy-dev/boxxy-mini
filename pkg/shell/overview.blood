@@ -1,0 +1,320 @@
+/// The tab overview: which cards it shows, where they are, and what the user does in it.
+namespace bx.shell
+
+pub struct Overview {
+    open: bool = false
+    searching: bool = false
+    query: bx.kit.Input = bx.kit.Input {}
+    /// The card that the arrow keys chose, among those that match the search.
+    marked: u64 = 0
+    /// How far the cards are scrolled.
+    scroll: f32 = 0.0
+    /// The scroll bar in the user's hand: where the pointer started, and the scroll then.
+    grip: Option<(f32, f32)> = .None
+    /// The tabs that had cards when it closed. They stay where they were while it fades.
+    left: Vec<u64> = []
+}
+
+pub enum OverviewEvent {
+    /// The button in the header bar.
+    Toggle
+    Close
+    /// Escape, which ends a search first.
+    Leave
+    Choose(u64)
+    ChooseMarked
+    Step(bx.splits.Side)
+    CloseTab(u64)
+    Menu(u64)
+    NewTab
+    /// Opens or closes the search.
+    Search
+    /// A letter that was typed outside of the field.
+    Type(str)
+    Field(bx.kit.FieldEvent)
+    Scroll(f32)
+    Bar(ui.InputEvent)
+}
+
+priv const GRID_GAP: f32 = 14.0
+priv const CARD_LEAST: f32 = 200.0
+priv const CARD_MOST: f32 = 320.0
+/// A window that is taller than wide gets narrower cards, so that none is much higher than this.
+priv const PREVIEW_MOST: f32 = 260.0
+const CARD_HEADER: f32 = 32.0
+const CARD_FOOTER: f32 = 24.0
+/// Around the cards, for the search and the shadows.
+const OVERVIEW_PAD: f32 = 10.0
+const SEARCH_HEIGHT: f32 = 34.0
+/// The button for a new tab with the space around it.
+const OVERVIEW_FOOT: f32 = 62.0
+/// Keeps the shadows of the cards in sight.
+const CARDS_PAD: f32 = 5.0
+
+/// Where the cards are.
+@derive(Copy, std.Eq, std.Show)
+struct Grid {
+    count: u64
+    columns: u64
+    /// A card with its frame.
+    card: ui.Size
+    preview: ui.Size
+    /// The frame of a card, and the lines in it.
+    border: f32
+    line: f32
+    /// The upper edge of the part that scrolls, and its height.
+    top: f32
+    room: f32
+    /// The width of the window.
+    width: f32
+}
+
+fn columns_for(width: f32, count: u64) -> u64 {
+    let most: u64 = if width >= 1180.0 { 4 } else if width >= 820.0 { 3 } else if width >= 520.0 { 2 } else { 1 }
+    std.num.max(std.num.min(most, count), 1)
+}
+
+fn step_card(at: u64, side: bx.splits.Side, count: u64, columns: u64) -> u64 {
+    if count == 0 { return 0 }
+    let now = std.num.min(at, count - 1)
+    match side {
+        .Left => if now == 0 { 0 } else { now - 1 }
+        .Right => std.num.min(now + 1, count - 1)
+        .Up => if now < columns { 0 } else { now - columns }
+        .Down => std.num.min(now + columns, count - 1)
+    }
+}
+
+fn Frame.grid<E>(f: Frame<E>, count: u64) -> Grid {
+    let l = layout(f)
+    let t = f.kit.tokens
+    let columns = columns_for(f.width, count)
+    let n = columns.to_f32()
+    let aspect = l.body / l.width
+    let room = std.num.max<f32>(f.width - 48.0, 240.0)
+    let fits = std.num.clamp<f32>((room - GRID_GAP * (n - 1.0)) / n, CARD_LEAST, CARD_MOST)
+    let w = std.f32.floor(std.num.max<f32>(std.num.min<f32>(fits, PREVIEW_MOST / aspect), 140.0))
+    let inner = w - 2.0 * t.border
+    let high = std.f32.round(inner * aspect * f.scale) / f.scale
+    let top = HEADER + OVERVIEW_PAD + if f.overview.searching { SEARCH_HEIGHT + GRID_GAP } else { 0.0 }
+    Grid {
+        count, columns, border: t.border, line: t.thin_border, top, width: f.width
+        card: ui.Size { w, h: high + CARD_HEADER + CARD_FOOTER + 2.0 * (t.border + t.thin_border) }
+        preview: ui.Size { w: inner, h: high }
+        room: std.num.max<f32>(f.height - top - OVERVIEW_PAD - OVERVIEW_FOOT, 1.0)
+    }
+}
+
+/// The height of all cards.
+fn Grid.high(g: Grid) -> f32 {
+    let rows = ((g.count + g.columns - 1) / g.columns).to_f32()
+    if g.count == 0 { 0.0 } else { rows * (g.card.h + GRID_GAP) - GRID_GAP + 2.0 * CARDS_PAD }
+}
+
+fn Grid.most(g: Grid) -> f32 { std.num.max<f32>(g.high() - g.room, 0.0) }
+
+/// Where a card is below the upper edge of the part that scrolls, before scrolling. A row that isn't
+/// full is in the middle.
+fn Grid.place(g: Grid, at: u64) -> (f32, f32) {
+    let row = at / g.columns
+    let in_row = std.num.min(g.columns, g.count - row * g.columns).to_f32()
+    let left = (g.width - in_row * (g.card.w + GRID_GAP) + GRID_GAP) * 0.5
+    (std.f32.round(left) + (at % g.columns).to_f32() * (g.card.w + GRID_GAP), CARDS_PAD + row.to_f32() * (g.card.h + GRID_GAP))
+}
+
+/// The scroll that brings a card into sight, starting from `now`.
+fn Grid.reveal(g: Grid, at: u64, now: f32) -> f32 {
+    if at >= g.count { return std.num.clamp<f32>(now, 0.0, g.most()) }
+    let y = g.place(at).1
+    std.num.clamp<f32>(scroll_to(0, now - (y - CARDS_PAD), g.card.h + 2.0 * CARDS_PAD, 0.0, g.room) + (y - CARDS_PAD), 0.0, g.most())
+}
+
+/// What the search knows of a kind of program.
+priv fn kind_words(k: bx.procs.Kind) -> str {
+    match k {
+        .Idle => ""
+        .Editor => "text editor", .Monitor => "system monitor", .Assistant => "assistant", .Git => "git interface", .FileManager => "file manager"
+        .Pager => "pager", .Multiplexer => "terminal multiplexer", .Remote => "remote session", .FullScreen => "tui application", .Command => "running command"
+    }
+}
+
+/// A folder with `~` for the user's home.
+fn short_folder(path: str, home: str) -> str {
+    let own = if home.ends_with("/") { home[..home.len() - 1].clone() } else { home.clone() }
+    if own.is_empty() || !path.starts_with(own) { return path.clone() }
+    let rest = path[own.len()..].clone()
+    if rest.is_empty() || rest.starts_with("/") { "~$rest" } else { path.clone() }
+}
+
+/// The folder of a tab, for its card.
+fn Frame.tab_folder<E>(f: Frame<E>, at: u64) -> Option<str> { f.folder_of(f.at(f.tabs.items[at].panes.active)?) }
+
+/// Whether every word of the search is somewhere in what is known of the tab.
+priv fn Frame.is_found<E>(f: Frame<E>, at: u64, name: bx.procs.Name, query: str) -> bool {
+    let tab = f.tabs.items[at]
+    let known = "${name.title} ${name.tooltip} ${kind_words(name.kind)} ${tab.custom ?? ""}"
+    if f.tab_folder(at) is .Some(folder) { known = "$known $folder ${short_folder(folder, f.home)}" }
+    if tab.color is .Some(c) { known = "$known ${c.name()}" }
+    for id in tab.panes.panes() { if f.at(id) is .Some(i) && f.live[i].program is .Some(p) { known = "$known $p" } }
+    let all = known.lower()
+    for word in query.lower().split_whitespace() { if !all.contains(word) { return false } }
+    true
+}
+
+/// The places of the tabs that have a card, in their order.
+fn Frame.found_tabs<E>(f: Frame<E>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if !f.overview.open {
+        for i in 0..f.tabs.items.len() { if f.overview.left.contains(f.tabs.items[i].id) { out.push(i) } }
+        return out
+    }
+    let names = f.names()
+    let query = f.overview.query.text.value
+    for i in 0..f.tabs.items.len() { if f.is_found(i, names[i], query) { out.push(i) } }
+    out
+}
+
+/// Where the card of a tab is in the window, with the grid it is in. None without a card.
+fn Frame.card_of<E>(f: Frame<E>, tab: u64) -> Option<(Grid, f32, f32)> {
+    let found = f.found_tabs()
+    let g = f.grid(found.len())
+    for n in 0..found.len() {
+        if f.tabs.items[found[n]].id != tab { continue }
+        let (x, y) = g.place(n)
+        return .Some((g, x, y + g.top - f.overview.scroll))
+    }
+    .None
+}
+
+pub fn Frame.shows_overview<E>(f: Frame<E>) -> bool { f.overview.open }
+
+pub fn Frame.open_overview<E>(mut f: Frame<E>) {
+    if f.overview.open { return }
+    f.overview = Overview { open: true, marked: f.tabs.active }
+    f.context = .None
+    f.lane = .None
+    f.over = .Other
+    f.show_marked()
+}
+
+pub fn Frame.close_overview<E>(mut f: Frame<E>) {
+    if !f.overview.open { return }
+    f.overview.left = [f.tabs.items[i].id for i in f.found_tabs()]
+    f.overview.open = false
+    f.overview.grip = .None
+}
+
+/// For prepared screens: a search in the overview.
+pub fn Frame.search_tabs<E>(mut f: Frame<E>, text: str) {
+    f.open_overview()
+    f.overview.searching = true
+    f.overview.query = bx.kit.Input.of(text)
+    f.overview.marked = 0
+}
+
+priv fn Frame.show_marked<E>(mut f: Frame<E>) {
+    let g = f.grid(f.found_tabs().len())
+    f.overview.scroll = g.reveal(f.overview.marked, f.overview.scroll)
+}
+
+/// Keeps the scroll and the marked card within what there is, after tabs or the window changed.
+fn Frame.fit_overview<E>(mut f: Frame<E>) {
+    if !f.overview.open { return }
+    let count = f.found_tabs().len()
+    if count > 0 && f.overview.marked >= count { f.overview.marked = count - 1 }
+    f.overview.scroll = std.num.clamp<f32>(f.overview.scroll, 0.0, f.grid(count).most())
+}
+
+priv fn Frame.end_tab_search<E>(mut f: Frame<E>, marked: u64) {
+    f.overview.searching = false
+    f.overview.query = bx.kit.Input {}
+    f.overview.marked = marked
+    f.show_marked()
+}
+
+/// Shows a tab and closes the overview.
+priv fn Frame.choose_tab<E>(mut f: Frame<E>, at: u64) {
+    // Its card has to be known before the search is over.
+    f.close_overview()
+    let _ = f.tabs.select(at)
+    f.reveal()
+}
+
+/// Returns whether the keyboard goes back to where it was.
+fn Frame.on_overview<E, M>(mut f: Frame<E>, move e: OverviewEvent, mut cmds: ui.Cmds<Event<M>>) -> bool {
+    if e is .Toggle {
+        if f.overview.open { f.close_overview() } else { f.open_overview() }
+        return true
+    }
+    if !f.overview.open { return false }
+    match move e {
+        .Toggle | .Close => f.close_overview()
+        .Leave => if f.overview.searching { f.end_tab_search(f.tabs.active) } else { f.close_overview() }
+        .Choose(id) => if f.tabs.position(id) is .Some(at) { f.choose_tab(at) }
+        .ChooseMarked => {
+            let found = f.found_tabs()
+            if f.overview.marked < found.len() { f.choose_tab(found[f.overview.marked]) }
+        }
+        .Step(side) => {
+            let count = f.found_tabs().len()
+            f.overview.marked = step_card(f.overview.marked, side, count, columns_for(f.width, count))
+            f.show_marked()
+        }
+        .CloseTab(id) => f.request_close(.Tab(id))
+        .Menu(id) => f.open_menu(id)
+        .NewTab => {
+            // The new tab has no card yet, so the overview just fades from it.
+            f.close_overview()
+            let _ = f.open_tab()
+        }
+        .Search => if f.overview.searching { f.end_tab_search(f.tabs.active) } else { f.overview.searching = true }
+        .Type(text) => {
+            let all = "${f.overview.query.text.value}$text"
+            f.overview.searching = true
+            f.overview.query = bx.kit.Input.of(all)
+            f.overview.marked = 0
+            f.show_marked()
+        }
+        .Field(change) => {
+            let is_edit = change is .Edit(_)
+            f.overview.query.update(move change, mut cmds)
+            if is_edit {
+                f.overview.marked = 0
+                f.show_marked()
+            }
+            return false
+        }
+        .Scroll(by) => {
+            f.overview.scroll = std.num.clamp<f32>(f.overview.scroll + by, 0.0, f.grid(f.found_tabs().len()).most())
+            return false
+        }
+        .Bar(i) => return f.on_cards_bar(move i)
+    }
+    true
+}
+
+priv fn Frame.on_cards_bar<E>(mut f: Frame<E>, move i: ui.InputEvent) -> bool {
+    let y = i.rect.y + i.y
+    match i.kind {
+        .Down { button: .Left, .. } => f.overview.grip = .Some((y, f.overview.scroll))
+        .Move => if f.overview.grip is .Some((from, scroll)) {
+            let g = f.grid(f.found_tabs().len())
+            let (_, high) = g.bar(0.0)
+            let way = std.num.max<f32>(g.room - high, 1.0)
+            f.overview.scroll = std.num.clamp<f32>(scroll + (y - from) * g.most() / way, 0.0, g.most())
+        }
+        .Up { .. } | .Cancel => {
+            f.overview.grip = .None
+            return true
+        }
+        _ => {}
+    }
+    false
+}
+
+/// Where the mark of the scroll bar is below the upper edge of the cards, and how high it is.
+fn Grid.bar(g: Grid, scroll: f32) -> (f32, f32) {
+    let all = std.num.max<f32>(g.high(), 1.0)
+    let high = std.num.clamp<f32>(g.room * g.room / all, std.num.min<f32>(24.0, g.room), g.room)
+    (if g.most() > 0.0 { (g.room - high) * scroll / g.most() } else { 0.0 }, high)
+}

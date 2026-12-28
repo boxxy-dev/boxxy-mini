@@ -1,0 +1,507 @@
+/// The windows. The loop carries out what they ask for, moves tabs between them and remembers their size.
+namespace bx.mini
+
+priv const WIDTH: f32 = 1200.0
+priv const HEIGHT: f32 = 800.0
+priv const MIN_WIDTH: f32 = 360.0
+priv const MIN_HEIGHT: f32 = 240.0
+/// The font of GNOME's interface. Without it, the desktop's own takes its place.
+priv const FONT: str = "Adwaita Sans"
+priv const SEMIBOLD: u8 = 2
+const FONT_SLOTS: bx.kit.Fonts = bx.kit.Fonts { regular: ui.FACE_USER, bold: ui.FACE_USER + 1 }
+/// The size of a terminal's text that the shortcuts keep to, and the usual one.
+priv const SMALLEST: i32 = 6
+priv const LARGEST: i32 = 72
+priv const USUAL: i32 = 12
+
+/// As many as Blood can have open.
+priv const MOST_WINDOWS: u64 = 16
+
+struct Win {
+    id: u64
+    frame: bx.shell.Frame<Features>
+    /// The size that it opens with.
+    start: (f32, f32)
+    /// Its size while it is as large as the user made it. The desktop has other sizes for it too.
+    own: (f32, f32)
+    is_large: bool = false
+    is_open: bool = false
+    was_focused: bool = true
+    hides_pointer: bool = false
+    is_filled: bool = false
+    /// It has to be drawn again.
+    dirty: bool = false
+    scale: f32 = 0.0
+    /// The color that the icons were drawn in.
+    ink: str = ""
+    /// The terminal font that it has loaded.
+    font: str = ""
+    blurs: bool = false
+    /// Lets it come to the front once it is open.
+    token: str = ""
+}
+
+/// What happens in a window. 0 is none of them.
+struct Sent { win: u64, event: bx.shell.Event<FeatureEvent> }
+
+struct State {
+    windows: Vec<Win>
+    name: str
+    is_picture: bool
+    /// The next time something has to be done without input.
+    wake: Option<u64> = .None
+    watch: Option<i32> = .None
+    /// The window that had the keyboard last.
+    recent: u64 = 0
+    /// Where other copies of the program wait.
+    door: Vec<i32> = []
+}
+
+/// What all windows share.
+struct Shared {
+    place: bx.core.Place
+    scene: Option<Scene>
+    is_picture: bool
+    kept: Memory
+    shelf: Option<Shelf>
+    watch: bx.desktop.Watch
+    door: bx.single.Door
+    updates: Updates
+    store: Storekeeper
+    usage: Usage
+    next_window: u64 = 1
+    /// The window whose tab the desktop carries.
+    carrier: Option<u64> = .None
+}
+
+/// See `draw`.
+priv fn window_root() -> ui.Id { ui.key("window").child("root") }
+
+priv fn window_spec(dark: bool, w: f32, h: f32) -> ui.app.WindowSpec {
+    ui.app.WindowSpec { theme: if dark { .Dark } else { .Light }, ..ui.app.WindowSpec.standard(w, h) }
+}
+
+priv fn load_fonts<Id, Msg>(mut r: ui.app.Runner<Id, Msg>) needs { ui.WindowHost } {
+    r.font(FONT_SLOTS.regular, FONT)
+    r.font(FONT_SLOTS.bold, FONT, SEMIBOLD)
+}
+
+priv fn report(opened: bool) -> u8 needs { std.sys.Stdio } {
+    if opened { return 0 }
+    say("cannot open a window")
+    1
+}
+
+priv fn draw(w: Win, mut v: ui.View<Sent>) {
+    let win = w.id
+    v.scope("window", |move event: bx.shell.Event<FeatureEvent>| -> Sent { Sent { win, event: move event } }) { mut v =>
+        let radius = w.frame.corner()
+        let bg: Option<ui.Color> = if w.frame.is_see_through() { .None } else { .Some(bx.kit.paint(w.frame.kit.tokens.window)) }
+        let look = ui.Style { bg, radius, clip_children: radius > 0.0 }
+        v.stack("root", ui.Box { h: .Fill, style: v.style(look) }) { mut v =>
+            w.frame.view(mut v)
+            w.frame.outline(mut v)
+        }
+    }
+}
+
+fn State.find(s: State, id: u64) -> Option<u64> {
+    for i in 0..s.windows.len() { if s.windows[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn update(mut s: State, move msg: Sent, mut cmds: ui.Cmds<Sent>) needs { ui.WindowHost } {
+    let Sent { win, event } = move msg
+    let .Some(i) = s.find(win) else { return }
+    // Changes in the editor would be lost. It asks about them.
+    if event is .Close && s.windows[i].frame.ext.bookmarks.keeps_window() { event = .Wake }
+    s.windows[i].frame.tick(ui.WindowHost.now_ns())
+    let own = ui.Cmds.new<bx.shell.Event<FeatureEvent>>()
+    s.windows[i].frame.update(move event, window_root(), mut own)
+    own.drain { move c => cmds.push(ui.Effect.map(move c, |move event: bx.shell.Event<FeatureEvent>| -> Sent { Sent { win, event: move event } })) }
+}
+
+/// Stages how the next window looks to the desktop.
+priv fn stage_chrome(blur: bool) needs { ui.ChromeHost } {
+    // Always see-through, for the corners.
+    ui.window_chrome(ui.WindowChrome { own_titlebar: true, transparent: true, corner_radius: bx.shell.CORNER, blur })
+}
+
+/// A window without tabs, which opens once it is in `State`.
+fn Shared.window(mut m: Shared, size: (f32, f32)) -> Win needs { std.sys.Env, std.sys.Fs, ui.WindowHost, ui.ChromeHost } {
+    let id = m.next_window
+    m.next_window += 1
+    let theme = if m.scene is .Some(s) { s.theme.clone() } else { m.kept.theme() }
+    let blurs = m.kept.wants_blur(theme)
+    stage_chrome(blurs)
+    let frame = bx.shell.Frame.new<Features>(kit_for(theme), Features {}, bx.shell.Start {
+        settings: m.kept.settings.clone(), dark: theme.dark, keymap: m.kept.keymap.clone()
+        home: if m.scene is .Some(_) { "/home/demo" } else { std.sys.Env.var_non_empty("HOME") ?? "" }, host: host_name(), seed: ui.WindowHost.now_ns()
+        first_pane: (id << 32) + 1
+    })
+    frame.configure(m.kept.settings, theme, m.kept.desktop.text_scale)
+    frame.badge = m.place.label() ?? ""
+    frame.buttons = m.kept.desktop.buttons.clone()
+    m.kept.show_in(mut frame)
+    frame.ext.prefs.product.channel = m.place.slug.clone() ?? ""
+    show_lists(mut frame, m.kept, m.shelf)
+    frame.ext.store.set_stock(m.store.stock)
+    Win { id, frame: move frame, start: size, own: size, blurs }
+}
+
+/// Opens the first window with what `first` asks for, or writes a picture of it to `snap`. Without a
+/// `scene`, it runs shells. Returns the exit code.
+priv fn run_windows(place: bx.core.Place, scene: Option<Scene>, move kept: Memory, move watch: bx.desktop.Watch, move door: bx.single.Door, move updates: Updates, move store: Storekeeper, move usage: Usage, first_launch: Request, snap: Option<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.os.Libc, pty.PtySys, ui.WindowHost, ui.ChromeHost, ui.terminal.KittyTransferSys, bx.launch.Shells, bx.desktop.Fonts, bx.desktop.Portal, bx.desktop.Notifier } {
+    ui.set_app_id(place.app_id)
+    ui.blend_in_srgb(true)
+    ui.own_all_chords(true)
+    // Dialogs and the tab overview have to come in first.
+    let frames = if scene is .Some(s) && s.takes_time() { SNAP_FRAMES * 3 } else { SNAP_FRAMES }
+    if snap is .Some(path) { ui.snapshot(path, frames) }
+
+    let shelf = move kept.shelf
+    kept.shelf = .None
+    let start = (WIDTH, HEIGHT)
+    if kept.state is .Some(s) { start = (s.now.window_width.to_f32(), s.now.window_height.to_f32()) }
+    let m = Shared { place: place.clone(), scene: scene.clone(), is_picture: snap is .Some(_), kept: move kept, shelf: move shelf, watch: move watch, door: move door, updates: move updates, store: move store, usage: move usage }
+    let runs = bx.shell.Runs.new()
+    let first = m.window(start)
+    if m.kept.state is .Some(s) {
+        first.is_large = s.now.is_maximized
+        first.frame.sidebar.open = s.now.sidebar_visible
+        first.frame.sidebar.page = s.now.active_sidebar_page.clone()
+    }
+    if scene is .Some(s) { set_scene(mut first.frame, s) } else { open_launch(mut first.frame, first_launch.launch) }
+    // Who starts a program with the first window wants to see that.
+    if scene is .None && first_launch.launch.command.is_empty() && is_first_start(m.kept) { first.frame.ext.welcome_user(place) }
+    first.token = first_launch.token.clone()
+
+    let state = State { windows: [], name: match place.label() { .Some(l) => "$APP_NAME $l", .None => APP_NAME }, is_picture: m.is_picture, watch: m.watch.fd(), door: m.door.fds() }
+    state.windows.push(move first)
+    let r = ui.app.Runner.open<u64, Sent>()
+    load_fonts(mut r)
+    while r.next(mut state,
+        |s, mut sh| {
+            for w in s.windows {
+                let win = w.id
+                sh.window_with(win, w.frame.title() ?? s.name, window_spec(w.frame.is_dark(), w.start.0, w.start.1))
+                // A picture ends the program, whatever is open in it.
+                if !s.is_picture { sh.on_close(Sent { win, event: .Close }) }
+                sh.on_change(|info| -> Sent { Sent { win, event: .Window(info) } })
+                for fd in w.frame.fds() { sh.fd(fd, Sent { win: 0, event: .Wake }) }
+            }
+            if s.watch is .Some(fd) { sh.fd(fd, Sent { win: 0, event: .Wake }) }
+            for fd in s.door { sh.fd(fd, Sent { win: 0, event: .Wake }) }
+            if s.wake is .Some(at) { sh.at("next", at, Sent { win: 0, event: .Wake }) }
+        },
+        |id, s, mut v| if s.find(id) is .Some(i) { draw(s.windows[i], mut v) },
+        update) {
+        m.follow_drag(mut r, mut state)
+        if m.watch.read(mut m.kept.desktop) {
+            for i in 0..state.windows.len() { state.windows[i].frame.buttons = m.kept.desktop.buttons.clone() }
+            m.kept.is_new = true
+        }
+        if m.watch.take_click() is .Some(c) { follow_click(mut r, mut state, c) }
+        m.take_launches(mut r, mut state)
+        state.door = m.door.fds()
+        // The connection can be gone, and waiting on a closed file never waits.
+        state.watch = m.watch.fd()
+        for i in 0..state.windows.len() { m.serve_window(mut r, mut state, i) }
+        m.share(mut r, mut state)
+        for i in 0..state.windows.len() { m.work(mut r, mut state, mut runs, i) }
+        m.answer(mut r, mut state, mut runs)
+        m.follow_updates(mut state)
+        m.follow_store(mut state)
+        m.follow_usage(state)
+        m.share(mut r, mut state)
+        let wake = sooner(sooner(sooner(runs.next_wake(), m.updates.due()), m.store.due(m.kept.settings)), m.usage.due(state))
+        for i in 0..state.windows.len() {
+            wake = sooner(wake, state.windows[i].frame.next_wake())
+            if state.windows[i].dirty { r.invalidate(state.windows[i].id) }
+            state.windows[i].dirty = false
+        }
+        state.wake = wake
+    }
+    let opened = r.open_error_count() == 0
+    r.close()
+    for w in state.windows {
+        if w.frame.ext.prefs.is_unsaved() { m.kept.save() }
+        if opened { m.kept.save_state(w.frame, w.own, w.is_large) }
+    }
+    let Shared { kept, watch, door, updates, store, usage, .. } = move m
+    usage.close(kept, opened && !state.is_welcoming())
+    // From here on, the next copy opens its own window.
+    door.close()
+    updates.close(place)
+    store.close()
+    watch.close()
+    // The windows are gone by now, so nobody waits for programs that take their time.
+    runs.close()
+    report(opened)
+}
+
+/// Takes in what the desktop made of a window, and what the user changed in it.
+priv fn Shared.serve_window(mut m: Shared, mut r: ui.app.Runner<u64, Sent>, mut state: State, i: u64)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Process, ui.WindowHost, ui.ChromeHost, bx.desktop.Fonts, bx.desktop.Portal } {
+    let id = state.windows[i].id
+    let .Some(info) = r.window(id) else { return }
+    let handle = r.window_handle(id)
+    state.windows[i].frame.tick(ui.WindowHost.now_ns())
+    // A new size alone doesn't draw again, so the buttons would show the old state.
+    let chrome = if m.is_picture { ui.ChromeState { own_titlebar: true } } else { ui.chrome_state(handle) }
+    let dirty = state.windows[i].frame.set_chrome(chrome)
+    if !state.windows[i].is_open {
+        state.windows[i].is_open = true
+        state.windows[i].font = m.kept.settings.font_name.clone()
+        let _ = r.with_window(id, |mut w| {
+            let _ = w.set_min_size(MIN_WIDTH, MIN_HEIGHT)
+            state.windows[i].frame.set_faces(bx.pane.load_faces(mut w, m.kept.settings.font_name, TERMINAL_FACES))
+        })
+        if state.windows[i].is_large { let _ = ui.toggle_maximized(handle) }
+        let token = std.mem.take(mut state.windows[i].token)
+        if !token.is_empty() { let _ = ui.activate_window(handle, token) }
+        let _ = r.send(mut state, id, Sent { win: id, event: .Window(info) }, update)
+    } else {
+        if !chrome.maximized && !chrome.tiled && !chrome.fullscreen { state.windows[i].own = (info.w, info.h) }
+        state.windows[i].is_large = chrome.maximized
+    }
+    // Another program may have changed something.
+    if info.focused && !state.windows[i].was_focused { m.kept.refresh(mut m.shelf) }
+    if info.focused { state.recent = id }
+    state.windows[i].was_focused = info.focused
+    if serve(mut state.windows[i].frame, mut m.shelf, mut m.kept) { dirty = true }
+    if serve_preferences(id, mut state.windows[i].frame, mut m.shelf, mut m.kept, m.place, mut m.watch) { dirty = true }
+    if serve_welcome(mut state.windows[i].frame, mut m.shelf, mut m.kept, m.place) { dirty = true }
+    if m.serve_store(mut state.windows[i].frame, id) { dirty = true }
+    if dirty { state.windows[i].dirty = true }
+}
+
+/// Shows changed settings, shortcuts and bookmarks in all windows.
+priv fn Shared.share(mut m: Shared, mut r: ui.app.Runner<u64, Sent>, mut state: State) needs { std.sys.Fs, ui.WindowHost, ui.ChromeHost } {
+    if m.kept.has_new_lists {
+        m.kept.has_new_lists = false
+        for i in 0..state.windows.len() {
+            show_lists(mut state.windows[i].frame, m.kept, m.shelf)
+            state.windows[i].dirty = true
+        }
+    }
+    if !m.kept.is_new || m.scene is .Some(_) { return }
+    m.kept.is_new = false
+    m.store.follow(m.kept)
+    let now = m.kept.theme()
+    let blurs = m.kept.wants_blur(now)
+    let font = m.kept.settings.font_name.clone()
+    for i in 0..state.windows.len() {
+        let id = state.windows[i].id
+        state.windows[i].dirty = true
+        state.windows[i].frame.configure(m.kept.settings, now, m.kept.desktop.text_scale)
+        m.kept.show_in(mut state.windows[i].frame)
+        if state.windows[i].is_open && state.windows[i].font != font {
+            state.windows[i].font = font.clone()
+            let _ = r.with_window(id, |mut w| state.windows[i].frame.set_faces(bx.pane.load_faces(mut w, font, TERMINAL_FACES)))
+        }
+        if state.windows[i].is_open && state.windows[i].blurs != blurs {
+            state.windows[i].blurs = blurs
+            let _ = ui.set_window_blur(r.window_handle(id), blurs)
+        }
+    }
+}
+
+/// Runs what is in a window: its shells, files and pictures.
+priv fn Shared.work(m: Shared, mut r: ui.app.Runner<u64, Sent>, mut state: State, mut runs: bx.shell.Runs, i: u64)
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, pty.PtySys, ui.WindowHost, ui.ChromeHost, ui.terminal.KittyTransferSys, bx.launch.Shells } {
+    let id = state.windows[i].id
+    let .Some(info) = r.window(id) else { return }
+    if !state.windows[i].is_open { return }
+    let dirty = false
+    let color = state.windows[i].frame.kit.tokens.window_text.rgb().hex()
+    if state.windows[i].ink != color || state.windows[i].scale != info.scale {
+        state.windows[i].ink = color.clone()
+        state.windows[i].scale = info.scale
+        dirty = true
+        let _ = r.with_window(id, |mut w| {
+            state.windows[i].frame.kit.icons.load(mut w, state.windows[i].frame.wants<Features, FeatureEvent>(), info.scale, color)
+        })
+    }
+    if m.scene is .Some(s) && !state.windows[i].is_filled && state.windows[i].frame.is_ready() {
+        state.windows[i].is_filled = true
+        dirty = true
+        fill_scene(mut state.windows[i].frame, s)
+    }
+    let _ = r.with_window(id, |mut w| {
+        if state.windows[i].frame.work(mut runs, mut w, |size, folder, command| -> Option<bx.launch.Order> { if m.scene is .Some(_) { .None } else { .Some(order(m.place, m.kept.settings, size, folder, command)) } }) { dirty = true }
+        if state.windows[i].frame.ext.bookmarks.work(mut w) { dirty = true }
+        load_logo(mut state.windows[i].frame, mut w)
+        if state.windows[i].frame.ext.prefs.work(mut w, TERMINAL_FACES + 4) { dirty = true }
+        let _ = w.set_cursor(state.windows[i].frame.cursor())
+    })
+    let hides = state.windows[i].frame.hides_pointer()
+    if hides && !state.windows[i].hides_pointer { let _ = ui.hide_pointer(r.window_handle(id)) }
+    state.windows[i].hides_pointer = hides
+    if state.windows[i].frame.needs_keys<Features, FeatureEvent>(window_root()) { let _ = r.send(mut state, id, Sent { win: id, event: .Wake }, update) }
+    if dirty { state.windows[i].dirty = true }
+}
+
+/// Carries out what the windows ask for. It opens and closes windows, so their places change.
+priv fn Shared.answer(mut m: Shared, mut r: ui.app.Runner<u64, Sent>, mut state: State, mut runs: bx.shell.Runs)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, ui.WindowHost, ui.ChromeHost, bx.launch.Shells, bx.desktop.Notifier } {
+    for id in [w.id for w in state.windows] {
+        let .Some(i) = state.find(id) else { continue }
+        if r.has_open_error(id) && state.windows.len() > 1 {
+            m.give_up_window(mut state, id)
+            continue
+        }
+        if state.windows[i].frame.tabs.items.is_empty() {
+            m.close_window(mut r, mut state, mut runs, id)
+            continue
+        }
+        let handle = r.window_handle(id)
+        let asks: Vec<bx.shell.Ask> = std.mem.replace(mut state.windows[i].frame.asks, [])
+        for ask in asks {
+            match ask {
+                .Move => { let _ = ui.begin_window_move(handle) }
+                .Close => {
+                    m.close_window(mut r, mut state, mut runs, id)
+                    break
+                }
+                .Minimize => { let _ = ui.minimize_window(handle) }
+                .Maximize => { let _ = ui.toggle_maximized(handle) }
+                .NewWindow(folder) => if m.has_room(mut state, i) {
+                    let new = m.window(state.windows[i].own)
+                    let _ = new.frame.open_tab(folder)
+                    state.windows.push(move new)
+                    r.wake_now()
+                }
+                .Drag => {
+                    let lifts = ui.begin_window_drag(handle)
+                    if lifts { m.carrier = .Some(id) }
+                    state.windows[i].frame.lift(lifts)
+                }
+                .MoveOut(tab) => if m.has_room(mut state, i) {
+                    let new = m.window(state.windows[i].own)
+                    let to = new.id
+                    state.windows.push(move new)
+                    carry_tab(mut r, mut state, id, tab, to)
+                    r.wake_now()
+                }
+                .Open(target) => if !open(target) {
+                    state.windows[i].frame.toasts.push(bx.shell.Message { text: "Could not open this link", key: "link" })
+                    state.windows[i].dirty = true
+                }
+                .Notify { pane, title, text } => { let _ = m.watch.notify(bx.desktop.Sender { name: APP_NAME, id: m.place.app_id.clone() }, pane, title, text) }
+                .Answered { key, act } => m.answer_store_toast(mut state, i, key, act)
+                .Update(choice) => m.follow_choice(mut r, mut state, id, choice)
+                .Zoom(steps) => {
+                    let size = if steps is .Some(by) { m.kept.settings.font_size.to_i32() + by } else { USUAL }
+                    m.kept.settings.font_size = std.num.clamp<i32>(size, SMALLEST, LARGEST).to_u16()
+                    state.windows[i].frame.set_font_size(m.kept.settings.font_size)
+                    m.kept.save()
+                    m.kept.is_new = true
+                }
+                .Save => {
+                    m.kept.settings.hide_headerbar = state.windows[i].frame.hides_header()
+                    m.kept.settings.sidebar_width = std.f32.round(state.windows[i].frame.sidebar.width).to_i32()
+                    m.kept.save()
+                    m.kept.is_new = true
+                }
+            }
+        }
+    }
+}
+
+fn Shared.has_room(m: Shared, mut state: State, i: u64) -> bool {
+    if state.windows.len() < MOST_WINDOWS && m.scene is .None { return true }
+    state.windows[i].frame.toasts.push(bx.shell.Message { text: "There are too many windows", key: "windows" })
+    state.windows[i].dirty = true
+    false
+}
+
+/// Closes a window with what runs in it. The last one ends the program instead, which saves the rest.
+priv fn Shared.close_window(mut m: Shared, mut r: ui.app.Runner<u64, Sent>, mut state: State, mut runs: bx.shell.Runs, id: u64) needs { std.sys.Fs, std.sys.Stdio, bx.launch.Shells } {
+    let .Some(i) = state.find(id) else { return }
+    if state.windows.len() == 1 {
+        r.request_quit()
+        return
+    }
+    if m.kept.picker == .Some(id) { m.kept.picker = .None }
+    if move (try state.windows.remove(i)) is .Ok(w) {
+        if w.frame.ext.prefs.is_unsaved() { m.kept.save() }
+        m.kept.save_state(w.frame, w.own, w.is_large)
+        runs.end_all(w.frame)
+    }
+    r.wake_now()
+}
+
+/// The desktop didn't open a window. Its tabs go to the first one, so that nothing that runs is lost.
+priv fn Shared.give_up_window(mut m: Shared, mut state: State, id: u64) {
+    let .Some(i) = state.find(id) else { return }
+    if move (try state.windows.remove(i)) is .Ok(w) {
+        for tab in [t.id for t in w.frame.tabs.items] {
+            let taken = w.frame.take_tab(tab)
+            if move taken is .Some(t) { let _ = state.windows[0].frame.put_tab(move t) }
+        }
+        state.windows[0].frame.toasts.push(bx.shell.Message { text: "Could not open another window", key: "windows" })
+        state.windows[0].dirty = true
+    }
+}
+
+/// Moves a tab with all that runs in it to another window.
+priv fn carry_tab(mut r: ui.app.Runner<u64, Sent>, mut state: State, from: u64, tab: u64, to: u64) needs { ui.WindowHost } {
+    let .Some(a) = state.find(from) else { return }
+    let .Some(b) = state.find(to) else { return }
+    let .Some(t) = state.windows[a].frame.take_tab(tab) else { return }
+    let _ = r.with_window(from, |mut w| t.unload(mut w))
+    let _ = state.windows[b].frame.put_tab(move t)
+    state.windows[a].dirty = true
+    state.windows[b].dirty = true
+}
+
+/// Shows a tab that the desktop carries in the window below it, and takes it over where it is dropped.
+priv fn Shared.follow_drag(mut m: Shared, mut r: ui.app.Runner<u64, Sent>, mut state: State) needs { ui.WindowHost, ui.ChromeHost } {
+    let .Some(from) = m.carrier else { return }
+    let phase: ui.DragPhase = .Cancelled
+    let below: Option<u64> = .None
+    let tab: Option<u64> = .None
+    let guest: Option<bx.shell.Guest> = .None
+    if state.find(from) is .Some(i) {
+        tab = state.windows[i].frame.held_tab()
+        guest = state.windows[i].frame.carried()
+        phase = ui.window_drag(r.window_handle(from)).phase
+    }
+    for i in 0..state.windows.len() {
+        let id = state.windows[i].id
+        if id == from { continue }
+        let d = ui.window_drag(r.window_handle(id))
+        let changed = false
+        if d.at is .Some(at) && (phase == .Active || phase == .Dropped) {
+            below = .Some(id)
+            changed = state.windows[i].frame.host(guest, at.0, at.1)
+        } else { changed = state.windows[i].frame.host(.None) }
+        if changed { state.windows[i].dirty = true }
+    }
+    if phase == .Dropped && below is .Some(to) && tab is .Some(t) { carry_tab(mut r, mut state, from, t, to) } else if state.find(from) is .Some(i) {
+        if state.windows[i].frame.follow(ui.window_drag(r.window_handle(from))) { state.windows[i].dirty = true }
+    }
+    if phase == .Active { return }
+    m.carrier = .None
+    for i in 0..state.windows.len() { if state.windows[i].frame.host(.None) { state.windows[i].dirty = true } }
+}
+
+/// The name of this computer, which tells remote shells from local ones.
+priv fn host_name() -> str needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text("/proc/sys/kernel/hostname")).ok() ?? ""
+    text.trim().clone()
+}
+
+fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let .Some(x) = a else { return b }
+    if b is .Some(y) && y < x { b } else { a }
+}
+
+priv fn open(t: bx.pane.Target) -> bool needs { std.sys.Process } {
+    match t {
+        .Address(a) => bx.desktop.open_address(a)
+        .Path(p) => bx.desktop.open_path(p)
+    }
+}

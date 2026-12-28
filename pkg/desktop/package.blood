@@ -1,0 +1,15 @@
+Package {
+    name: "bx.desktop"
+    caps: []
+    test_caps: [.Env, .Fs, .Process]
+    // `libdbus` and Fontconfig, which every desktop has. See `native/`.
+    ffi: Ffi {
+        symbols: ["bx_settings_*", "bx_notify_*", "bx_fonts_*"]
+        linux: Link {
+            c_sources: ["native/settings.c", "native/notify.c", "native/fonts.c"]
+            // The second folder has another place on each system on Arch and Debian. Blood allows none below /usr/lib64.
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-I/usr/include/dbus-1.0", "-I/usr/lib/dbus-1.0/include", "-I/usr/lib/x86_64-linux-gnu/dbus-1.0/include"]
+            libs: ["dbus-1", "fontconfig"]
+        }
+    }
+}

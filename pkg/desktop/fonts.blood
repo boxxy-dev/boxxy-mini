@@ -1,0 +1,40 @@
+/// The fonts that are installed.
+namespace bx.desktop
+
+@derive(std.Eq, std.Show)
+pub struct Family { pub name: str, pub monospaced: bool }
+
+/// Fontconfig, which knows all fonts.
+pub extern service Fonts {
+    priv fn list(mut out: [u8]) -> i64 = "bx_fonts_list"
+}
+
+/// Room for a few thousand fonts.
+priv const ROOM: u64 = 1_048_576
+
+/// Every installed family by name. It takes a few milliseconds, so ask when a list opens, not while
+/// drawing.
+pub fn families() -> Vec<Family> needs { Fonts } {
+    let out = Vec.filled<u8>(ROOM, 0)
+    let n = Fonts.list(mut out)
+    if n <= 0 { return [] }
+    read_families(std.text.from_utf8_lossy(out.view_of()[0..n.to_u64()]))
+}
+
+fn read_families(text: str) -> Vec<Family> {
+    let out: Vec<Family> = []
+    let at: Map<str, u64> = Map.new()
+    for part in text.split("\0") {
+        if part.len() < 2 || part.starts_with("-.") || part.starts_with("m.") { continue }
+        let name = part[1..].clone()
+        let monospaced = part.starts_with("m")
+        if at.lookup(name) is .Some(i) {
+            if monospaced { out[i].monospaced = true }
+            continue
+        }
+        at.insert(name.clone(), out.len())
+        out.push(Family { name, monospaced })
+    }
+    out.sort_by { a, b => std.text.lower(a.name).cmp(std.text.lower(b.name)) }
+    out
+}

@@ -1,0 +1,28 @@
+/// Messages outside of the window, through the desktop's notification service.
+namespace bx.desktop
+
+/// How the program introduces itself: its name, and the id of its `.desktop` file, which is also the
+/// name of its icon.
+pub struct Sender { pub name: str, pub id: str }
+
+/// The user clicked a message. `token` lets the window come to the front.
+@derive(std.Eq, std.Show)
+pub struct Click { pub key: u64, pub token: str }
+
+pub extern service Notifier {
+    priv fn send(@ptr app: [u8], @ptr id: [u8], key: u64, @ptr title: [u8], @ptr text: [u8]) -> i32 = "bx_notify_send"
+}
+
+/// Shows a message, or replaces the last one with the same `key`. False if nothing can show it.
+pub fn Watch.notify(w: Watch, from: Sender, key: u64, title: str, text: str) -> bool needs { Notifier } {
+    w.fd >= 0 && Notifier.send(ended(from.name), ended(from.id), key, ended(title), ended(escape(text))) == 1
+}
+
+/// The message that the user clicked last, once.
+pub fn Watch.take_click(mut w: Watch) -> Option<Click> { std.mem.replace(mut w.click, .None) }
+
+/// D-Bus closes the connection over a zero byte inside, or text that isn't UTF-8.
+priv fn ended(text: str) -> Vec<u8> { std.bytes.of_str("${text.replace("\0", "")}\0") }
+
+/// The text may have markup, so what looks like it has to be escaped.
+fn escape(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
