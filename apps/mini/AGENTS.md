@@ -19,6 +19,7 @@ The `boxxy-mini` program. It puts the packages together and does little else.
 - `Reset Everything` deletes only the names in `OWN_FILES`. Add what the program newly writes into its settings folder.
 - A scene that Boxxy has too carries the same name, so `./dev compare` can check them against each other.
 - `--snap` reads and writes no settings, so a picture is the same on every machine.
+- The app's icon is `logo.svg`: a terminal with the drop of Blood's logo as its cursor. After changing it, draw it with `rsvg-convert -w 256 -h 256` and put the PNG into `generated/logo.blood`.
 - Name, app ID, folders, socket and update address are set here and passed to the packages.
 - Passes messages between feature packages, because they don't know each other.
 - Its `Features` are the extension of `shell`.

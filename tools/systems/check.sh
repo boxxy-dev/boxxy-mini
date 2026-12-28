@@ -13,7 +13,11 @@ for image in "$@"; do
     PACKAGES="$(packages_of "$image")" BIND="$PWD/dist:/dist $out:/out" tools/systems/run.sh "$image" unshare --user --map-user=1000 --map-group=1000 bash -euc '
         export HOME=/tmp/home XDG_RUNTIME_DIR=/tmp/run BOXXY_MINI_RELEASE_URL=file:///dist
         mkdir -p $HOME $XDG_RUNTIME_DIR; chmod 700 $XDG_RUNTIME_DIR; cd
+        # An index of icons from before, which desktops trust while it is newer than its folder.
+        icons=$HOME/.local/share/icons/hicolor
+        mkdir -p $icons/256x256/apps; touch $icons/icon-theme.cache; sleep 1.1
         sh /dist/install.sh
+        [ $icons -nt $icons/icon-theme.cache ]
         # Again, over itself.
         sh /dist/install.sh >/dev/null
         export PATH=$HOME/.local/bin:$PATH

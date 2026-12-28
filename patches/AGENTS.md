@@ -14,6 +14,7 @@ Changes we need in Blood until upstream has them. Blood takes issues, but no out
 | `blood/0008-live-blur.patch` | Turns the desktop blur of an open window on and off (`ui.set_window_blur`) | Not checked |
 | `blood/0009-window-drag.patch` | Drags something from one window of the program to another (`ui.begin_window_drag`, `ui.window_drag`). Wayland tells no window where the others are, so the desktop carries an offer that only this process knows | Not checked |
 | `blood/0010-activate-window.patch` | Brings a window to the front with the permission of whoever asked for it (`ui.activate_window`, `xdg_activation_v1`). Wayland only | Not checked |
+| `blood/0011-smooth-triangles.patch` | Smooth edges of triangles on Linux, which the round and pointed ends of Powerline prompts are made of | [#9671](https://github.com/anomalyco/blood/issues/9671), still open in `0.0.26` |
 
 `tools/setup.sh` applies them all, then adds the headers of `wgpu-native`, which a package used by another project has to bring along.
 
@@ -33,5 +34,5 @@ Changes we need in Blood until upstream has them. Blood takes issues, but no out
   ```
 - Files in `third_party/` come from `wayland-scanner`. Generate them again, never edit them.
 - Demos go into `ui.examples` and don't use `ui.app`: as soon as another package in Blood depends on it, Blood refuses `ui.app`'s own guide.
-- Before writing or updating a patch, check Blood's `dev` and the issue. Drop a patch once upstream has the feature.
+- Before writing or updating a patch, check Blood's `dev` and the issue. Drop a patch once upstream has the feature, and only after its own test passes without it.
 - Keep this table up to date.

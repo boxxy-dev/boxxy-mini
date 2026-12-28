@@ -1,0 +1,299 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Boxxy Mini <boxxy@localhost>
+Date: Thu, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH] ui.linux: smooth triangle edges
+
+---
+ pkg/ui/AGENTS.md                     |  2 +-
+ pkg/ui/README.md                     |  2 +-
+ pkg/ui/linux/shaders.wgsl.inc        | 62 ++++++++++++++++++-------
+ pkg/ui/linux/wgpu_linux.c            |  4 +-
+ pkg/ui/linux_shell_tests.blood       | 68 ++++++++++++++++++++++++++++
+ pkg/ui/terminal/cell_art.blood       | 11 +++--
+ pkg/ui/terminal/cell_art_tests.blood |  6 +--
+ 7 files changed, 129 insertions(+), 26 deletions(-)
+
+diff --git a/pkg/ui/AGENTS.md b/pkg/ui/AGENTS.md
+index 2497b1e..79e1879 100644
+--- a/pkg/ui/AGENTS.md
++++ b/pkg/ui/AGENTS.md
+@@ -120,7 +120,7 @@ Retained UI toolkit layered over `abi`, `color`, `gpu`, `motion`, `ui.authority`
+   `dropped` counter (read via `Ctx.dropped()`, copied to the public `Rec.dropped`, and reset
+   by `Ctx.begin`) and are reported by `ui.lint_layout` as `LayoutRule.CanvasOverflow`.
+   `ui.engine.TRI_SHARP_AB`/`TRI_SHARP_BC`/`TRI_SHARP_CA` request exact top-left shared-edge coverage
+-  on Metal and D3D12; Linux `wgpu` ignores them and does not antialias exposed triangle edges.
++  on Metal, D3D12 and Linux `wgpu`, and every other edge is antialiased.
+ - **Commands** — `cmds.after(delay, msg)` clamps negative durations to zero; `cmds.focus(key)` works in the same update that reveals an enabled target (dispatch refreshes the draft declaration before running effects), or clears focus when passed `ui.Id.none()`. Consecutive `cmds.send` calls drain depth-first (FIFO within each frame) before `draw`, stopping at any non-`Send` effect so `cmds.focus`/`animate`/`authority` still see the refreshed draft declaration.
+ - **Single-line `TextField`** — `set`, `paste`, and `commit` normalize through `ui.field_single_line` (tabs and line breaks — CR, LF, CRLF as one, U+0085, U+2028, U+2029 — become spaces; other C0, DEL, and C1 controls are dropped). `set` moves the caret to the end and clears undo/redo; a changing `paste` adds a separate undo step and clears redo (pre-edit values exceeding `ui.FIELD_HISTORY_BYTES` clear the entire undo stack instead of being retained), and an empty normalized paste returns `.Handled` without changing selection.
+ - **Two-layer rendering & frost** — frames render in two layers (base and `Style.overlay: true`), each assigning ascending 8-bit draw bands (`0..=ui.engine.MAX_DRAW_BAND`, 255) and advancing the band when a later lower-rank primitive overlaps an earlier higher-rank primitive's clipped bounds, so `quad -> tri -> image -> stroke -> icon -> glyph` holds within each band (or once band 255 saturates). On macOS and Linux (`UI_CAP_QUAD_FROST`, bit 18), `ui.engine.QUAD_FROST` blurs the base layer once between the base pass and the overlay render pass, paints the `PIPE_FROST` backdrops before the overlay bands in that same pass, applies only to overlay quads, caps at `MAX_FROSTED` (8) per frame, skips `kind == 1`, opaque `kind == 0` (`fill[3] >= 0.996`), frost alpha not `> 0.004`, and sub-1 pt extents, and uses per-corner `radii`. Linux (`linux/wgpu_linux.c`) blurs in overlay order and again when a frosted quad overlaps an earlier one, so a menu also blurs the dialog under it.
+diff --git a/pkg/ui/README.md b/pkg/ui/README.md
+index a57f739..a327835 100644
+--- a/pkg/ui/README.md
++++ b/pkg/ui/README.md
+@@ -273,7 +273,7 @@ test "clicking Add counts up" {
+   are not delivered.
+ - Single-line text fields turn tabs and line breaks into spaces and drop other control characters.
+ - The `frost` style works on macOS and Linux. It needs `overlay: true` and a fill that is not fully opaque, and at most 8 frosted nodes draw per frame.
+-- On Linux there is no screen reader support, no input method under Wayland, and no horizontal scrolling. Triangle edges are not antialiased.
++- On Linux there is no screen reader support, no input method under Wayland, and no horizontal scrolling.
+ 
+ ## Further reading
+ 
+diff --git a/pkg/ui/linux/shaders.wgsl.inc b/pkg/ui/linux/shaders.wgsl.inc
+index 51d1b3f..5f29b45 100644
+--- a/pkg/ui/linux/shaders.wgsl.inc
++++ b/pkg/ui/linux/shaders.wgsl.inc
+@@ -975,29 +975,59 @@ fn frost_fs(in: QuadVOut) -> @location(0) vec4<f32> {
+     return vec4<f32>(ign_dither_srgb(in.pos.xy, col), col.a);
+ }
+ 
+-// Premultiplied linear corner colors. Fixed-function rasterization owns shared
+-// edges; a diagonal never double blends when a gradient spans two triangles.
++fn cross2(a: vec2<f32>, b: vec2<f32>) -> f32 { return a.x * b.y - a.y * b.x; }
++
++fn tri_edge_cov(d: f32, e: vec2<f32>, sgn: f32, aa: f32, sharp: bool) -> f32 {
++    if (!sharp) { return clamp(0.5 + d / (2.0 * aa), 0.0, 1.0); }
++    let dir = e * sgn;
++    let tl = dir.y < 0.0 || (dir.y == 0.0 && dir.x > 0.0);
++    return select(0.0, 1.0, d > 0.0 || (d == 0.0 && tl));
++}
++
++// One Gouraud-shaded triangle over its padded bounding quad for analytical edge AA. TRI_SHARP_*
++// edges give each pixel to one side only, so neighbors that share one leave no seam.
+ @group(0) @binding(8) var<storage, read> triangles: array<TriInst>;
+ struct TriVOut {
+-    @builtin(position) pos: vec4f,
+-    @location(0) pt: vec2f,
+-    @location(1) color: vec4f,
+-    @location(2) @interpolate(flat) clip_ix: u32,
++    @builtin(position) pos: vec4<f32>,
++    @location(0) @interpolate(flat) iid: u32,
+ }
+ @vertex
+-fn tri_vs(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> TriVOut {
+-    let t = triangles[i];
+-    let pt = array<vec2f,3>(t.a,t.b,t.c)[v];
+-    let color = array<vec2u,3>(t.ink_a,t.ink_b,t.ink_c)[v];
+-    return TriVOut(to_ndc(pt),pt,f16x4(color),t.info.x);
++fn tri_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> TriVOut {
++    let t = triangles[iid];
++    let lo = min(t.a, min(t.b, t.c)) - 1.5;
++    let hi = max(t.a, max(t.b, t.c)) + 1.5;
++    return TriVOut(to_ndc(mix(lo, hi, unit_quad(vid))), iid);
+ }
+ @fragment
+-fn tri_fs(in: TriVOut) -> @location(0) vec4f {
+-    let slot = in.clip_ix & 0xffffu;
++fn tri_fs(in: TriVOut) -> @location(0) vec4<f32> {
++    let t = triangles[in.iid];
++    let pt = frag_pt(in.pos.xy);
++    let aa = 0.5 / max(u.scale, 1.0);
++    let slot = t.info.x & 0xffffu;
+     var clip_cov = 1.0;
+-    if (in.clip_ix != 0xffffffffu && slot < arrayLength(&clips)) {
+-        clip_cov = clip_coverage(clips[slot], frag_pt(in.pos.xy), 0.5 / max(u.scale, 1.0));
++    if (t.info.x != 0xffffffffu && slot < arrayLength(&clips)) {
++        clip_cov = clip_coverage(clips[slot], pt, aa);
+         if (clip_cov <= 0.0005) { discard; }
+     }
+-    return paint(in.color) * clip_cov;
++    let e0 = t.b - t.a;
++    let e1 = t.c - t.b;
++    let e2 = t.a - t.c;
++    let area2 = cross2(e0, t.c - t.a);
++    if (abs(area2) < 1e-5) { discard; }
++    let sgn = select(-1.0, 1.0, area2 >= 0.0);
++    let fl = t.info.y;
++    let c0 = tri_edge_cov(sgn * cross2(e0, pt - t.a) / max(length(e0), 1e-5), e0, sgn, aa, (fl & 8u) != 0u);
++    let c1 = tri_edge_cov(sgn * cross2(e1, pt - t.b) / max(length(e1), 1e-5), e1, sgn, aa, (fl & 16u) != 0u);
++    let c2 = tri_edge_cov(sgn * cross2(e2, pt - t.c) / max(length(e2), 1e-5), e2, sgn, aa, (fl & 32u) != 0u);
++    let cov = min(c0, min(c1, c2)) * clip_cov;
++    if (cov <= 0.0005) { discard; }
++    let wa = cross2(e1, pt - t.b) / area2;
++    let wc = cross2(e0, pt - t.a) / area2;
++    var w = max(vec3<f32>(wa, 1.0 - wa - wc, wc), vec3<f32>(0.0));
++    w /= max(w.x + w.y + w.z, 1e-6);
++    let col = (f16x4(t.ink_a) * w.x + f16x4(t.ink_b) * w.y + f16x4(t.ink_c) * w.z) * cov;
++    if (col.a <= 0.0005) { discard; }
++    let ink = paint(col);
++    if (all(t.ink_a == t.ink_b) && all(t.ink_a == t.ink_c)) { return ink; }
++    return vec4<f32>(ign_dither_srgb(in.pos.xy, ink), ink.a);
+ }
+diff --git a/pkg/ui/linux/wgpu_linux.c b/pkg/ui/linux/wgpu_linux.c
+index 16b816b..c49b02c 100644
+--- a/pkg/ui/linux/wgpu_linux.c
++++ b/pkg/ui/linux/wgpu_linux.c
+@@ -1379,7 +1379,7 @@ static void draw_layer(
+         if (!rp) return;
+         if (t_count) {
+             wgpuRenderPassEncoderSetPipeline(rp, g->tri_pso);
+-            wgpuRenderPassEncoderDraw(rp, 3, t_count, 0, t_start);
++            wgpuRenderPassEncoderDraw(rp, 6, t_count, 0, t_start);
+         }
+         draw_images(g, rp, i_start, i_count);
+         draw(rp, g->stroke_pso, s_start, s_count);
+@@ -1403,7 +1403,7 @@ static void draw_layer(
+             uint32_t t_end = ui_tri_band_end(g->tris, ti, te, b);
+             if (t_end > ti) {
+                 wgpuRenderPassEncoderSetPipeline(rp, g->tri_pso);
+-                wgpuRenderPassEncoderDraw(rp, 3, t_end - ti, 0, ti);
++                wgpuRenderPassEncoderDraw(rp, 6, t_end - ti, 0, ti);
+             }
+             ti = t_end;
+         }
+diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
+index e886ead..cbba889 100644
+--- a/pkg/ui/linux_shell_tests.blood
++++ b/pkg/ui/linux_shell_tests.blood
+@@ -8473,6 +8473,74 @@ int main(void) {
+     }
+ }
+ 
++test "Linux triangles have smooth outer edges, and no seams where sharp ones meet" {
++    if std.os.target_os() != 0 { return }
++    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
++        let probe = r##"#define _POSIX_C_SOURCE 200809L
++#include <assert.h>
++#include <webgpu/webgpu.h>
++#include "pkg/ui/linux/wgpu_linux.c"
++
++enum { W = 64, H = 64, SEGS = 8, SHARP_AB = 8, SHARP_CA = 32 };
++static uint8_t px[W * H * 4 * 4];
++static const float COS[SEGS + 1] = { 0, 0.38268343f, 0.70710678f, 0.92387953f, 1, 0.92387953f, 0.70710678f, 0.38268343f, 0 };
++static const float SIN[SEGS + 1] = { -1, -0.92387953f, -0.70710678f, -0.38268343f, 0, 0.38268343f, 0.70710678f, 0.92387953f, 1 };
++static float across(float ax, float ay, float bx, float by) { return ax * by - ay * bx; }
++
++int main(void) {
++    const float scales[4] = { 1.0f, 1.25f, 1.5f, 2.0f };
++    const blood_f16x4 white = { 1, 1, 1, 1 };
++    QuadInst back = { .rect = { 0, 0, W, H }, .fill = { 0, 0, 0, 1 } };
++    for (int k = 0; k < 4; k++) {
++        float s = scales[k];
++        UiGpu *g = ui_gpu_create(NULL, W, H, s);
++        assert(g);
++        int pw = (int)g->px_w, ph = (int)g->px_h;
++        assert((size_t)pw * (size_t)ph * 4 <= sizeof(px));
++        // Half circles as ui.terminal draws them, in cells of many sizes.
++        for (int size = 0; size < 24; size++) {
++            float cw = 7.0f + 0.4f * (float)size, cy = 8.0f + 0.7f * (float)size, x = 10, y = 6;
++            TriInst t[SEGS] = { 0 };
++            for (int i = 0; i < SEGS; i++) {
++                t[i] = (TriInst){
++                    .a = { x, y + cy }, .b = { x + cw * COS[i], y + cy + cy * SIN[i] }, .c = { x + cw * COS[i + 1], y + cy + cy * SIN[i + 1] },
++                    .ink_a = white, .ink_b = white, .ink_c = white, .meta = { 0xffffffffu, SHARP_AB | SHARP_CA, 0, 0 },
++                };
++            }
++            assert(ui_gpu_render_scene(g, t, SEGS, &back, 1, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 0.0f) > 0);
++            assert(ui_gpu_read_pixels(g, px, sizeof(px)) == (uint64_t)pw * (uint64_t)ph * 4);
++            int partly = 0;
++            for (int j = 0; j < ph; j++) {
++                for (int i = 0; i < pw; i++) {
++                    float qx = ((float)i + 0.5f) * W / (float)pw, qy = ((float)j + 0.5f) * H / (float)ph;
++                    // The distance in pixels to the outer edge of the triangle whose slice this is: positive inside.
++                    float d = -1e9f;
++                    for (int n = 0; n < SEGS; n++) {
++                        float rx = qx - x, ry = qy - y - cy;
++                        if (across(t[n].b[0] - x, t[n].b[1] - y - cy, rx, ry) < 0 || across(t[n].c[0] - x, t[n].c[1] - y - cy, rx, ry) > 0) continue;
++                        float ex = t[n].c[0] - t[n].b[0], ey = t[n].c[1] - t[n].b[1];
++                        d = fmaxf(d, across(ex, ey, qx - t[n].b[0], qy - t[n].b[1]) / hypotf(ex, ey) * s);
++                    }
++                    float side = (qx - x) * s;
++                    int v = px[(j * pw + i) * 4 + 1];
++                    if (side > 0.01f && d > 0.51f) assert(v == 255);
++                    if (side < -0.01f || d < -0.51f) assert(v == 0);
++                    if (v > 0 && v < 255) partly++;
++                }
++            }
++            assert(partly > 12);
++        }
++        ui_gpu_destroy(g);
++    }
++    return 0;
++}
++"##
++        let .Some(ran) = run_gpu_probe(probe)? else { return }
++        assert ran.status is .Code(0)
++        assert !ran.stderr.contains("ui wgpu error")
++    }
++}
++
+ test "opening a Linux window with no Vulkan adapter returns NULL before creating a surface" {
+     if std.os.target_os() != 0 { return }
+     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+diff --git a/pkg/ui/terminal/cell_art.blood b/pkg/ui/terminal/cell_art.blood
+index 8e6ffd4..fb23704 100644
+--- a/pkg/ui/terminal/cell_art.blood
++++ b/pkg/ui/terminal/cell_art.blood
+@@ -430,6 +430,10 @@ priv fn ca_braille_art(cp: u32, cw: f32, ch: f32, mut out: ArtList) {
+ priv fn ca_push_half_circle(mut out: ArtList, cw: f32, ch: f32, faces_right: bool) {
+     let cy: f32 = ch * 0.5
+     let center_x: f32 = if faces_right { 0.0 } else { cw }
++    // All slices meet in one point. On the center of a pixel, rounding could give that pixel to a slice
++    // although the rest of the flat side leaves it out, or the other way around. A hair to the left it
++    // goes where pixels on an edge go.
++    let hub_x: f32 = center_x - 0.002
+     let i: u64 = 0u64
+     while i < ca_HALF_CIRCLE_SEGS {
+         let c0: f32 = ca_HALF_CIRCLE_COS[i]
+@@ -441,15 +445,16 @@ priv fn ca_push_half_circle(mut out: ArtList, cw: f32, ch: f32, faces_right: boo
+         let x2: f32 = if faces_right { cw * c1 } else { cw - cw * c1 }
+         let y2: f32 = cy + cy * s1
+         let spoke_flags: u32 = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA
+-        out.push(ArtPrim.Tri { x0: center_x, y0: cy, x1: x1, y1: y1, x2: x2, y2: y2, flags: spoke_flags })
++        out.push(ArtPrim.Tri { x0: hub_x, y0: cy, x1: x1, y1: y1, x2: x2, y2: y2, flags: spoke_flags })
+         i += 1u64
+     }
+ }
+ 
++// The flat side of a filled arrow meets the background of the next cell, so it stays sharp.
+ priv fn ca_powerline_art(cp: u32, cw: f32, ch: f32, t: f32, mut out: ArtList) {
+     let cy: f32 = ch * 0.5
+     if cp == 0xe0b0u32 {
+-        out.push(ArtPrim.Tri { x0: 0.0, y0: 0.0, x1: 0.0, y1: ch, x2: cw, y2: cy })
++        out.push(ArtPrim.Tri { x0: 0.0, y0: 0.0, x1: 0.0, y1: ch, x2: cw, y2: cy, flags: ui.engine.TRI_SHARP_AB })
+         return
+     }
+     if cp == 0xe0b1u32 {
+@@ -458,7 +463,7 @@ priv fn ca_powerline_art(cp: u32, cw: f32, ch: f32, t: f32, mut out: ArtList) {
+         return
+     }
+     if cp == 0xe0b2u32 {
+-        out.push(ArtPrim.Tri { x0: cw, y0: 0.0, x1: cw, y1: ch, x2: 0.0, y2: cy })
++        out.push(ArtPrim.Tri { x0: cw, y0: 0.0, x1: cw, y1: ch, x2: 0.0, y2: cy, flags: ui.engine.TRI_SHARP_AB })
+         return
+     }
+     if cp == 0xe0b3u32 {
+diff --git a/pkg/ui/terminal/cell_art_tests.blood b/pkg/ui/terminal/cell_art_tests.blood
+index 9c8a81e..ff53af4 100644
+--- a/pkg/ui/terminal/cell_art_tests.blood
++++ b/pkg/ui/terminal/cell_art_tests.blood
+@@ -228,7 +228,7 @@ test "block element braille and powerline spot checks" {
+     assert pw.len() == 1u64
+     if pw.get(0u64) is .Some(tp) {
+         match tp {
+-            .Tri { x2, y2, flags, .. } => assert x2 == 8.0 && y2 == 8.0 && flags == 0u32,
++            .Tri { x2, y2, flags, .. } => assert x2 == 8.0 && y2 == 8.0 && flags == ui.engine.TRI_SHARP_AB,
+             _ => assert false,
+         }
+     } else {
+@@ -241,7 +241,7 @@ test "block element braille and powerline spot checks" {
+     while ri < pwr.len() {
+         if pwr.get(ri) is .Some(tp) {
+             match tp {
+-                .Tri { x0, y0, flags, .. } => assert x0 == 0.0 && y0 == 8.0 && flags == want_spokes,
++                .Tri { x0, y0, flags, .. } => assert x0 < 0.0 && x0 > -0.01 && y0 == 8.0 && flags == want_spokes,
+                 _ => assert false,
+             }
+         } else {
+@@ -253,7 +253,7 @@ test "block element braille and powerline spot checks" {
+     assert pwl.len() == 8u64
+     if pwl.get(0u64) is .Some(tp) {
+         match tp {
+-            .Tri { x0, y0, flags, .. } => assert x0 == 8.0 && y0 == 8.0 && flags == want_spokes,
++            .Tri { x0, y0, flags, .. } => assert x0 < 8.0 && x0 > 7.99 && y0 == 8.0 && flags == want_spokes,
+             _ => assert false,
+         }
+     } else {
+-- 
+2.98.0
+

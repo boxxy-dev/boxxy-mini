@@ -33,6 +33,8 @@ extras() {
 
 refresh() {
     if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database -q "$DATA/applications" || true; fi
+    # Desktops trust an old icon-theme.cache, and miss our icon, until its folder is newer.
+    if [ -d "$DATA/icons/hicolor" ]; then touch "$DATA/icons/hicolor" || true; fi
 }
 
 uninstall() {

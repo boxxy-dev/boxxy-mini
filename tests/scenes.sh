@@ -10,7 +10,10 @@ for scene in $(build/boxxy-mini --list-scenes); do
     build/boxxy-mini --ephemeral --scene "$scene" --snap "build/scenes/$scene.png" || failed=1
     [ -s "build/scenes/$scene.png" ] || { echo "scenes: $scene drew nothing" >&2; failed=1; continue; }
     [ -f "tests/pictures/$scene.png" ] || continue
-    build/compare "tests/pictures/$scene.png" "build/scenes/$scene.png" --allow 0.1 >/dev/null 2>"build/scenes/$scene.txt" && continue
+    # The ends of a prompt are so small that jagged ones stay below the usual limit.
+    allow=0.1
+    [ "$scene" != terminal-prompt ] || allow=0.003
+    build/compare "tests/pictures/$scene.png" "build/scenes/$scene.png" --allow $allow >/dev/null 2>"build/scenes/$scene.txt" && continue
     build/compare "tests/pictures/$scene.png" "build/scenes/$scene.png" --sheet "build/scenes/$scene-sheet.png" 2>/dev/null || true
     echo "scenes: $scene changed: $(cat "build/scenes/$scene.txt"). See build/scenes/$scene-sheet.png" >&2
     failed=1
