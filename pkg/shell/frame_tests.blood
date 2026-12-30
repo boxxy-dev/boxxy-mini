@@ -137,6 +137,16 @@ test "the empty part of the header bar moves the window" {
     assert r.f.asks == [.Move]
 }
 
+test "the header bar is as see-through as the terminal, but solid in the tactile style" {
+    let r = Rig.new(1)
+    for style in [bx.theme.Style.Tactile, .Soft, .Glass] {
+        for opacity in [1.0f64, 0.5] {
+            r.f.configure(bx.settings.Settings { opacity }, bx.theme.Theme { style, ..bx.theme.boxxy_dark() }, 1.0)
+            assert r.f.header_fill().a == if style == .Tactile { 1.0 } else { opacity.to_f32() }
+        }
+    }
+}
+
 test "the menu of a tab names it, and the terminal gets the keyboard back" {
     let r = Rig.new(2)
     r.press_tab(2, .Right)

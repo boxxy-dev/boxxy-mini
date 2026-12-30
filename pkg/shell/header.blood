@@ -23,11 +23,15 @@ fn icon_of(k: bx.procs.Kind) -> Option<bx.icons.Icon> {
     })
 }
 
+priv fn Frame.below_header<E>(f: Frame<E>) -> bx.theme.Color { if f.shown() is .Some(i) { f.live[i].pane.background() } else { f.kit.tokens.window } }
+
+/// As see-through as the terminal where the header bar continues it, and solid in other styles.
+fn Frame.header_fill<E>(f: Frame<E>) -> bx.theme.Color { if f.kit.tokens.header_continues_terminal() { f.below_header() } else { f.kit.tokens.header } }
+
 fn Frame.header_view<E, M>(f: Frame<E>, l: Layout, mut v: ui.View<Event<M>>) {
-    let clear = f.settings.opacity < 1.0
-    let below = if f.shown() is .Some(i) { f.live[i].pane.background() } else { f.kit.tokens.window }
+    let below = f.below_header()
     let t = f.kit.tokens.with_header_like(below.alpha(1.0))
-    let back = if clear { below } else { t.header }
+    let back = f.header_fill()
     v.row("header", ui.Box { h: .Fixed(HEADER), gap: GAP, align: .Center, pad: ui.Insets.xy(PAD, 0.0), style: v.style(fill(back)) }) { mut v =>
         f.window_buttons(f.buttons.leading, t, mut v)
         f.header_button("sidebar", .DockLeft, "Toggle Sidebar", t, .Sidebar, mut v)
