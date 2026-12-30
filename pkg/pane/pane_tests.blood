@@ -306,3 +306,29 @@ test "a new size shows itself for a second, but not the first one" {
     let (top, _, _) = bar.thumb()
     assert bar.is_bar_shown() && top == 0.0
 }
+
+test "output that waits for the window keeps nothing awake, and shows all at once" {
+    let p = a_pane(20, 4)
+    p.show("$$ ", 0)
+    p.state.dirty = false
+    let actions: Vec<ui.terminal.PaneAction> = []
+    for word in ["one ", "two ", "three"] { p.state.feed_deferred(std.bytes.of_str(word), 5, mut actions) }
+    p.note_screen()
+    assert p.state.has_pending_snapshot() && !p.state.dirty && p.next_wake(5) is .None
+    assert p.state.snap.rows[0].runs[0].text == "$$ "
+    p.show_output()
+    assert !p.state.has_pending_snapshot() && p.state.dirty
+    assert p.state.snap.rows[0].runs[0].text == "$$ one two three"
+}
+
+test "a finished picture shows even if the program already pauses for the next" {
+    let p = a_pane(20, 4)
+    let actions: Vec<ui.terminal.PaneAction> = []
+    for piece in ["\x1b[?2026h\x1b[Hfirst\x1b[?2026l", "\x1b[?2026h\x1b[Hsecond"] {
+        p.show_before_pause(std.bytes.of_str(piece))
+        p.state.feed_deferred(std.bytes.of_str(piece), 5, mut actions)
+    }
+    p.show_output()
+    assert p.state.snap.rows[0].runs[0].text == "first"
+    assert !p.state.has_pending_snapshot() && p.next_wake(5) is .Some(_)
+}

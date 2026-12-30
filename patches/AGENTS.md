@@ -16,6 +16,7 @@ Changes we need in Blood until upstream has them. Blood takes issues, but no out
 | `blood/0010-activate-window.patch` | Brings a window to the front with the permission of whoever asked for it (`ui.activate_window`, `xdg_activation_v1`). Wayland only | Not checked |
 | `blood/0011-smooth-triangles.patch` | Smooth edges of triangles on Linux, which the round and pointed ends of Powerline prompts are made of | [#9671](https://github.com/anomalyco/blood/issues/9671), still needed in `0.0.28` |
 | `blood/0012-hold-frames.patch` | Lets the loop go on while the desktop shows the last frame, instead of stopping it (`ui.frame_waits`, `Runner.hold`). Wayland only | None found |
+| `blood/0013-fast-unicode.patch` | Faster ways in `vt` for arrows over letters, flags, hearts, Hebrew and Arabic, with the same result as the slow ones | None found |
 
 `tools/setup.sh` applies them all, then adds the headers of `wgpu-native`, which a package used by another project has to bring along.
 

@@ -220,8 +220,6 @@ priv fn run_windows(place: bx.core.Place, scene: Option<Scene>, move kept: Memor
             wake = sooner(wake, state.windows[i].frame.next_wake())
             if state.windows[i].dirty { r.invalidate(state.windows[i].id) }
             state.windows[i].dirty = false
-            // While the desktop shows the last frame, programs go on writing.
-            r.hold(state.windows[i].id, ui.frame_waits(r.window_handle(state.windows[i].id)))
         }
         state.wake = wake
     }
@@ -316,6 +314,9 @@ priv fn Shared.work(m: Shared, mut r: ui.app.Runner<u64, Sent>, mut state: State
     let id = state.windows[i].id
     let .Some(info) = r.window(id) else { return }
     if !state.windows[i].is_open { return }
+    // While the desktop shows the last frame, programs go on writing.
+    let waits = ui.frame_waits(r.window_handle(id))
+    r.hold(id, waits)
     let dirty = false
     let color = state.windows[i].frame.kit.tokens.window_text.rgb().hex()
     if state.windows[i].ink != color || state.windows[i].scale != info.scale {
@@ -332,7 +333,7 @@ priv fn Shared.work(m: Shared, mut r: ui.app.Runner<u64, Sent>, mut state: State
         fill_scene(mut state.windows[i].frame, s)
     }
     let _ = r.with_window(id, |mut w| {
-        if state.windows[i].frame.work(mut runs, mut w, |size, folder, command| -> Option<bx.launch.Order> { if m.scene is .Some(_) { .None } else { .Some(order(m.place, m.kept.settings, size, folder, command)) } }) { dirty = true }
+        if state.windows[i].frame.work(mut runs, mut w, !waits, |size, folder, command| -> Option<bx.launch.Order> { if m.scene is .Some(_) { .None } else { .Some(order(m.place, m.kept.settings, size, folder, command)) } }) { dirty = true }
         if state.windows[i].frame.ext.bookmarks.work(mut w) { dirty = true }
         load_logo(mut state.windows[i].frame, mut w)
         if state.windows[i].frame.ext.prefs.work(mut w, TERMINAL_FACES + 4) { dirty = true }

@@ -1,0 +1,246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Boxxy Mini <boxxy@localhost>
+Date: Thu, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH] vt: faster marks over symbols, flags, Hebrew and Arabic
+
+---
+ pkg/vt/feed.blood               | 27 ++++++++++++--
+ pkg/vt/ops.blood                | 27 +++++++++++---
+ pkg/vt/perf_regress_tests.blood | 65 +++++++++++++++++++++++++++++++++
+ 3 files changed, 110 insertions(+), 9 deletions(-)
+
+diff --git a/pkg/vt/feed.blood b/pkg/vt/feed.blood
+index c9a68ac..adb8571 100644
+--- a/pkg/vt/feed.blood
++++ b/pkg/vt/feed.blood
+@@ -1321,6 +1321,7 @@ priv fn utf8_is_fast_emoji_wide(cp: u32) -> bool {
+ priv fn utf8_fast_width_general(cp: u32, grapheme_cluster: bool) -> u64 {
+     if cp >= 0x1F000u32 {
+         if utf8_is_fast_emoji_wide(cp) { return 2u64 }
++        if cp == 0x1F3F3u32 { return 1u64 }
+         if cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32 {
+             return if grapheme_cluster { 0u64 } else { 2u64 }
+         }
+@@ -1347,6 +1348,7 @@ priv fn utf8_fast_width_general(cp: u32, grapheme_cluster: bool) -> u64 {
+         || (cp >= 0x0370u32 && cp <= 0x0482u32)
+         || (cp >= 0x048Au32 && cp <= 0x052Fu32)
+         || (cp >= 0x2010u32 && cp <= 0x2027u32)
++        || (cp >= 0x2190u32 && cp <= 0x2319u32)
+         || (cp >= 0x2500u32 && cp <= 0x259Fu32)
+         || (cp >= 0x2800u32 && cp <= 0x28FFu32)
+         || cp == 0x2713u32
+@@ -1409,6 +1411,18 @@ priv fn is_fast_cjk_hangul_3(c0: u8, c1: u8, c2: u8) -> bool {
+     c1 == 0x80u8 && c2 <= 0xA9u8
+ }
+ 
++/// Return true when the valid pair `(c0, c1)` (`c0` in `0xD7..=0xDB`) is a Hebrew or Arabic letter or
++/// digit of width 1, and none of the marks between them.
++@inline(always)
++@overflow(wrap)
++priv fn utf8_is_rtl_letter_2(c0: u8, c1: u8) -> bool {
++    (c0 == 0xD8u8 && c1 >= 0xA0u8)
++        || (c0 == 0xD9u8 && (c1 <= 0x8Au8 || (c1 >= 0xA0u8 && c1 <= 0xAFu8)))
++        || c0 == 0xDAu8
++        || (c0 == 0xDBu8 && c1 <= 0x95u8)
++        || (c0 == 0xD7u8 && c1 >= 0x90u8 && c1 <= 0xAAu8)
++}
++
+ /// Return true when `(0xE2, c1, c2)` is a valid width-1 box-drawing, block, braille, or
+ /// punctuation sequence (`U+2010..=U+2027`, `U+2500..=U+259F`, `U+2800..=U+28FF`).
+ @inline(always)
+@@ -1634,6 +1648,10 @@ priv fn try_fast_utf8(mut s: Screen, modes: Modes, data: [u8], start: u64, n: u6
+             w0 = 1u64
+         } else if ((c1 ^ 0x80u8) | (c2 ^ 0x80u8)) < 0x40u8 {
+             let dcp: u32 = 0x2000u32 | ((c1 & 0x3Fu8).to_u32() << 6u32) | (c2 & 0x3Fu8).to_u32()
++            if op_is_symbol_mark(dcp) {
++                op_attach_combining_mark(mut s, modes, dcp)
++                return i + 3u64
++            }
+             let dw: u64 = utf8_fast_width_general(dcp, gc)
+             if dw == 0u64 {
+                 screen_put_scalar(mut s, modes, dcp)
+@@ -1819,7 +1837,7 @@ priv fn try_fast_utf8(mut s: Screen, modes: Modes, data: [u8], start: u64, n: u6
+                 last_cp = 0x26A0u32
+                 continue
+             }
+-        } else if b0 >= 0xC2u8 && b0 <= 0xD4u8 {
++        } else if b0 >= 0xC2u8 && b0 <= 0xDBu8 {
+             let c0_col: u64 = col
+             while i + 1u64 < dn && col < sl_len {
+                 let c0: u8 = data[i]
+@@ -1830,7 +1848,7 @@ priv fn try_fast_utf8(mut s: Screen, modes: Modes, data: [u8], start: u64, n: u6
+                     last_cp = c0.to_u32()
+                     continue
+                 }
+-                if c0 < 0xC2u8 || c0 > 0xD4u8 { break }
++                if c0 < 0xC2u8 || c0 > 0xDBu8 { break }
+                 let c1: u8 = data[i + 1u64]
+                 if (c1 & 0xC0u8) != 0x80u8 { break }
+                 let ok: bool = (c0 >= 0xC3u8 && c0 <= 0xCBu8)
+@@ -1839,6 +1857,7 @@ priv fn try_fast_utf8(mut s: Screen, modes: Modes, data: [u8], start: u64, n: u6
+                     || c0 == 0xD3u8
+                     || (c0 == 0xD2u8 && c1 >= 0x8Au8)
+                     || (c0 == 0xD4u8 && c1 <= 0xAFu8)
++                    || (c0 >= 0xD7u8 && utf8_is_rtl_letter_2(c0, c1))
+                 if !ok { break }
+                 let cp: u32 = ((c0 & 0x1Fu8).to_u32() << 6u32) | (c1 & 0x3Fu8).to_u32()
+                 sl[col] = base | cp.to_u64()
+@@ -1849,7 +1868,7 @@ priv fn try_fast_utf8(mut s: Screen, modes: Modes, data: [u8], start: u64, n: u6
+             steps += col - c0_col
+             if i >= dn || col >= sl_len { break }
+             b0 = data[i]
+-            if b0 < 0xC2u8 || b0 > 0xD4u8 { continue }
++            if b0 < 0xC2u8 || b0 > 0xDBu8 { continue }
+         } else if b0 == 0xF0u8 {
+             while i + 3u64 < dn && col + 1u64 < sl_len {
+                 let c0: u8 = data[i]
+@@ -1983,7 +2002,7 @@ priv fn try_fast_utf8(mut s: Screen, modes: Modes, data: [u8], start: u64, n: u6
+     s.last_cp = last_cp
+     if col >= cols { s.cursor.col = cols - 1u64; s.cursor.pending_wrap = true } else { s.cursor.col = col }
+     if pend_len > 0u64 {
+-        if pend_cp >= 0x0300u32 && pend_cp <= 0x036Fu32 {
++        if (pend_cp >= 0x0300u32 && pend_cp <= 0x036Fu32) || op_is_symbol_mark(pend_cp) {
+             op_attach_combining_mark(mut s, modes, pend_cp)
+         } else if pend_cp == 0x200Du32 {
+             let z_end: u64 = try_attach_zwj_run(mut s, modes, data, i, dn)
+diff --git a/pkg/vt/ops.blood b/pkg/vt/ops.blood
+index dc2aba8..5b95f1f 100644
+--- a/pkg/vt/ops.blood
++++ b/pkg/vt/ops.blood
+@@ -1563,6 +1563,23 @@ priv fn op_is_ext_pict_w2_fast(cp: u32) -> bool {
+     utf8_is_fast_emoji_wide(cp) || cp == 0x2705 || cp == 0x2728
+ }
+ 
++/// Fast subset of `Extended_Pictographic` scalars of any width: those of `op_is_ext_pict_w2_fast`, and
++/// the narrow ones that common `ZWJ` sequences start with or join, such as the white flag and the heart.
++@inline(always)
++priv fn op_is_ext_pict_fast(cp: u32) -> bool {
++    op_is_ext_pict_w2_fast(cp)
++        || cp == 0x1F3F3u32 || cp == 0x1F441u32 || cp == 0x1F575u32 || cp == 0x1F3CBu32 || cp == 0x1F3CCu32
++        || cp == 0x2640u32 || cp == 0x2642u32 || cp == 0x2695u32 || cp == 0x2696u32
++        || cp == 0x26F9u32 || cp == 0x2708u32 || cp == 0x2764u32
++}
++
++/// Marks at `U+2000` and above that sit over or under their base and never widen it: `U+20D0..=U+20F0`
++/// without the enclosing ones, such as the arrow of a vector.
++@inline(always)
++priv fn op_is_symbol_mark(cp: u32) -> bool {
++    cp >= 0x20D0u32 && cp <= 0x20F0u32 && (cp <= 0x20DCu32 || cp == 0x20E1u32 || cp >= 0x20E5u32)
++}
++
+ /// Fast subset of valid nonzero-width, non-control scalars (`cls` not in `1..=3`, excluding
+ /// `U+E0000+` Control tags) that a Fitzpatrick modifier (`U+1F3FB..=U+1F3FF`, GB9 `Extend`)
+ /// always joins in `std/unicode`.
+@@ -1622,13 +1639,13 @@ priv fn op_measure_join_slice(prev: [u32], cp: u32, method: ui.tokens.WidthMetho
+         let prev_last: u32 = prev[plen - 1u64]
+         let fast_join: bool = if cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32 {
+             op_is_fitz_prev_fast(prev_last)
+-        } else if prev_last == 0x200Du32 && plen >= 2u64 && op_is_ext_pict_w2_fast(cp) {
++        } else if prev_last == 0x200Du32 && plen >= 2u64 && op_is_ext_pict_fast(cp) {
+             let j: u64 = plen - 1u64
+             let matched: bool = false
+             while j > 0u64 {
+                 j -= 1u64
+                 let sc: u32 = prev[j]
+-                if op_is_ext_pict_w2_fast(sc) {
++                if op_is_ext_pict_fast(sc) {
+                     matched = true
+                     break
+                 }
+@@ -1732,9 +1749,9 @@ priv fn op_attach_combining_slow(mut s: Screen, modes: Modes, cp: u32) {
+     let _ = op_attach_to_prev(mut s, modes, cp, false)
+ }
+ 
+-/// Fast path for attaching a Combining Diacritical Mark (`U+0300..=U+036F`) onto a preceding
++/// Fast path for attaching a Combining Diacritical Mark (`U+0300..=U+036F`, `op_is_symbol_mark`) onto a preceding
+ /// narrow cell when `DECLRMM` (`modes.left_right_margin`) is disabled.
+-/// Caller guarantees `cp >= 0x0300u32 && cp <= 0x036Fu32` and `!modes.left_right_margin`.
++/// Caller guarantees `cp >= 0x0300u32 && cp <= 0x036Fu32` or `op_is_symbol_mark(cp)`, and `!modes.left_right_margin`.
+ @inline(always)
+ priv fn op_attach_combining_mark(mut s: Screen, modes: Modes, cp: u32) {
+     if s.cursor.pending_wrap || s.cursor.col == 0u64 || (modes.width_method() is .UnicodeWide) {
+@@ -1834,7 +1851,7 @@ priv fn op_attach_to_prev(mut s: Screen, modes: Modes, cp: u32, require_join: bo
+         } else {
+             if require_join && !op_is_join_candidate(base_cp, cp) { return false }
+             if require_join || need_width {
+-                if !require_join && cp < 0x2000u32 && !(method is .UnicodeWide) {
++                if !require_join && (cp < 0x2000u32 || op_is_symbol_mark(cp)) && !(method is .UnicodeWide) {
+                     new_w = 1u64
+                 } else {
+                     let .Some(mw) = op_measure_join_pair(base_cp, cp, method, require_join, need_width) else { return false }
+diff --git a/pkg/vt/perf_regress_tests.blood b/pkg/vt/perf_regress_tests.blood
+index 71f5a43..e3ab3af 100644
+--- a/pkg/vt/perf_regress_tests.blood
++++ b/pkg/vt/perf_regress_tests.blood
+@@ -1148,3 +1148,68 @@ test "snapshot 512B buffer, spill, and 128+ run rows match fresh snapshot" {
+     assert reuse.rows[1u64].runs.len() > 0u64
+ }
+ 
++
++/// Feeds `text` in one piece and byte by byte, with clusters on and off, and compares the two.
++priv fn pr_assert_fast_text(text: str) {
++    for clusters in [true, false] {
++        for cols in [80u64, 7u64] {
++            let fast: Terminal = pr_term(6u64, cols, .Lines(50u64))
++            let slow: Terminal = pr_term(6u64, cols, .Lines(50u64))
++            let mode: str = if clusters { "\x1b[?2027h" } else { "\x1b[?2027l" }
++            fast.feed_str(mode)
++            slow.feed_str(mode)
++            fast.feed_str(text)
++            let b: [u8] = text
++            for i in 0u64..b.len() { slow.feed(b[i..i + 1u64]) }
++            pr_assert_view_equal(slow, fast, true)
++        }
++    }
++}
++
++test "arrows over letters, flags, hearts, Hebrew and Arabic look the same fed at once and byte by byte" {
++    pr_assert_fast_text("B\u{20D7} = μ₀J\u{20D7} + μ₀ε₀(∂E\u{20D7}/∂t) x\u{20D7}\u{0301} \u{20D7}y e\u{0301}\u{20D7} 中\u{20D7} 1\u{20E3} 1\u{FE0F}\u{20E3} a\u{20DD}\u{20D7}")
++    pr_assert_fast_text("\u{1F3F3}\u{FE0F}\u{200D}\u{1F308} \u{1F3F3}\u{200D}\u{1F308} ❤\u{FE0F}\u{200D}\u{1F525} \u{1F468}\u{200D}❤\u{FE0F}\u{200D}\u{1F468} \u{1F575}\u{FE0F}\u{200D}♀\u{FE0F} a\u{200D}\u{1F308}")
++    pr_assert_fast_text("السلام عليكم سَلَام ٠١٢ پچ ۰۱ שלום שָׁלוֹם \u{0600}1 café ДЖ ==> ∀x ∈ ℝ: ∇ × ↔ ⌚ ⏩")
++}
++
++test "every shortcut for Unicode gives the width and the clusters of the slow way" {
++    let cp: u32 = 0x80u32
++    while cp <= 0x1FFFFu32 {
++        if cp < 0xD800u32 || cp > 0xDFFFu32 {
++            let fast: u64 = utf8_fast_width_general(cp, true)
++            if fast != 0u64 { assert fast == ui.tokens.scalar_width(cp) }
++            if cp < 0x800u32 {
++                let c0: u8 = 0xC0u8 | (cp >> 6u32).to_u8()
++                if c0 >= 0xD7u8 && c0 <= 0xDBu8 && utf8_is_rtl_letter_2(c0, 0x80u8 | (cp & 0x3Fu32).to_u8()) { assert ui.tokens.scalar_width(cp) == 1u64 }
++            }
++            let raw: [u8; 16] = [0u8; 16]
++            if op_is_ext_pict_fast(cp) {
++                // Joins after a pictograph and ZWJ, and is one itself.
++                let n: u64 = op_enc_utf8(0x1F525u32, mut raw, 0u64)
++                n += op_enc_utf8(0x200Du32, mut raw, n)
++                n += op_enc_utf8(cp, mut raw, n)
++                assert std.text.next_grapheme_bytes(raw[0u64..n], 0u64) == n
++                n = op_enc_utf8(cp, mut raw, 0u64)
++                n += op_enc_utf8(0xFE0Fu32, mut raw, n)
++                n += op_enc_utf8(0x200Du32, mut raw, n)
++                n += op_enc_utf8(0x1F525u32, mut raw, n)
++                assert std.text.next_grapheme_bytes(raw[0u64..n], 0u64) == n
++            }
++            // A mark that never widens what it stands on.
++            if ui.tokens.scalar_width(cp) == 1u64 {
++                let n: u64 = op_enc_utf8(cp, mut raw, 0u64)
++                n += op_enc_utf8(0x20D7u32, mut raw, n)
++                assert op_width_from_utf8(raw[0u64..n], .Unicode) == 1u64
++            }
++        }
++        cp += 1u32
++    }
++    for mark in 0x20D0u32..0x20F1u32 {
++        if !op_is_symbol_mark(mark) { continue }
++        assert ui.tokens.scalar_width(mark) == 0u64
++        let raw: [u8; 8] = [0u8; 8]
++        let n: u64 = op_enc_utf8(0x78u32, mut raw, 0u64)
++        n += op_enc_utf8(mark, mut raw, n)
++        assert op_width_from_utf8(raw[0u64..n], .Unicode) == 1u64 && std.text.next_grapheme_bytes(raw[0u64..n], 0u64) == n
++    }
++}
+-- 
+2.98.0
+

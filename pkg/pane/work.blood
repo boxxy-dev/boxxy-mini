@@ -2,13 +2,18 @@
 namespace bx.pane
 
 /// Output that is read at once. The rest waits until the window has answered the user.
-priv const MOST_READ: u64 = 1_048_576
+priv const MOST_READ: u64 = 262_144
+/// Output that the terminal gets at once.
+priv const PIECE: u64 = 65_536
 
 /// Does what came up since the last call. After each turn of the window's loop, never while drawing,
-/// call `read`, `work` and `write`, or only `work` without a shell. True if the pane has to be drawn
-/// again.
-pub fn Pane.work(mut p: Pane, mut w: ui.Window, now: u64) -> bool needs { ui.WindowHost, std.sys.Env, std.sys.Fs } {
+/// call `read`, `work` and `write`, or only `work` without a shell. `draws` is false while the window
+/// can't show a new picture: then new output waits, because preparing it for the screen takes longer
+/// than reading it. True if the pane has to be drawn again.
+pub fn Pane.work(mut p: Pane, mut w: ui.Window, now: u64, draws: bool) -> bool needs { ui.WindowHost, std.sys.Env, std.sys.Fs } {
     if p.stale { p.measure(w, now) }
+    if draws { p.show_output() }
+    let waits = p.state.has_pending_snapshot()
     p.run_timers(now)
     let tasks = move p.tasks
     p.tasks = []
@@ -18,9 +23,11 @@ pub fn Pane.work(mut p: Pane, mut w: ui.Window, now: u64) -> bool needs { ui.Win
     p.dropped.clear()
     if p.fd() is .None { p.unsent.clear() }
     p.state.sync_gpu_media(mut w)
-    if p.refresh_matches() { p.state.dirty = true }
-    p.follow_vi()
-    let dirty = p.state.dirty
+    if !waits {
+        if p.refresh_matches() { p.state.dirty = true }
+        p.follow_vi()
+    }
+    let dirty = p.state.dirty || p.state.has_pending_snapshot()
     p.state.dirty = false
     dirty
 }
@@ -47,28 +54,34 @@ fn Pane.measure(mut p: Pane, w: ui.Window, now: u64) needs { ui.WindowHost } {
     p.fit(now)
 }
 
-/// Shows the output that is there. Returns whether there was any.
+/// Takes in the output that is there. `work` shows it. Returns whether there was any.
 pub fn Pane.read(mut p: Pane, mut s: bx.launch.Shell, now: u64) -> bool needs { std.os.Libc, pty.PtySys, ui.terminal.KittyTransferSys } {
     if p.ended { return false }
+    let total: u64 = 0
     let new = std.bytes.Bytes.new()
-    while new.len() < MOST_READ {
-        match (try s.read(mut new)).ok() ?? .End {
-            .Some => {}
-            .Nothing => break
-            .End => {
-                p.ended = true
-                break
+    let actions: Vec<ui.terminal.PaneAction> = []
+    // While the terminal works through one piece, a busy program writes the next.
+    while total < MOST_READ && !p.ended {
+        new.clear()
+        while new.len() < PIECE {
+            match (try s.read(mut new)).ok() ?? .End {
+                .Some => {}
+                .Nothing => break
+                .End => {
+                    p.ended = true
+                    break
+                }
             }
         }
-    }
-    if new.len() > 0 {
-        let actions: Vec<ui.terminal.PaneAction> = []
-        p.state.feed_local(new.view_of(), now, ui.terminal.KittyTransferLimits.local_with_tmpdir(.None), mut actions)
-        p.take(move actions, now)
-        p.after_output(now)
+        if new.len() == 0 { break }
+        total += new.len()
+        p.show_before_pause(new.view_of())
+        p.state.feed_local_deferred(new.view_of(), now, ui.terminal.KittyTransferLimits.local_with_tmpdir(.None), mut actions)
+        p.take(std.mem.take(mut actions), now)
+        p.note_screen()
     }
     if p.ended { p.notices.push(.Ended) }
-    new.len() > 0
+    total > 0
 }
 
 /// Sends the input that the shell takes now. The rest waits.
@@ -105,7 +118,7 @@ fn Pane.run_timers(mut p: Pane, now: u64) {
         p.state.dirty = true
     }
     if is_due(p.pointer.edge_at, now) { p.drag(now) }
-    if is_due(p.state.next_tick_deadline_ns(now), now) {
+    if !p.state.has_pending_snapshot() && is_due(p.state.next_tick_deadline_ns(now), now) {
         let actions: Vec<ui.terminal.PaneAction> = []
         p.state.tick(now, mut actions)
         p.take(move actions, now)

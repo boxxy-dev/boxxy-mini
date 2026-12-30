@@ -13,6 +13,7 @@ One terminal pane, built over Blood's `ui.terminal`: colors, fonts, padding, scr
 
 ## How it works
 - `Pane.update` only changes state. What needs the shell, the window or files waits for `read`, `work` and `write`, which the app calls in this order after each turn of its loop.
+- `read` only takes output in. `work` builds the picture (`state.snap`) from it, and only when the window can draw, because that takes longer than reading. Until then `state.snap` is older than `state.term`. Blood's `handle_input` brings it up to date by itself.
 - The app owns the shell, because Blood's window loop can't hold a value that must be ended.
 - `next_wake` says when the pane needs a turn without input. None at rest.
 - What the app should know or do comes in `notices`. Links to open and the right-click menu are reported there too.

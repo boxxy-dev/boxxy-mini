@@ -128,8 +128,9 @@ fn Frame.take_notices<E>(mut f: Frame<E>, i: u64) {
 }
 
 /// Does what came up since the last call, after each turn of the window's loop. `order` says how to
-/// start a shell in a folder, or nothing for prepared screens. Returns whether to draw again.
-pub fn Frame.work<E>(mut f: Frame<E>, mut r: Runs, mut w: ui.Window, order: |bx.launch.Size, Option<str>, Vec<str>| -> Option<bx.launch.Order>) -> bool
+/// start a shell in a folder, or nothing for prepared screens. `draws` is false while the window can't
+/// show a new picture. Returns whether to draw again.
+pub fn Frame.work<E>(mut f: Frame<E>, mut r: Runs, mut w: ui.Window, draws: bool, order: |bx.launch.Size, Option<str>, Vec<str>| -> Option<bx.launch.Order>) -> bool
     needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.os.Libc, pty.PtySys, ui.terminal.KittyTransferSys, bx.launch.Shells } {
     let dirty = f.toasts.tick(f.now)
     if f.show_waiting_tab() { dirty = true }
@@ -144,7 +145,7 @@ pub fn Frame.work<E>(mut f: Frame<E>, mut r: Runs, mut w: ui.Window, order: |bx.
         let busy = false
         if at is .Some(a) { busy = f.live[i].pane.read(mut r.shells[a].shell, f.now) }
         if busy && f.live[i].look_at is .None { f.live[i].look_at = .Some(std.num.max(f.now + LOOK_AFTER, f.live[i].looked + LOOK_EVERY)) }
-        let changed = f.live[i].pane.work(mut w, f.now)
+        let changed = f.live[i].pane.work(mut w, f.now, draws)
         if changed && shown.contains(id) { dirty = true }
         if at is .Some(a) { f.live[i].pane.write(mut r.shells[a].shell, f.now) }
         let has_ended = false

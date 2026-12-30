@@ -205,7 +205,9 @@ pub fn Pane.show(mut p: Pane, output: str, now: u64) {
     let actions: Vec<ui.terminal.PaneAction> = []
     p.state.feed(std.bytes.of_str(output), now, mut actions)
     p.take(move actions, now)
-    p.after_output(now)
+    p.note_screen()
+    p.find_hover()
+    p.follow_vi()
 }
 
 /// Lets Blood's terminal handle an input, and takes what it asks for.
@@ -349,7 +351,8 @@ pub fn Pane.update(mut p: Pane, move e: Event, now: u64) {
 
 /// When `work` has something to do next without input or output. None at rest.
 pub fn Pane.next_wake(p: Pane, now: u64) -> Option<u64> {
-    let best = p.state.next_tick_deadline_ns(now)
+    // Output that waits for the window comes with its next picture, and the timers after it.
+    let best = if p.state.has_pending_snapshot() { .None } else { p.state.next_tick_deadline_ns(now) }
     for at in [p.retry_at, p.pill_until, p.bar.until, p.pointer.edge_at] {
         if at is .Some(t) { best = .Some(if best is .Some(b) { std.num.min(b, t) } else { t }) }
     }
@@ -430,14 +433,32 @@ fn Pane.program_copied(mut p: Pane, move text: str) {
     if p.state.focused && p.pasted != .Some(text.clone()) { p.tasks.push(.Copy(move text)) }
 }
 
-fn Pane.after_output(mut p: Pane, now: u64) {
+/// Notes whether a program took or left the whole screen.
+fn Pane.note_screen(mut p: Pane) {
     let full = p.state.term.is_alt_screen()
     if full != p.full {
         p.full = full
         p.pointer.forget()
         p.notices.push(.FullScreen(full))
     }
+}
+
+/// Brings output that was only taken in onto the screen.
+fn Pane.show_output(mut p: Pane) {
+    if !p.state.has_pending_snapshot() { return }
+    p.state.flush_snapshot()
     p.find_hover()
-    p.follow_vi()
-    let _ = now
+}
+
+/// A program that pauses the screen for its next picture has finished the last one. Shows that one
+/// first, or a program that pauses again and again would rarely be seen.
+fn Pane.show_before_pause(mut p: Pane, new: [u8]) {
+    if !p.state.has_pending_snapshot() { return }
+    let pause = std.bytes.of_str("\x1b[?2026h")
+    for i in 0..new.len() {
+        if new[i] == 0x1B && i + pause.len() <= new.len() && new[i..i + pause.len()] == pause {
+            p.show_output()
+            return
+        }
+    }
 }
