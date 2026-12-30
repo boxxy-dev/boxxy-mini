@@ -6,7 +6,7 @@ Reads and writes `settings.json` and `state.json`, and reports what changed.
 - **State:** built. The app doesn't use it yet.
 
 ## Rules
-- Same keys and defaults as Boxxy, for what Mini has.
+- Same keys and defaults as Boxxy, for what Mini has. Only `invert_scroll` differs: it is off, as the user decided.
 - Keep keys it doesn't know in the file.
 - Write to a new file and rename it, so a crash never leaves half a file.
 - Never write to Boxxy's folder.

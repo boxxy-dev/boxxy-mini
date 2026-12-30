@@ -71,7 +71,7 @@ pub struct Settings {
     pub image_preview_trigger: PreviewTrigger = .Click
     pub preview_max_width: i32 = 300
     pub preview_max_height: i32 = 200
-    pub invert_scroll: bool = true
+    pub invert_scroll: bool = false
     pub enable_progress_bar: bool = true
     /// Looks for updates of the themes from the store now and then.
     pub enable_asset_update_checks: bool = true

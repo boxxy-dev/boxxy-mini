@@ -28,7 +28,7 @@ One terminal pane, built over Blood's `ui.terminal`: colors, fonts, padding, scr
 - `vt`'s `grapheme_at` is empty for simple letters. Use `letter_at`.
 - Erased cells keep their background in the cell, not in its style. Use `paint_at`.
 - On Linux Blood calls Ctrl `cmd` and Super `ctrl`. Convert with `mods_of`.
-- `invert_scroll` is on by default, as in Boxxy.
+- `invert_scroll` is off by default, unlike in Boxxy.
 
 ## Port from
 In Boxxy's `crates/`. Read the tests there first.
