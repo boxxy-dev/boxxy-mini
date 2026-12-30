@@ -15,6 +15,7 @@ The `boxxy-mini` program. It puts the packages together and does little else.
 - After an update, the old copy closes its door and saves everything, then starts the new one as its last act. So the two never run side by side.
 - A changed setting goes into `Memory.settings` with `is_new`. The loop then applies all of them in one place, `Shared.share`, to every window. Shortcuts and bookmarks do the same with `has_new_lists`.
 - Blood's `update` isn't told which window a message is for, so `draw` puts the id into each one (`Sent`).
+- After each turn the loop holds back windows whose last frame isn't on the screen yet (`ui.frame_waits`, `Runner.hold`). Without that, Blood stops the whole loop until it is, and programs with much output run 10 to 70 times slower.
 - Closing the last window ends the program. Any other one only takes its shells with it.
 - `Reset Everything` deletes only the names in `OWN_FILES`. Add what the program newly writes into its settings folder.
 - A scene that Boxxy has too carries the same name, so `./dev compare` can check them against each other.

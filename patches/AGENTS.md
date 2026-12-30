@@ -15,6 +15,7 @@ Changes we need in Blood until upstream has them. Blood takes issues, but no out
 | `blood/0009-window-drag.patch` | Drags something from one window of the program to another (`ui.begin_window_drag`, `ui.window_drag`). Wayland tells no window where the others are, so the desktop carries an offer that only this process knows | Not checked |
 | `blood/0010-activate-window.patch` | Brings a window to the front with the permission of whoever asked for it (`ui.activate_window`, `xdg_activation_v1`). Wayland only | Not checked |
 | `blood/0011-smooth-triangles.patch` | Smooth edges of triangles on Linux, which the round and pointed ends of Powerline prompts are made of | [#9671](https://github.com/anomalyco/blood/issues/9671), still needed in `0.0.28` |
+| `blood/0012-hold-frames.patch` | Lets the loop go on while the desktop shows the last frame, instead of stopping it (`ui.frame_waits`, `Runner.hold`). Wayland only | None found |
 
 `tools/setup.sh` applies them all, then adds the headers of `wgpu-native`, which a package used by another project has to bring along.
 

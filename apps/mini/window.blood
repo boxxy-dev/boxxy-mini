@@ -220,6 +220,8 @@ priv fn run_windows(place: bx.core.Place, scene: Option<Scene>, move kept: Memor
             wake = sooner(wake, state.windows[i].frame.next_wake())
             if state.windows[i].dirty { r.invalidate(state.windows[i].id) }
             state.windows[i].dirty = false
+            // While the desktop shows the last frame, programs go on writing.
+            r.hold(state.windows[i].id, ui.frame_waits(r.window_handle(state.windows[i].id)))
         }
         state.wake = wake
     }

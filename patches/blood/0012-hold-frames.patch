@@ -1,0 +1,232 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Boxxy Mini <boxxy@localhost>
+Date: Thu, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH] ui.app: draw without waiting for the screen
+
+---
+ pkg/ui/app/runner.blood                | 18 ++++++++++++++++-
+ pkg/ui/app/runner_internal_tests.blood | 27 ++++++++++++++++++++++++++
+ pkg/ui/app/spec.blood                  |  6 ++++++
+ pkg/ui/linux/shell_linux.h             |  1 +
+ pkg/ui/linux/wayland_linux.c           | 15 +++++++++++++-
+ pkg/ui/linux_shell_tests.blood         | 10 ++++++++++
+ pkg/ui/window/chrome.blood             |  7 +++++++
+ pkg/ui/window/chrome_tests.blood       |  1 +
+ 8 files changed, 83 insertions(+), 2 deletions(-)
+
+diff --git a/pkg/ui/app/runner.blood b/pkg/ui/app/runner.blood
+index 423da56..de367e7 100644
+--- a/pkg/ui/app/runner.blood
++++ b/pkg/ui/app/runner.blood
+@@ -29,6 +29,7 @@ pub struct WindowSlot<WinId, Msg> {
+     priv pending_reveal: bool = false
+     priv host_vis: HostVisibility = .Hidden
+     priv opened_this_turn: bool = false
++    priv held: bool = false
+     priv focused: bool = false
+     priv has_change: bool = false
+     priv last_info: Option<ui.WindowInfo> = .None
+@@ -750,6 +751,14 @@ pub fn Runner.invalidate<WinId: std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg>, i
+     }
+ }
+ 
++/// Keeps `id` from being drawn until a later call lets go of it. It stays invalid meanwhile, and
++/// messages go on. Pass `ui.frame_waits` after each turn, so that a program with much to do besides
++/// drawing does not wait for the screen. A window that just opened is drawn all the same.
++@budget(max_heap_allocs: 0)
++pub fn Runner.hold<WinId: std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg>, id: WinId, on: bool) {
++    if find_live(r, id) is .Some(ix) { r.live[ix].held = on }
++}
++
+ @budget(max_heap_allocs: 0)
+ pub fn Runner.invalidate_all<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
+     let i: u64 = 0u64
+@@ -958,6 +967,10 @@ pub fn Runner.reconcile_windows<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Run
+ priv fn advance_step<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
+     while r.cur_slot < r.live.len() {
+         let ix = r.cur_slot
++        if r.live[ix].held && !r.live[ix].opened_this_turn {
++            r.cur_slot += 1u64
++            continue
++        }
+         if !r.live[ix].session.has_work() && !r.live[ix].opened_this_turn && !r.live[ix].sh.has_pending_submit() {
+             if slot_needs_disarm(r.live[ix]) {
+                 present_slot(mut r.live[ix], ui.engine.FrameKind.Idle)
+@@ -1214,7 +1227,10 @@ priv fn compute_wait_ms<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> u64 {
+     let i: u64 = 0u64
+     while i < r.live.len() {
+         if r.live[i].session.has_work() || r.live[i].sh.has_pending_submit() {
+-            return 0u64
++            if !r.live[i].held { return 0u64 }
++            // The poll ends with the frame of the window it waits on. Others are only looked at after it.
++            let cap = if r.live.len() > 1u64 { ui.app.HELD_WAIT_MS } else { ui.app.HELD_ALONE_WAIT_MS }
++            if cap < best { best = cap }
+         }
+         // Active animations/scrolls/drift wait for the next host display-link EV_TICK; do not
+         // busy-spin with wait_ms = 0 when the session itself has no pending work.
+diff --git a/pkg/ui/app/runner_internal_tests.blood b/pkg/ui/app/runner_internal_tests.blood
+index cdf57e9..7756d83 100644
+--- a/pkg/ui/app/runner_internal_tests.blood
++++ b/pkg/ui/app/runner_internal_tests.blood
+@@ -508,6 +508,33 @@ test "advance_route enforces ClosePolicy, QuitPolicy, seq routing, FD wakes, and
+     }
+ }
+ 
++test "a held window keeps what it has to draw, and does not keep the loop awake" {
++    provide { ui.WindowHost } {
++        let r = ui.app.Runner.open_headless<TWin, TMsg>()
++        defer r.close()
++        let _ = add_headless(mut r, .Main, "M", ui.app.WindowSpec.standard(100.0, 80.0), false)
++        r.hold(.Main, true)
++        // A new window is drawn all the same.
++        assert r.begin_step() is .Draw { slot: 0u64 }
++        assert finish_pump_draws(mut r, .Draw { slot: 0u64 }) is .Done
++        assert !r.live[0u64].session.has_work()
++
++        r.invalidate(.Main)
++        assert r.begin_step() is .Done
++        assert r.live[0u64].session.has_work()
++        assert compute_wait_ms(r) > 0u64
++        let _ = add_headless(mut r, .Aux, "A", ui.app.WindowSpec.standard(100.0, 80.0), false)
++        assert finish_pump_draws(mut r, r.begin_step()) is .Done
++        r.hold(.Aux, true)
++        assert compute_wait_ms(r) == ui.app.HELD_WAIT_MS
++
++        r.hold(.Main, false)
++        assert compute_wait_ms(r) == 0u64
++        assert finish_pump_draws(mut r, r.begin_step()) is .Done
++        assert !r.live[0u64].session.has_work()
++    }
++}
++
+ test "QuitPolicy.Ask and LastWindowClosed handle closing the final window" {
+     provide { ui.WindowHost } {
+         let r_ask = ui.app.Runner.open_headless<TWin, TMsg>()
+diff --git a/pkg/ui/app/spec.blood b/pkg/ui/app/spec.blood
+index e752569..fb27aa2 100644
+--- a/pkg/ui/app/spec.blood
++++ b/pkg/ui/app/spec.blood
+@@ -188,6 +188,12 @@ pub const DEFAULT_IDLE_WAIT_MS: u64 = 60_000u64
+ /// without a shared wake queue.
+ pub const ACTIVE_WAIT_MS: u64 = 16u64
+ 
++/// Poll cap (ms) while `Runner.hold` keeps back a window with something to draw, with several open.
++pub const HELD_WAIT_MS: u64 = 4u64
++
++/// The same with one window, whose poll ends with its frame. Only a hidden one waits this long.
++pub const HELD_ALONE_WAIT_MS: u64 = 100u64
++
+ /// Poll ceiling (ms) when a `Shell.fd` wake could not attach (e.g. hosts without `watch_fd`).
+ pub const DEGRADED_FD_WAIT_MS: u64 = 4u64
+ 
+diff --git a/pkg/ui/linux/shell_linux.h b/pkg/ui/linux/shell_linux.h
+index d603065..096f7ce 100644
+--- a/pkg/ui/linux/shell_linux.h
++++ b/pkg/ui/linux/shell_linux.h
+@@ -193,6 +193,7 @@ typedef struct LinuxShell {
+ #endif
+     struct wl_callback   *frame_cb;
+     bool                  frame_skipped;
++    uint64_t              frame_asked_ns; // when frame_cb was asked for, or last given up on
+     bool                  configured;
+     int32_t               pending_w, pending_h;
+     bool                  pending_full;
+diff --git a/pkg/ui/linux/wayland_linux.c b/pkg/ui/linux/wayland_linux.c
+index 72816be..9ad4c08 100644
+--- a/pkg/ui/linux/wayland_linux.c
++++ b/pkg/ui/linux/wayland_linux.c
+@@ -1976,6 +1976,7 @@ UI_LINUX_INTERNAL void wayland_request_frame(LinuxShell *s) {
+     }
+     sync_blur_region(s);
+     s->frame_cb = wl_surface_frame(s->wl_surf);
++    s->frame_asked_ns = mono_ns();
+     if (s->frame_cb) wl_callback_add_listener(s->frame_cb, &frame_l, s);
+ }
+ 
+@@ -2008,6 +2009,17 @@ UI_LINUX_INTERNAL bool wayland_frame_ready(LinuxShell *s) {
+     return !s->frame_cb && !atomic_load_explicit(&s->dead, memory_order_acquire) && !ui_shell_core_is_closing(&s->core);
+ }
+ 
++// Tells what wayland_frame_ready would wait for, without waiting. After its time is up the frame
++// counts as skipped, so a hidden window lays out what it has to draw ten times a second at most.
++static uint64_t frame_waits(LinuxShell *s) {
++    if (!s->frame_cb) return 0;
++    uint64_t now = mono_ns();
++    if (now - s->frame_asked_ns < WL_FRAME_WAIT_NS) return 1;
++    s->frame_asked_ns = now;
++    s->frame_skipped = true;
++    return 0;
++}
++
+ UI_LINUX_INTERNAL void wayland_clear_remap_backoff(LinuxShell *s) {
+     WaylandRegistry *reg = wayland_registry(s);
+     if (reg) reg->remap_retry_ns = 0uLL;
+@@ -2107,11 +2119,12 @@ static uint64_t set_blur(LinuxShell *s, bool on) {
+ }
+ 
+ // Requests match ui.begin_window_move, ui.minimize_window, ui.toggle_maximized, ui.hide_pointer,
+-// ui.set_window_blur and ui.begin_window_drag.
++// ui.set_window_blur, ui.begin_window_drag and ui.frame_waits.
+ UI_LINUX_INTERNAL uint64_t wayland_chrome_request(LinuxShell *s, uint64_t request) {
+     if (!s->dead && request == 4u) return hide_pointer(s);
+     if (request == 5u || request == 6u) return set_blur(s, request == 5u);
+     if (request == 7u) return begin_drag(s);
++    if (request == 8u) return s->dead ? 0u : frame_waits(s);
+     if (s->dead || !s->xdg_top || !s->own_titlebar) return 0;
+     switch (request) {
+         case 1u:
+diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
+index dc17e6b..dee543a 100644
+--- a/pkg/ui/linux_shell_tests.blood
++++ b/pkg/ui/linux_shell_tests.blood
+@@ -7239,8 +7239,18 @@ int main(void) {
+     present(host);
+     if (renders != 2 || !s.frame_cb) return 8;
+ 
++    // 1b. Asking whether a frame waits never waits, and gives up on it after the same time.
++    uint64_t ask_ns = mono_ns();
++    if (wayland_chrome_request(&s, 8u) != 1uLL || s.frame_skipped) return 32;
++    s.frame_asked_ns = mono_ns() - WL_FRAME_WAIT_NS;
++    if (wayland_chrome_request(&s, 8u) != 0uLL || !s.frame_skipped) return 33;
++    if (wayland_chrome_request(&s, 8u) != 1uLL) return 34;
++    present(host);
++    if (renders != 2 || mono_ns() - ask_ns >= WL_FRAME_WAIT_NS) return 35;
++
+     // 2. A failed render (us == 0) drops s.frame_cb immediately.
+     wayland_drop_frame(&s);
++    if (wayland_chrome_request(&s, 8u) != 0uLL) return 36;
+     next_rc = 0uLL;
+     present(host);
+     if (renders != 3 || s.frame_cb != NULL || s.frame_skipped) return 9;
+diff --git a/pkg/ui/window/chrome.blood b/pkg/ui/window/chrome.blood
+index 91e4781..b1ab6d3 100644
+--- a/pkg/ui/window/chrome.blood
++++ b/pkg/ui/window/chrome.blood
+@@ -165,6 +165,13 @@ pub fn toggle_maximized(handle: u64) -> bool needs { ui.ChromeHost } {
+     handle != 0 && ui.ChromeHost.request(handle, 3) == 1
+ }
+ 
++/// Whether the desktop still has to show the last frame of the window. Drawing now would stop the
++/// thread until it has, so hand this to `Runner.hold` after each turn of the loop. A hidden window is
++/// never shown: it waits a tenth of a second at a time. False on X11 and outside Linux.
++pub fn frame_waits(handle: u64) -> bool needs { ui.ChromeHost } {
++    handle != 0 && ui.ChromeHost.request(handle, 8) == 1
++}
++
+ /// The chrome of the window behind `handle` (`Window.host_handle`, `Runner.window_handle`).
+ pub fn chrome_state(handle: u64) -> ui.ChromeState needs { ui.ChromeHost } {
+     if handle == 0 { ui.ChromeState {} } else { chrome_state_of(ui.ChromeHost.state(handle)) }
+diff --git a/pkg/ui/window/chrome_tests.blood b/pkg/ui/window/chrome_tests.blood
+index 0c8f8f6..1e473ce 100644
+--- a/pkg/ui/window/chrome_tests.blood
++++ b/pkg/ui/window/chrome_tests.blood
+@@ -15,5 +15,6 @@ test "a window without a host has no chrome and takes no requests" {
+     provide { ui.ChromeHost } {
+         assert ui.chrome_state(0) == ChromeState {}
+         assert !ui.begin_window_move(0) && !ui.minimize_window(0) && !ui.toggle_maximized(0)
++        assert !ui.frame_waits(0)
+     }
+ }
+-- 
+2.98.0
+
