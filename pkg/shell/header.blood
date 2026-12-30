@@ -155,5 +155,5 @@ fn Frame.loose_tab_view<E, M>(f: Frame<E>, l: Layout, mut v: ui.View<Event<M>>) 
     over(mut v, "loose", std.num.max<f32>(x, 0.0), std.num.max<f32>(g.y - TAB_HEIGHT * 0.5, 0.0)) { mut v => f.tab_view(g.tab, g.name, true, l, f.kit.tokens, true, mut v) }
 }
 
-/// How much further the tabs go with a mouse wheel than the event says.
-const NOTCH: f32 = 2.5
+/// How far the tabs go with a mouse wheel, compared with what the event says.
+const NOTCH: f32 = 60.0 / bx.kit.NOTCH

@@ -366,7 +366,7 @@ index 13ec49b..51d1b3f 100644
      if (in.frac.x > 0.0 || in.frac.y > 0.0) {
          // The glyph is frac of a pixel right of and below this pixel grid, so each pixel takes its
 diff --git a/pkg/ui/linux/text_linux.c b/pkg/ui/linux/text_linux.c
-index 1050f23..f30c493 100644
+index 5d30c10..7bf5144 100644
 --- a/pkg/ui/linux/text_linux.c
 +++ b/pkg/ui/linux/text_linux.c
 @@ -25,6 +25,8 @@ UI_LINUX_DEP_LIB("freetype");
@@ -810,7 +810,7 @@ index 1050f23..f30c493 100644
      GlyphInst *g = &em->out[em->n++];
      // At rest a glyph is the raster of its quarter-pixel bin on a whole pixel, and its baseline is
      // on a whole pixel. A run in motion is that same raster moved by its shift, between pixels
-@@ -548,15 +656,17 @@ static void emit_glyph(UiText *t, Emit *em, SizedFont *f, uint32_t gid, float gx
+@@ -548,25 +656,27 @@ static void emit_glyph(UiText *t, Emit *em, SizedFont *f, uint32_t gid, float gx
      g->size = (blood_f16x2){ (_Float16)(e->w * em->zoom), (_Float16)(e->h * em->zoom_y) };
      g->uv_pos = (blood_f16x2){ (_Float16)((float)e->x * inv), (_Float16)((float)e->y * inv) };
      g->uv_size = (blood_f16x2){ (_Float16)((float)e->w * inv), (_Float16)((float)e->h * inv) };
@@ -831,9 +831,6 @@ index 1050f23..f30c493 100644
          pen += g->adv;
      }
  }
-@@ -570,12 +680,12 @@ static void norm_line_metrics(const SizedFont *f, float *nat_px, float *nat_base
-     *nat_base = (line + f->ascent_px - desc) * 0.5f;
- }
  
 -static void emit_line(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, const TextRun *tr) {
 +static void emit_line(UiText *t, Emit *em, SizedFont *f, const uint8_t *s, uint32_t len, const TextRun *tr) {
@@ -846,16 +843,16 @@ index 1050f23..f30c493 100644
      uint32_t keep = n;
      uint32_t ell = 0;
      if (tw > (tr->rect[2] + 1.0f) * sc && tr->rect[2] > 20.0f) {
-@@ -607,7 +717,7 @@ static void emit_line(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const ui
-     } else {
-         base = tr->rect[1] * sc + (tr->rect[3] * sc + f->ascent_px - f->descent_px) * 0.5f;
-     }
+@@ -582,7 +692,7 @@ static void emit_line(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const ui
+     float ox = box_x + ui_align_offset(tr->align, box_w, tw);
+     float base = ui_single_line_baseline(
+         tr, sc, f->ascent_px, f->descent_px, f->line_px, f->cap_px);
 -    emit_range(t, em, f, fb, shaped, 0, keep, ox, base);
 +    emit_range(t, em, f, shaped, 0, keep, ox, base);
      if (keep < n && ell) {
          float pen = ox;
          for (uint32_t i = 0; i < keep; i++) pen += shaped[i].adv;
-@@ -617,7 +727,7 @@ static void emit_line(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const ui
+@@ -592,7 +702,7 @@ static void emit_line(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const ui
  
  // A run taller than 2.2 lines: each paragraph wrapped greedily at its spaces.
  // Returns the number of lines visited; when em is NULL, counts lines without rasterizing.
@@ -864,7 +861,7 @@ index 1050f23..f30c493 100644
      float sc = t->scale;
      float box_x = tr->rect[0] * sc, box_w = tr->rect[2] * sc;
      float top = tr->rect[1] * sc;
-@@ -642,7 +752,7 @@ static uint32_t emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, c
+@@ -617,7 +727,7 @@ static uint32_t emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, c
          while (p1 < len && s[p1] != '\n' && s[p1] != '\r') p1++;
          float pw = 0.0f;
          const Shaped *shaped = NULL;
@@ -873,16 +870,16 @@ index 1050f23..f30c493 100644
          uint32_t start = 0;
          do {
              if (line_idx == UINT32_MAX || (em && em->n >= em->cap)) return line_idx;
-@@ -676,7 +786,7 @@ static uint32_t emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, c
-                 uint8_t al = tr->align & 0x03u;
-                 for (uint32_t k = start; al != 0u && k < end; k++) lw += shaped[k].adv;
-                 if (al != 0u && lw < box_w) ox += (box_w - lw) * (al == 1u ? 0.5f : 1.0f);
+@@ -669,7 +779,7 @@ static uint32_t emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, c
+                     ox += ui_align_offset(al, box_w, lw);
+                     if (trim_start < end && isfinite(lead_w)) ox -= lead_w;
+                 }
 -                emit_range(t, em, f, fb, shaped, start, end, ox, base);
 +                emit_range(t, em, f, shaped, start, end, ox, base);
              }
              if (!explicit_pitch) base += pitch;
              line_idx++;
-@@ -780,12 +890,8 @@ uint32_t ui_text_shape_band(
+@@ -769,12 +879,8 @@ uint32_t ui_text_shape_band(
          // Every text run requires a clip slot; fail closed (drop) when the clip table is full.
          if (!clips || !clip_count || *clip_count >= clip_cap) continue;
          if (defer_vclip && em.n >= em.cap) continue;
@@ -895,16 +892,16 @@ index 1050f23..f30c493 100644
          const uint8_t *s = text_bytes + tr->byte_off;
          em.zoom = ui_run_scale(tr);
          em.zoom_y = ui_run_scale_y(tr, em.zoom);
-@@ -847,7 +953,7 @@ uint32_t ui_text_shape_band(
-                     }
-                 }
-                 if (!single_pass_wrap) {
--                    uint32_t drawn = emit_wrapped(t, NULL, f, fb, s, tr->byte_len, tr);
-+                    uint32_t drawn = emit_wrapped(t, NULL, f, s, tr->byte_len, tr);
-                     if (drawn == 0u) continue;
-                     ly1 = (top_inset + (double)(drawn - 1u) * (double)pitch_px +
-                            (double)nat_px) / (double)sc;
-@@ -889,8 +995,8 @@ uint32_t ui_text_shape_band(
+@@ -800,7 +906,7 @@ uint32_t ui_text_shape_band(
+                 f->ascent_px, f->descent_px, f->line_px, f->cap_px);
+             if (st == UI_VCLIP_DROP) continue;
+             if (st == UI_VCLIP_COUNT && !ui_vclip_apply_count(
+-                    &vp, emit_wrapped(t, NULL, f, fb, s, tr->byte_len, tr))) continue;
++                    &vp, emit_wrapped(t, NULL, f, s, tr->byte_len, tr))) continue;
+         }
+         ClipRect want_clip;
+         if (!ui_vclip_make_clip(&vp, &want_clip)) continue;
+@@ -819,8 +925,8 @@ uint32_t ui_text_shape_band(
          };
          uint32_t g_start = em.n;
          uint32_t drawn = 0u;
@@ -912,10 +909,10 @@ index 1050f23..f30c493 100644
 -        else emit_line(t, &em, f, fb, s, tr->byte_len, tr);
 +        if (wrapped) drawn = emit_wrapped(t, &em, f, s, tr->byte_len, tr);
 +        else emit_line(t, &em, f, s, tr->byte_len, tr);
-         if (defer_vclip && em.n == g_start) continue;
-         if (single_pass_wrap && drawn != 1u) {
-             double ly1 = drawn > 0u
-@@ -932,6 +1038,15 @@ const uint8_t *ui_text_atlas(const UiText *t) {
+         if (!ui_vclip_finish(&vp, em.n != g_start, drawn, &want_clip)) {
+             em.n = g_start;
+             continue;
+@@ -844,6 +950,15 @@ const uint8_t *ui_text_atlas(const UiText *t) {
      return t ? t->atlas : NULL;
  }
  
@@ -931,7 +928,7 @@ index 1050f23..f30c493 100644
  // Matches ui.engine.size_pt_to_milli in pkg/ui/gpu/abi.blood for finite sizes; invalid/non-finite sizes return 0.
  static uint16_t ft_size_milli(float size_pt) {
      if (!(size_pt > 0.0f) || !isfinite(size_pt)) return 0u;
-@@ -1033,6 +1148,12 @@ const uint8_t *ui_text_atlas(const UiText *t) {
+@@ -945,6 +1060,12 @@ const uint8_t *ui_text_atlas(const UiText *t) {
      return NULL;
  }
  
@@ -968,7 +965,7 @@ index 6c3099f..0bb8131 100644
  // out[0..4] = ascent, descent (positive), leading, cap height in points.
  bool           ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, float out[4]);
 diff --git a/pkg/ui/linux/wgpu_linux.c b/pkg/ui/linux/wgpu_linux.c
-index 70f358b..16b816b 100644
+index 198e681..b13cbe6 100644
 --- a/pkg/ui/linux/wgpu_linux.c
 +++ b/pkg/ui/linux/wgpu_linux.c
 @@ -142,6 +142,8 @@ struct UiGpu {
@@ -1211,10 +1208,10 @@ index 70f358b..16b816b 100644
      float out_pt = w_px > 0.0 ? (float)(w_px / (double)sc) : 0.0f;
      if (cacheable) {
 diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
-index 2a4dbd3..3773c9d 100644
+index dff7919..3ba6cb8 100644
 --- a/pkg/ui/linux_shell_tests.blood
 +++ b/pkg/ui/linux_shell_tests.blood
-@@ -9130,6 +9130,78 @@ int main(void) {
+@@ -9197,6 +9197,78 @@ int main(void) {
      }
  }
  

@@ -53,8 +53,6 @@ struct Bar {
 priv const SLOP: f32 = 3.0
 priv const EDGE_EVERY: u64 = 25_000_000
 priv const EDGE_MOST: f32 = 12.0
-/// What Blood sends for one step of a mouse wheel.
-priv const NOTCH: f32 = 24.0
 priv const NOTCH_LINES: f32 = 3.0
 priv const ZOOM_STEP: f32 = 40.0
 const BAR_NEAR: f32 = 22.0
@@ -367,10 +365,10 @@ fn Pane.on_up(mut p: Pane, b: vt.MouseButton, x: f32, y: f32, m: vt.KeyMods, can
 fn Pane.on_wheel(mut p: Pane, dy: f32, precise: bool, x: f32, y: f32, m: vt.KeyMods, now: u64) {
     if !std.f32.is_finite(dy) || dy == 0.0 { return }
     if m.ctrl && !m.alt && !m.super_key {
-        p.zoom_by(-dy / if precise { ZOOM_STEP } else { NOTCH })
+        p.zoom_by(-dy / if precise { ZOOM_STEP } else { bx.kit.NOTCH })
         return
     }
-    let lines = if precise { dy / p.state.metrics.cell_h } else { dy / NOTCH * NOTCH_LINES }
+    let lines = if precise { dy / p.state.metrics.cell_h } else { dy / bx.kit.NOTCH * NOTCH_LINES }
     // The other way answers at once.
     if p.pointer.wheel * lines < 0.0 { p.pointer.wheel = 0.0 }
     p.pointer.wheel += lines

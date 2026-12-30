@@ -13,15 +13,15 @@ On Linux, released keys, Insert and the arrows of the number pad arrive, chords 
  pkg/ui/linux/fc_linux.h                       |  37 +++-
  pkg/ui/linux/shell_linux.c                    |  56 +++++-
  pkg/ui/linux/shell_linux.h                    |   2 +
- pkg/ui/linux/wayland_linux.c                  |  20 +-
+ pkg/ui/linux/wayland_linux.c                  |  18 +-
  pkg/ui/linux/wayland_stubs.c                  |   1 +
  pkg/ui/linux_shell_tests.blood                |  83 ++++++++-
  pkg/ui/terminal/look_tests.blood              |  85 +++++++++
- pkg/ui/terminal/package.blood                 |   8 +-
+ pkg/ui/terminal/package.blood                 |   9 +-
  pkg/ui/terminal/render.blood                  |  56 ++++--
  pkg/ui/terminal/session.blood                 |   6 +-
  pkg/ui/terminal/theme.blood                   |  27 +++
- pkg/ui/terminal_transport/package.blood       |  15 ++
+ pkg/ui/terminal_transport/package.blood       |  16 ++
  .../transport.blood                           |   0
  .../transport_tests.blood                     |   0
  pkg/ui/window/chrome.blood                    |  12 ++
@@ -41,7 +41,7 @@ On Linux, released keys, Insert and the arrows of the number pad arrive, chords 
  create mode 100644 pkg/vt/prompt_resize_tests.blood
 
 diff --git a/apps/bterm/main.blood b/apps/bterm/main.blood
-index 3483c36..dab5d79 100644
+index a007931..0b1b6c6 100644
 --- a/apps/bterm/main.blood
 +++ b/apps/bterm/main.blood
 @@ -666,7 +666,7 @@ priv fn dm_dispatch_actions(
@@ -53,7 +53,7 @@ index 3483c36..dab5d79 100644
          }
      }
      transport
-@@ -3274,7 +3274,7 @@ priv fn bt_dispatch_pane_actions(
+@@ -3268,7 +3268,7 @@ priv fn bt_dispatch_pane_actions(
                      }
                  }
              }
@@ -63,7 +63,7 @@ index 3483c36..dab5d79 100644
      }
      if sync_cursor {
 diff --git a/apps/bterm/package.blood b/apps/bterm/package.blood
-index 2ec56c1..f966d0b 100644
+index 90d2c7b..05d2a38 100644
 --- a/apps/bterm/package.blood
 +++ b/apps/bterm/package.blood
 @@ -13,7 +13,8 @@ Package {
@@ -176,7 +176,7 @@ index 8c136e5..6c871b8 100644
      for (size_t i = 0; i < 4u; i++) {
          if (strcasecmp(name, generics[i]) == 0)
 diff --git a/pkg/ui/linux/shell_linux.c b/pkg/ui/linux/shell_linux.c
-index 8753b9f..39b3bde 100644
+index 13d00ab..e0c83b8 100644
 --- a/pkg/ui/linux/shell_linux.c
 +++ b/pkg/ui/linux/shell_linux.c
 @@ -683,6 +683,55 @@ static bool compose_key(LinuxShell *s, xkb_keysym_t sym, uint32_t mods, bool is_
@@ -258,7 +258,7 @@ index 8753b9f..39b3bde 100644
  
  UI_LINUX_INTERNAL void key_down(LinuxShell *s, uint32_t key) {
 diff --git a/pkg/ui/linux/shell_linux.h b/pkg/ui/linux/shell_linux.h
-index 4b8a69a..e976245 100644
+index d568080..272784b 100644
 --- a/pkg/ui/linux/shell_linux.h
 +++ b/pkg/ui/linux/shell_linux.h
 @@ -151,6 +151,7 @@ typedef struct LinuxShell {
@@ -269,7 +269,7 @@ index 4b8a69a..e976245 100644
      uint8_t               ptr_buttons; // bit 0 left, bit 1 right, bit 2 middle
      uint32_t              press_serial;
      double                press_x, press_y;
-@@ -337,6 +338,7 @@ UI_LINUX_INTERNAL void     ui_linux_end_borrow_shell(uint64_t handle);
+@@ -338,6 +339,7 @@ UI_LINUX_INTERNAL void     ui_linux_end_borrow_shell(uint64_t handle);
  UI_LINUX_INTERNAL uint32_t xkb_mods(struct xkb_state *st);
  UI_LINUX_INTERNAL void     compose_reset(LinuxShell *s);
  UI_LINUX_INTERNAL void     key_down(LinuxShell *s, uint32_t key);
@@ -278,7 +278,7 @@ index 4b8a69a..e976245 100644
  UI_LINUX_INTERNAL void     key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat);
  #if UI_LINUX_HAS_TEXT_INPUT
 diff --git a/pkg/ui/linux/wayland_linux.c b/pkg/ui/linux/wayland_linux.c
-index 24c8c97..d701e50 100644
+index e30b872..129c16a 100644
 --- a/pkg/ui/linux/wayland_linux.c
 +++ b/pkg/ui/linux/wayland_linux.c
 @@ -816,8 +816,9 @@ static void kbd_key(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t t, ui
@@ -326,16 +326,7 @@ index 24c8c97..d701e50 100644
      if (s->move_armed && hypot(s->ptr_x - s->press_x, s->ptr_y - s->press_y) >= CHROME_DRAG_PT) {
          chrome_start_move(s);
          return;
-@@ -1022,7 +1035,7 @@ static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, w
-     LinuxShell *s = d;
-     if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
-     double dy = -wl_fixed_to_double(v) * (s->axis_fine ? 1.0 : 2.4);
--    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = xkb_mods(s->xkb_st), .b = clamp_fp16(dy), .t_ns = mono_ns() });
-+    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = xkb_mods(s->xkb_st) | (s->axis_fine ? UI_WHEEL_PRECISE : 0u), .b = clamp_fp16(dy), .t_ns = mono_ns() });
- }
- static void ptr_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
- static void ptr_source(void *d, struct wl_pointer *p, uint32_t source) {
-@@ -1925,6 +1938,7 @@ UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s) {
+@@ -1936,6 +1949,7 @@ UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s) {
  
  // Requests match ui.begin_window_move, ui.minimize_window and ui.toggle_maximized.
  UI_LINUX_INTERNAL uint64_t wayland_chrome_request(LinuxShell *s, uint64_t request) {
@@ -356,10 +347,10 @@ index fbe0db3..0e1dc38 100644
  uint64_t blood_linux_chrome_request(uint64_t handle, uint64_t request) {
      (void)handle; (void)request;
 diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
-index 964bccc..2a4dbd3 100644
+index a2150d2..dff7919 100644
 --- a/pkg/ui/linux_shell_tests.blood
 +++ b/pkg/ui/linux_shell_tests.blood
-@@ -4114,6 +4114,49 @@ int main(void) {
+@@ -4148,6 +4148,49 @@ int main(void) {
      }
  }
  
@@ -409,7 +400,7 @@ index 964bccc..2a4dbd3 100644
  test "shared ui_inbox never-drop eviction and LinuxShell quit latch preserve EV_UP, UI_EV_KEY_UP, UI_EV_COMMIT, and EV_QUIT" {
      provide { std.sys.FsSys, std.sys.SystemFs } {
          let h: str = std.sys.Fs.read_text("pkg/ui/linux/shell_linux.h")?
-@@ -4668,6 +4711,39 @@ int main(void) {
+@@ -4703,6 +4746,39 @@ int main(void) {
      expect(&s, EV_BLUR, 0);
      expect(&s, EV_DOWN, 0);
      expect(&s, EV_UP, 0);
@@ -449,7 +440,7 @@ index 964bccc..2a4dbd3 100644
      xkb_state_unref(s.xkb_st);
      xkb_keymap_unref(s.xkb_map);
      xkb_context_unref(s.xkb_ctx);
-@@ -5074,6 +5150,8 @@ static void xkb_keymap_key_for_each(struct xkb_keymap *m, xkb_keymap_key_iter_t
+@@ -5123,6 +5199,8 @@ static void xkb_keymap_key_for_each(struct xkb_keymap *m, xkb_keymap_key_iter_t
  static xkb_layout_index_t xkb_state_serialize_layout(struct xkb_state *st, uint32_t t) {
      (void)t; return st ? st->layout : XKB_LAYOUT_INVALID;
  }
@@ -458,7 +449,7 @@ index 964bccc..2a4dbd3 100644
  static HostEvent g_events[8];
  static int g_event_count = 0;
  static void push(LinuxShell *s, HostEvent ev) {
-@@ -6489,9 +6567,11 @@ static void send_keymap(const char *bytes, size_t len, uint32_t size) {
+@@ -6538,9 +6616,11 @@ static void send_keymap(const char *bytes, size_t len, uint32_t size) {
  static void types(int32_t ch) {
      kbd_key(&s, NULL, 0, 0, 16, WL_KEYBOARD_KEY_STATE_PRESSED);
      kbd_key(&s, NULL, 0, 0, 16, WL_KEYBOARD_KEY_STATE_RELEASED);
@@ -471,7 +462,7 @@ index 964bccc..2a4dbd3 100644
  }
  
  static void accepted(const char *bytes, size_t len, int32_t ch) {
-@@ -9486,6 +9566,7 @@ static int32_t named_key_code(xkb_keysym_t sym) { return sym == XKB_KEY_space ?
+@@ -9553,6 +9633,7 @@ static int32_t named_key_code(xkb_keysym_t sym) { return sym == XKB_KEY_space ?
  static uint32_t xkb_keysym_to_utf32(xkb_keysym_t sym) { return sym; }
  static uint64_t toggle_fullscreen(LinuxShell *s) { (void)s; return 0u; }
  static bool compose_key(LinuxShell *, xkb_keysym_t, uint32_t, bool, uint64_t) { return false; }
@@ -571,7 +562,7 @@ index 0000000..7cdafe4
 +    assert actions[1] is .PromptMark(.CommandEnd { exit_code: .Some(3) })
 +}
 diff --git a/pkg/ui/terminal/package.blood b/pkg/ui/terminal/package.blood
-index e4a3812..5d8f253 100644
+index 1c04d8b..f076d03 100644
 --- a/pkg/ui/terminal/package.blood
 +++ b/pkg/ui/terminal/package.blood
 @@ -1,12 +1,11 @@
@@ -590,11 +581,12 @@ index e4a3812..5d8f253 100644
      deps: [
          Dep { name: "ui", allow_ffi: true }
          Dep { name: "ui.tokens" }
-@@ -14,7 +13,6 @@ Package {
+@@ -14,8 +13,6 @@ Package {
          Dep { name: "image" }
          Dep { name: "vt" }
          Dep { name: "pty", allow_ffi: true }
 -        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+-        Dep { name: "tls", caps: [.Fs] }
      ]
      test_deps: [
          Dep { name: "regex" }
@@ -843,10 +835,10 @@ index 10db67a..b5f2b36 100644
  pub fn srgb_dim_toward(fg: vt.Rgb, bg: vt.Rgb) -> vt.Rgb {
 diff --git a/pkg/ui/terminal_transport/package.blood b/pkg/ui/terminal_transport/package.blood
 new file mode 100644
-index 0000000..b1e5c7a
+index 0000000..c7cd3eb
 --- /dev/null
 +++ b/pkg/ui/terminal_transport/package.blood
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,16 @@
 +/// The PTY and WebSocket transports of `ui.terminal`, apart from it so that an app without them needs
 +/// none of their capabilities.
 +Package {
@@ -859,6 +851,7 @@ index 0000000..b1e5c7a
 +        Dep { name: "vt" }
 +        Dep { name: "pty", allow_ffi: true }
 +        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
++        Dep { name: "tls", caps: [.Fs] }
 +    ]
 +    ffi: Ffi {}
 +}
@@ -937,10 +930,10 @@ index 1d7ca2a..5e0e96c 100644
  
  pub fn Modes.default() -> Modes {
 diff --git a/pkg/vt/ops.blood b/pkg/vt/ops.blood
-index 098f18f..73b12b8 100644
+index 8eb3f70..dc2aba8 100644
 --- a/pkg/vt/ops.blood
 +++ b/pkg/vt/ops.blood
-@@ -2900,9 +2900,10 @@ priv fn op_rep(mut s: Screen, modes: Modes, raw_n: u64, width_override: u64) {
+@@ -2886,9 +2886,10 @@ priv fn op_rep(mut s: Screen, modes: Modes, raw_n: u64, width_override: u64) {
  priv fn screen_soft_reset(mut s: Screen, mut modes: Modes) {
      modes.cursor_visible = true
      s.cursor.visible = true
@@ -954,7 +947,7 @@ index 098f18f..73b12b8 100644
      modes.insert_mode = false
      modes.bidi_implicit = true
      modes.origin = false
-@@ -3038,7 +3039,8 @@ priv fn screen_dispatch_csi(mut s: Screen, mut modes: Modes, csi: CsiParams, mut
+@@ -3024,7 +3025,8 @@ priv fn screen_dispatch_csi(mut s: Screen, mut modes: Modes, csi: CsiParams, mut
          if inter == ' ' && final_b == 'q' {
              let ps: u64 = csi.primary_val(0u64, 0u64)
              match ps {
@@ -964,7 +957,7 @@ index 098f18f..73b12b8 100644
                  2u64 => { s.cursor.shape = .Block; s.cursor.blink = false },
                  3u64 => { s.cursor.shape = .Underline; s.cursor.blink = true },
                  4u64 => { s.cursor.shape = .Underline; s.cursor.blink = false },
-@@ -3046,6 +3048,7 @@ priv fn screen_dispatch_csi(mut s: Screen, mut modes: Modes, csi: CsiParams, mut
+@@ -3032,6 +3034,7 @@ priv fn screen_dispatch_csi(mut s: Screen, mut modes: Modes, csi: CsiParams, mut
                  6u64 => { s.cursor.shape = .Bar; s.cursor.blink = false },
                  _ => {},
              }
@@ -972,7 +965,7 @@ index 098f18f..73b12b8 100644
              modes.cursor_blink = s.cursor.blink
          } else if inter == '"' && final_b == 'q' {
              // DECSCA: 1 protects printed cells from DECSED/DECSEL; 0 and 2 stop protecting.
-@@ -3587,6 +3590,15 @@ priv fn op_dispatch_osc133(mut s: Screen, modes: Modes, mut sink: TermSink, rest
+@@ -3573,6 +3576,15 @@ priv fn op_dispatch_osc133(mut s: Screen, modes: Modes, mut sink: TermSink, rest
      let semi2: u64 = find_byte(rest, 0u64, ';')
      if semi2 != 1u64 { return }
      let kind: u8 = rest[0u64]
@@ -988,7 +981,7 @@ index 098f18f..73b12b8 100644
      if kind == 'A' && s.cursor.col > 0u64 && s.cursor.col != s.effective_left(modes) {
          op_carriage_return(mut s, modes)
          op_linefeed(mut s, modes, false)
-@@ -3599,6 +3611,11 @@ priv fn op_dispatch_osc133(mut s: Screen, modes: Modes, mut sink: TermSink, rest
+@@ -3585,6 +3597,11 @@ priv fn op_dispatch_osc133(mut s: Screen, modes: Modes, mut sink: TermSink, rest
          s.semantic = .Prompt
          s.invalidate_style_cache()
          s.marks.record(PromptMark { row_id, abs_row, col, phase: .Prompt })
@@ -1000,7 +993,7 @@ index 098f18f..73b12b8 100644
          sink.push_event(.PromptMark(.PromptStart))
      } else if kind == 'B' {
          s.semantic = .Input
-@@ -3608,6 +3625,8 @@ priv fn op_dispatch_osc133(mut s: Screen, modes: Modes, mut sink: TermSink, rest
+@@ -3594,6 +3611,8 @@ priv fn op_dispatch_osc133(mut s: Screen, modes: Modes, mut sink: TermSink, rest
      } else if kind == 'C' {
          s.semantic = .Output
          s.invalidate_style_cache()
@@ -1009,7 +1002,7 @@ index 098f18f..73b12b8 100644
          s.marks.record(PromptMark { row_id, abs_row, col, phase: .Output { exit_code: .None } })
          sink.push_event(.PromptMark(.CommandExecuted))
      } else if kind == 'D' {
-@@ -3618,6 +3637,7 @@ priv fn op_dispatch_osc133(mut s: Screen, modes: Modes, mut sink: TermSink, rest
+@@ -3604,6 +3623,7 @@ priv fn op_dispatch_osc133(mut s: Screen, modes: Modes, mut sink: TermSink, rest
              .None
          }
          s.semantic = .None
@@ -1017,7 +1010,7 @@ index 098f18f..73b12b8 100644
          s.invalidate_style_cache()
          s.marks.record(PromptMark { row_id, abs_row, col, phase: .Output { exit_code } })
          sink.push_event(.PromptMark(.CommandEnd { exit_code }))
-@@ -4287,7 +4307,10 @@ priv fn term_hard_reset(mut t: Terminal) {
+@@ -4275,7 +4295,10 @@ priv fn term_hard_reset(mut t: Terminal) {
      t.alt.reflow_gen = next_alt_rg
      t.primary.pages.decode_failures = prev_pri_df
      let scheme: ColorScheme = t.modes.color_scheme

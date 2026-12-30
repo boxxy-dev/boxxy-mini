@@ -130,7 +130,7 @@ pub fn Kit.search_field<Msg>(k: Kit, mut v: ui.View<Msg>, key: str, f: SearchFie
 const CLEAR_ICON: f32 = 11.5
 const SEARCH_ICON: f32 = 13.5
 
-/// Leaves one line in the middle of a field. The caret is as high as the room that is left.
+/// Leaves one line in the middle of a field. The caret is never higher than the room that is left.
 priv fn Kit.field_pad(k: Kit, height: f32, left: f32, right: f32) -> ui.Insets {
     let y = std.num.max<f32>((height - k.line_of(bx.theme.BODY)) * 0.5 - 1.0, 0.0)
     ui.Insets { left, top: y, right, bottom: y }

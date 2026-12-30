@@ -31,7 +31,7 @@ index c603fa7..0d8723e 100644
  WL_PRIVATE __attribute__((weak)) const struct wl_interface zwp_tablet_tool_v2_interface = {
      .name = "zwp_tablet_tool_v2", .version = 1,
 diff --git a/pkg/ui/linux/shell_linux.h b/pkg/ui/linux/shell_linux.h
-index 87b436c..a1ded7f 100644
+index b753fc1..d603065 100644
 --- a/pkg/ui/linux/shell_linux.h
 +++ b/pkg/ui/linux/shell_linux.h
 @@ -12,6 +12,7 @@
@@ -50,7 +50,7 @@ index 87b436c..a1ded7f 100644
      uint32_t              corner_pt;             // blur stays inside corners the app rounds by this much
      uint32_t              blur_w, blur_h, blur_r; // the region last asked for, in surface units
      struct wl_output     *wl_out[MAX_OUTPUTS];
-@@ -362,6 +364,7 @@ UI_LINUX_INTERNAL void     wayland_clear_remap_backoff(LinuxShell *s);
+@@ -363,6 +365,7 @@ UI_LINUX_INTERNAL void     wayland_clear_remap_backoff(LinuxShell *s);
  UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s);
  UI_LINUX_INTERNAL uint64_t wayland_chrome_request(LinuxShell *s, uint64_t request);
  UI_LINUX_INTERNAL uint64_t wayland_chrome_state(const LinuxShell *s);
@@ -571,7 +571,7 @@ index 0000000..04ed8af
 +};
 +
 diff --git a/pkg/ui/linux/wayland_linux.c b/pkg/ui/linux/wayland_linux.c
-index b3baf26..bcfcbb4 100644
+index 1399c4a..72816be 100644
 --- a/pkg/ui/linux/wayland_linux.c
 +++ b/pkg/ui/linux/wayland_linux.c
 @@ -88,6 +88,10 @@ uint64_t blood_linux_chrome_state(uint64_t handle) {
@@ -585,7 +585,7 @@ index b3baf26..bcfcbb4 100644
  uint64_t blood_linux_drag_state(uint64_t handle) {
      BORROW_SHELL(s, handle);
      return s && !s->dead && s->kind == UI_SURFACE_WAYLAND ? wayland_drag_state(s) : 0;
-@@ -1643,6 +1647,8 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
+@@ -1654,6 +1658,8 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
      } else if (s->transparent && strcmp(iface, ext_background_effect_manager_v1_interface.name) == 0 && !s->blur_mgr) {
          s->blur_mgr = wl_registry_bind(reg, name, &ext_background_effect_manager_v1_interface, 1);
          if (s->blur_mgr) ext_background_effect_manager_v1_add_listener(s->blur_mgr, &blur_l, s);
@@ -594,7 +594,7 @@ index b3baf26..bcfcbb4 100644
  #if UI_LINUX_HAS_TEXT_INPUT
      } else if (strcmp(iface, zwp_text_input_manager_v3_interface.name) == 0 && !s->ti_mgr) {
          s->ti_mgr = wl_registry_bind(reg, name, &zwp_text_input_manager_v3_interface, 1);
-@@ -1778,6 +1784,7 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
+@@ -1789,6 +1795,7 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
      if (s->blur_mgr) { ext_background_effect_manager_v1_destroy(s->blur_mgr); s->blur_mgr = NULL; }
      s->can_blur = false;
      s->blur_w = s->blur_h = s->blur_r = 0u;
@@ -602,7 +602,7 @@ index b3baf26..bcfcbb4 100644
      if (s->wl_surf) { wl_surface_destroy(s->wl_surf); s->wl_surf = NULL; }
      release_wl_keyboard(s);
      release_wl_pointer(s);
-@@ -2114,6 +2121,17 @@ UI_LINUX_INTERNAL uint64_t wayland_chrome_request(LinuxShell *s, uint64_t reques
+@@ -2125,6 +2132,17 @@ UI_LINUX_INTERNAL uint64_t wayland_chrome_request(LinuxShell *s, uint64_t reques
      return 1;
  }
  
@@ -636,10 +636,10 @@ index 3100839..9c5cf4b 100644
      (void)handle;
      return 0;
 diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
-index 3c4f752..e886ead 100644
+index 19927e2..7f76e38 100644
 --- a/pkg/ui/linux_shell_tests.blood
 +++ b/pkg/ui/linux_shell_tests.blood
-@@ -7514,6 +7514,52 @@ int main(void) {
+@@ -7563,6 +7563,52 @@ int main(void) {
      }
  }
  

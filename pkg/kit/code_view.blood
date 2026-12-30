@@ -168,7 +168,7 @@ pub fn Kit.code<Msg>(k: Kit, mut v: ui.View<Msg>, key: str, look: CodeLook, c: C
                 .Wheel { dx, dy, precise } => {
                     let by = if e.mods.shift { dy } else { dx }
                     if by == 0.0 || (!e.mods.shift && dx.abs() < dy.abs()) { return .Pass }
-                    .Sideways(if precise { by / wide } else { by * 3.0 })
+                    .Sideways(if precise { by / wide } else { by / NOTCH * 3.0 })
                 }
                 .Key { key, .. } => if takes(key, e.mods) { .Key { key, mods: e.mods } } else { return .Pass }
                 .Text { text } => .Text(text.clone())

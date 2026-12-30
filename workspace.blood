@@ -1,5 +1,5 @@
 /// `toolchain` is the pinned Blood version. `tools/setup.sh` downloads it and adds `patches/blood`.
 Workspace {
     members: ["apps/*", "pkg/*", "tools/compare", "tools/icons", "tools/palettes", "tools/rules"]
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
 }

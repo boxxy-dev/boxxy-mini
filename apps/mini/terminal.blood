@@ -43,7 +43,7 @@ priv fn show_sample(mut p: bx.pane.Pane, what: Show) {
     point(mut p, .Down { button: .Left, clicks: 1 }, 60.0, 300.0, ui.Mods {})
     point(mut p, .Move, 260.0, 360.0, ui.Mods {})
     point(mut p, .Up { button: .Left }, 260.0, 360.0, ui.Mods {})
-    point(mut p, .Wheel { dx: 0.0, dy: 24.0, precise: false }, 260.0, 360.0, ui.Mods {})
+    point(mut p, .Wheel { dx: 0.0, dy: bx.kit.NOTCH, precise: false }, 260.0, 360.0, ui.Mods {})
     point(mut p, .Move, 1188.0, 780.0, ui.Mods {})
 }
 

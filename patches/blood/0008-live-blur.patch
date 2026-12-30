@@ -10,10 +10,10 @@ Subject: [PATCH] ui.linux: start and stop desktop blur while a window is open
  3 files changed, 32 insertions(+), 2 deletions(-)
 
 diff --git a/pkg/ui/linux/wayland_linux.c b/pkg/ui/linux/wayland_linux.c
-index d701e50..12e6b79 100644
+index 129c16a..eec0cbf 100644
 --- a/pkg/ui/linux/wayland_linux.c
 +++ b/pkg/ui/linux/wayland_linux.c
-@@ -1499,7 +1499,7 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
+@@ -1510,7 +1510,7 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
          s->deco_mgr = wl_registry_bind(reg, name, &zxdg_decoration_manager_v1_interface, 1);
      } else if (strcmp(iface, wp_cursor_shape_manager_v1_interface.name) == 0 && !s->cur_mgr) {
          s->cur_mgr = wl_registry_bind(reg, name, &wp_cursor_shape_manager_v1_interface, 1);
@@ -22,7 +22,7 @@ index d701e50..12e6b79 100644
          s->blur_mgr = wl_registry_bind(reg, name, &ext_background_effect_manager_v1_interface, 1);
          if (s->blur_mgr) ext_background_effect_manager_v1_add_listener(s->blur_mgr, &blur_l, s);
  #if UI_LINUX_HAS_TEXT_INPUT
-@@ -1936,9 +1936,21 @@ UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s) {
+@@ -1947,9 +1947,21 @@ UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s) {
      return 1;
  }
  
@@ -46,10 +46,10 @@ index d701e50..12e6b79 100644
      switch (request) {
          case 1u:
 diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
-index 3773c9d..7bf92ba 100644
+index 3ba6cb8..1eeb498 100644
 --- a/pkg/ui/linux_shell_tests.blood
 +++ b/pkg/ui/linux_shell_tests.blood
-@@ -7601,6 +7601,17 @@ int main(void) {
+@@ -7650,6 +7650,17 @@ int main(void) {
      assert(!(wayland_chrome_state(&s) & 32u));
      blur_caps(&s, s.blur_mgr, EXT_BACKGROUND_EFFECT_MANAGER_V1_CAPABILITY_BLUR);
      assert(wayland_chrome_state(&s) == (1u | 2u | 32u));

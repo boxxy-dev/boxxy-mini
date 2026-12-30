@@ -322,7 +322,7 @@ index 0000000..5096ab8
 +    assert s == 1
 +}
 diff --git a/pkg/ui/gpu/abi.blood b/pkg/ui/gpu/abi.blood
-index 62b9b1a..02db1d4 100644
+index 3fb7b8a..eb8a8fd 100644
 --- a/pkg/ui/gpu/abi.blood
 +++ b/pkg/ui/gpu/abi.blood
 @@ -41,6 +41,8 @@ pub const QUAD_GLOW: u32 = 4u32
@@ -334,7 +334,7 @@ index 62b9b1a..02db1d4 100644
  /// Base `QuadInst.kind` for user-registered per-material fragment pipelines (`1..=MAX_MATERIALS`).
  pub const QUAD_MATERIAL_BASE: u32 = 64u32
  /// Maximum custom per-material fragment pipeline slots (`1..=8`).
-@@ -565,6 +567,15 @@ pub fn quad(
+@@ -574,6 +576,15 @@ pub fn quad(
      }
  }
  
@@ -350,7 +350,7 @@ index 62b9b1a..02db1d4 100644
  /// A glass quad (`QUAD_GLASS` or `QUAD_GLASS_PILL`): `fill`, the rim's ink, and the additive rim
  /// terms (`glow`, `prism`, `wash`) scaled by `alpha_mul` so fading a glass surface out does not
  /// leave Fresnel glow, wash, or dispersion at full brightness (`sheen` and `corner` modulate
-@@ -832,6 +843,12 @@ pub fn image_inst(rect: ui.Rect, clip: ui.Rect, image: ui.ImageId, flags: u32, a
+@@ -855,6 +866,12 @@ pub fn image_inst(rect: ui.Rect, clip: ui.Rect, image: ui.ImageId, flags: u32, a
      }
  }
  
@@ -364,7 +364,7 @@ index 62b9b1a..02db1d4 100644
  /// `NO_CLIP` clears the index bit and leaves `im.clip` inline; out-of-range indices fail closed.
  @budget(max_heap_allocs: 0)
 diff --git a/pkg/ui/gpu/encode.blood b/pkg/ui/gpu/encode.blood
-index 24b689a..51d7d1f 100644
+index b21bcca..f766636 100644
 --- a/pkg/ui/gpu/encode.blood
 +++ b/pkg/ui/gpu/encode.blood
 @@ -25,7 +25,8 @@ fn paint_state(state: u8, focus_visible: bool) -> u8 {
@@ -606,10 +606,10 @@ index 09f614c..13ec49b 100644
      var out_col = vec4<f32>(0.0);
      let shadow = f16x4(q.shadow);
 diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
-index c832d66..964bccc 100644
+index ea0a7d7..a2150d2 100644
 --- a/pkg/ui/linux_shell_tests.blood
 +++ b/pkg/ui/linux_shell_tests.blood
-@@ -8166,7 +8166,7 @@ test "Linux windows that blend in sRGB mix colors as CSS does, keep shadows out
+@@ -8215,7 +8215,7 @@ test "Linux windows that blend in sRGB mix colors as CSS does, keep shadows out
  #include <webgpu/webgpu.h>
  #include "pkg/ui/linux/wgpu_linux.c"
  
@@ -618,7 +618,7 @@ index c832d66..964bccc 100644
  static uint8_t px[W * H * 4];
  static int at(int x, int y, int c) { return px[(y * W + x) * 4 + c]; }
  static bool near(int a, int b) { return abs(a - b) <= 2; }
-@@ -8204,6 +8204,14 @@ int main(void) {
+@@ -8253,6 +8253,14 @@ int main(void) {
      assert(at(18, 4, 1) < 24 && near(at(18, 32, 1), 129) && at(18, 60, 1) > 230);
      assert(near(at(77, 32, 1), at(18, 32, 1)) && near(at(48, 32, 1), at(4, 32, 1)));
  
@@ -645,10 +645,10 @@ index cd8ac13..f3003fd 100644
 +    assert std.mem.size_of<ui.Style>() == 624u64
  }
 diff --git a/pkg/ui/routing/ephemera.blood b/pkg/ui/routing/ephemera.blood
-index 508923f..9114a0f 100644
+index 1561990..e8821b9 100644
 --- a/pkg/ui/routing/ephemera.blood
 +++ b/pkg/ui/routing/ephemera.blood
-@@ -204,6 +204,14 @@ pub struct Ephemera {
+@@ -210,6 +210,14 @@ pub struct Ephemera {
      cancel_ime: bool = false
      scroll: Vec<ui.engine.ScrollAt>
      scroll_cap: u64
@@ -663,7 +663,7 @@ index 508923f..9114a0f 100644
      scroll_clock: u64
      /// Preallocated scratch index for multi-stretch `fit_scrolls` (sized to
      /// `table_size(scroll_cap)`, or empty with 0 slots when `scroll_cap == 0`). Holds
-@@ -819,6 +827,40 @@ pub fn Ephemera.fit_scrolls(mut e: ui.engine.Ephemera, decl: ui.engine.Decl, lai
+@@ -1009,6 +1017,40 @@ pub fn Ephemera.fit_scrolls(mut e: ui.engine.Ephemera, decl: ui.engine.Decl, lai
      changed
  }
  
@@ -830,10 +830,10 @@ index a6d56b7..c71175b 100644
      // Sweep retires completed tracks after presentation. Observe each
      // completion now: another animation can keep the window busy indefinitely.
 diff --git a/pkg/ui/routing/routes.blood b/pkg/ui/routing/routes.blood
-index 41471b7..89182c6 100644
+index 3f0dadc..9b26c4d 100644
 --- a/pkg/ui/routing/routes.blood
 +++ b/pkg/ui/routing/routes.blood
-@@ -322,6 +322,22 @@ fn add_region(mut r: Routing, overlay: bool, area: ui.authority.Region) {
+@@ -339,6 +339,22 @@ fn add_region(mut r: Routing, overlay: bool, area: ui.authority.Region) {
      if overlay { r.overlays.push(area) } else { r.scratch.rows.push(area) }
  }
  
@@ -856,7 +856,7 @@ index 41471b7..89182c6 100644
  fn push_region(mut r: Routing, h: Hit, m: Membership, decl: Decl, laid: Laid, shown: Shown,
      fields: [FieldBinding], stops: [ui.authority.GlyphStop], mut slide: u64) {
      let rect = h.at
-@@ -362,7 +378,7 @@ fn push_region(mut r: Routing, h: Hit, m: Membership, decl: Decl, laid: Laid, sh
+@@ -379,7 +395,7 @@ fn push_region(mut r: Routing, h: Hit, m: Membership, decl: Decl, laid: Laid, sh
      if target.window != r.window { return }
      let lane: ui.authority.Lane = if h.kind is .Scroll { .Scroll } else { .Control }
      add_region(mut r, h.overlay, ui.authority.Region { lane, target: .Some(target), ..area })
@@ -879,10 +879,10 @@ index 0cc0502..c87406e 100644
      let w = ui.Scene.open<u64>(64, 400.0, 800.0)
      let sh = ui.FakeShell {}
 diff --git a/pkg/ui/slab/motion.blood b/pkg/ui/slab/motion.blood
-index 2edfbcb..8ebc899 100644
+index c34def5..0780183 100644
 --- a/pkg/ui/slab/motion.blood
 +++ b/pkg/ui/slab/motion.blood
-@@ -976,6 +976,7 @@ priv fn copy_ghost_payload(
+@@ -1072,6 +1072,7 @@ priv fn copy_ghost_payload(
          shown.fade_images.push(FadeImage {
              node: dst_node,
              image: im.image,
@@ -962,10 +962,10 @@ index a7efbd6..a204618 100644
      s.tris.clear()
      s.tri_nodes.clear()
 diff --git a/pkg/ui/slab_motion_tests.blood b/pkg/ui/slab_motion_tests.blood
-index 710af43..cd605a3 100644
+index 2e43256..569dd26 100644
 --- a/pkg/ui/slab_motion_tests.blood
 +++ b/pkg/ui/slab_motion_tests.blood
-@@ -1899,7 +1899,7 @@ priv fn inherit_exit_on(mut s: InheritExitApp, move msg: InheritExitMsg, move cm
+@@ -1828,7 +1828,7 @@ priv fn inherit_exit_frame(
  }
  
  test "fade_exit descendants inherit parent exit transition without changing prev.style.transition" {
@@ -988,18 +988,18 @@ index c4dc499..d2718f2 100644
  
  test "OpacityWindow maps presence opacity, guards degenerate bounds, and interns distinct StyleIds" {
 diff --git a/pkg/ui/step.blood b/pkg/ui/step.blood
-index 5984c24..ad4bc03 100644
+index ee78975..daa2012 100644
 --- a/pkg/ui/step.blood
 +++ b/pkg/ui/step.blood
-@@ -1510,6 +1510,7 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
-     }
+@@ -1556,6 +1556,7 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
      w.surfaces_dirty = false
      if paint {
+         if w.eph.advance_wheel_eases(w.now_ns, !(w.motion.pref is .Full)) { w.scroll_moved = true }
 +        if w.eph.reveal(w.slab.v.decl, w.slab.laid, w.now_ns) { w.scroll_moved = true }
          if w.eph.advance_stretches(w.now_ns) { w.scroll_moved = true }
          let projects_paint = S.projects_paint()
-         let quiescent_same_pose = hover_only
-@@ -2425,6 +2426,9 @@ priv fn clear_ancestor_walk(mut d: InputDriver) {
+         let stop_phase: FieldStopPhase = if build { .Rebuild }
+@@ -2489,6 +2490,9 @@ priv fn clear_ancestor_walk(mut d: InputDriver) {
  /// abort or quit).
  priv fn release_stashed_cancel<Msg>(mut w: ui.Scene<Msg>) -> ui.engine.FrameKind {
      w.eph.drag = .None
@@ -1009,7 +1009,7 @@ index 5984c24..ad4bc03 100644
      let released = w.eph.press_to(ui.Id.none())
      let left = w.eph.hover_to(ui.Id.none())
      let flushed = flush_deferred_selection(mut w)
-@@ -2437,7 +2441,7 @@ priv fn release_stashed_cancel<Msg>(mut w: ui.Scene<Msg>) -> ui.engine.FrameKind
+@@ -2501,7 +2505,7 @@ priv fn release_stashed_cancel<Msg>(mut w: ui.Scene<Msg>) -> ui.engine.FrameKind
      if left && ui.scene_reads_hover(w) {
          ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
      } else {
@@ -1018,7 +1018,7 @@ index 5984c24..ad4bc03 100644
      }
  }
  
-@@ -4271,6 +4275,7 @@ priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mo
+@@ -4350,6 +4354,7 @@ priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mo
              let target = tab_focus(w, mods.shift)
              let moved = focus_button(mut w.eph, target)
              let field_moved = ui.engine.place_field_focus(mut w, target)
@@ -1026,7 +1026,7 @@ index 5984c24..ad4bc03 100644
              (paint_if(moved || field_moved), .Done)
          }
          ui.KeyIn.Enter | ui.KeyIn.Space => {
-@@ -4787,6 +4792,48 @@ fn input_tick_need<Msg>(w: ui.Scene<Msg>) -> ui.engine.FrameKind {
+@@ -4912,6 +4917,48 @@ fn input_tick_need<Msg>(w: ui.Scene<Msg>) -> ui.engine.FrameKind {
      else { paint_if(moving(w)) }
  }
  
@@ -1075,7 +1075,7 @@ index 5984c24..ad4bc03 100644
  fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> InputPlan<Msg> {
      let prev_hover_only = w.hover_only_paint
      let was_idle = w.pending is ui.engine.FrameKind.Idle
-@@ -4798,6 +4845,11 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
+@@ -4923,6 +4970,11 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
              let prev_y = w.eph.pointer_y
              w.eph.pointer_x = x
              w.eph.pointer_y = y
@@ -1087,7 +1087,7 @@ index 5984c24..ad4bc03 100644
              let held = w.eph.grip
              let active_drag = w.eph.drag
              w.eph.drag = .None
-@@ -4844,15 +4896,21 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
+@@ -4969,15 +5021,21 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
              }
              w.eph.pointer_x = x
              w.eph.pointer_y = y
@@ -1112,7 +1112,7 @@ index 5984c24..ad4bc03 100644
              }
              if w.eph.drag is .Some(dg) {
                  if ui.engine.drag_grip_live(w.authority, w.members, dg) {
-@@ -4879,6 +4937,11 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
+@@ -5004,6 +5062,11 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
              let prev_y = w.eph.pointer_y
              w.eph.pointer_x = x
              w.eph.pointer_y = y
@@ -1195,10 +1195,10 @@ index 04be821..8bfe5ef 100644
      /// when its effective alpha is in `(0.001, 0.999)` and (this node is an `overlay` or has no
      /// `overlay` descendants), so overlapping children fade as one layer instead of double-blending.
 diff --git a/pkg/ui/view.blood b/pkg/ui/view.blood
-index 58a3bda..e1024bb 100644
+index 9ae76bf..0f8e91e 100644
 --- a/pkg/ui/view.blood
 +++ b/pkg/ui/view.blood
-@@ -3181,6 +3181,13 @@ pub fn View.image_styled<Msg>(mut v: ui.View<Msg>, key: str, size: ui.Size, imag
+@@ -3185,6 +3185,13 @@ pub fn View.image_styled<Msg>(mut v: ui.View<Msg>, key: str, size: ui.Size, imag
      v.decl.images.push(ui.engine.ImageAt { node, image })
  }
  

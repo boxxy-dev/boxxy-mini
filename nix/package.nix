@@ -52,7 +52,7 @@ let
   bloodSource = fetchgit {
     url = "https://github.com/anomalyco/blood.git";
     rev = pin "BLOOD_COMMIT";
-    hash = "sha256-VvdtO8CrrwXLoZjddvg61b86Qk/buZxLQvnv0ESdIGM=";
+    hash = "sha256-9WtgNmiERYj+M+MDXPygy24GanyjBj7yLm6O2o9qCqg=";
     leaveDotGit = true;
     postFetch = ''
       git -C $out cat-file commit HEAD > $TMPDIR/commit

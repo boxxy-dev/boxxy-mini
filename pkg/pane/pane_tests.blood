@@ -198,7 +198,7 @@ test "a pasted text is wrapped when the program asks for it" {
 test "the wheel scrolls history, small steps add up and a turn starts again" {
     let p = with_history()
     p.options.settings.invert_scroll = false
-    wheel(mut p, -24.0, false, NONE)
+    wheel(mut p, -bx.kit.NOTCH, false, NONE)
     assert p.state.term.viewport_offset() == 3
     wheel(mut p, -12.0, true, NONE)
     assert p.state.term.viewport_offset() == 3
@@ -207,23 +207,23 @@ test "the wheel scrolls history, small steps add up and a turn starts again" {
     wheel(mut p, 20.0, true, NONE)
     assert p.state.term.viewport_offset() == 3
     p.options.settings.invert_scroll = true
-    wheel(mut p, -24.0, false, NONE)
+    wheel(mut p, -bx.kit.NOTCH, false, NONE)
     assert p.state.term.viewport_offset() == 0
 }
 
 test "the wheel sends arrows to a full-screen program and reports to one with the mouse" {
     let p = a_pane(20, 3)
     p.show("\x1b[?1049h", 0)
-    wheel(mut p, -24.0, false, NONE)
+    wheel(mut p, -bx.kit.NOTCH, false, NONE)
     assert sent(mut p) == "\x1b[A\x1b[A\x1b[A"
     p.show("\x1b[?1000;1006h", 0)
-    wheel(mut p, 24.0, false, NONE)
+    wheel(mut p, bx.kit.NOTCH, false, NONE)
     assert sent(mut p) == "\x1b[<65;1;1M"
 }
 
 test "Ctrl and the wheel ask for larger or smaller text, in whole steps" {
     let p = a_pane(20, 3)
-    wheel(mut p, -24.0, false, CTRL)
+    wheel(mut p, -bx.kit.NOTCH, false, CTRL)
     assert p.notices == [.Zoom(1)]
     p.notices.clear()
     wheel(mut p, 30.0, true, CTRL)

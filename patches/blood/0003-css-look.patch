@@ -1,8 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Boxxy Mini <boxxy@localhost>
 Date: Sat, 26 Dec 2026 20:15:24 +0200
-Subject: [PATCH] ui.linux: sRGB blending, fading outlines, frost saturation
- and centered wrapped text
+Subject: [PATCH] ui.linux: sRGB blending, fading outlines and frost saturation
 
 ---
  pkg/ui/android/android_tests.blood      |  4 +-
@@ -10,7 +9,6 @@ Subject: [PATCH] ui.linux: sRGB blending, fading outlines, frost saturation
  pkg/ui/gpu/abi.blood                    | 10 ++++
  pkg/ui/gpu/encode.blood                 | 22 ++++++--
  pkg/ui/linux/shaders.wgsl.inc           | 49 ++++++++++++++----
- pkg/ui/linux/text_linux.c               |  8 ++-
  pkg/ui/linux/wayland_stubs.c            | 11 ++++
  pkg/ui/linux/wgpu_linux.c               | 31 +++++++++---
  pkg/ui/linux_shell_tests.blood          | 67 +++++++++++++++++++++++++
@@ -21,7 +19,7 @@ Subject: [PATCH] ui.linux: sRGB blending, fading outlines, frost saturation
  pkg/ui/style.blood                      |  6 +++
  pkg/ui/window/chrome.blood              |  9 ++++
  pkg/ui/window/live_box.blood            |  2 +-
- 16 files changed, 201 insertions(+), 28 deletions(-)
+ 15 files changed, 194 insertions(+), 27 deletions(-)
 
 diff --git a/pkg/ui/android/android_tests.blood b/pkg/ui/android/android_tests.blood
 index d9d8a81..5a70a52 100644
@@ -52,7 +50,7 @@ index 2efbe8b..63b0a73 100644
          let hlsl: str = std.sys.Fs.read_text("pkg/ui/win/shaders.hlsl")?
          let mac: str = std.sys.Fs.read_text("pkg/ui/mac/metal_mac.m")?
 diff --git a/pkg/ui/gpu/abi.blood b/pkg/ui/gpu/abi.blood
-index 016814f..62b9b1a 100644
+index 5c381b4..3fb7b8a 100644
 --- a/pkg/ui/gpu/abi.blood
 +++ b/pkg/ui/gpu/abi.blood
 @@ -39,6 +39,8 @@ pub const QUAD_GLASS_PILL: u32 = 3u32
@@ -64,7 +62,7 @@ index 016814f..62b9b1a 100644
  /// Base `QuadInst.kind` for user-registered per-material fragment pipelines (`1..=MAX_MATERIALS`).
  pub const QUAD_MATERIAL_BASE: u32 = 64u32
  /// Maximum custom per-material fragment pipeline slots (`1..=8`).
-@@ -625,6 +627,14 @@ pub fn frosted(q: ui.engine.QuadInst, frost: f32) -> ui.engine.QuadInst {
+@@ -634,6 +636,14 @@ pub fn frosted(q: ui.engine.QuadInst, frost: f32) -> ui.engine.QuadInst {
      ui.engine.QuadInst { flags: q.flags | ui.engine.QUAD_FROST, border: std.simd.f16x4.from_array([b[0u64], b[1u64], b[2u64], k.to_f16()]), ..q }
  }
  
@@ -80,7 +78,7 @@ index 016814f..62b9b1a 100644
  @budget(max_heap_allocs: 0)
  pub fn QuadInst.with_radii(q: ui.engine.QuadInst, tl: f32, tr: f32, br: f32, bl: f32) -> ui.engine.QuadInst {
 diff --git a/pkg/ui/gpu/encode.blood b/pkg/ui/gpu/encode.blood
-index 7002283..24b689a 100644
+index 2886d47..b21bcca 100644
 --- a/pkg/ui/gpu/encode.blood
 +++ b/pkg/ui/gpu/encode.blood
 @@ -277,6 +277,14 @@ priv fn has_gradient_border(st: ui.Style) -> bool {
@@ -278,25 +276,6 @@ index 042f0ab..09f614c 100644
 -    return in.color * clip_cov;
 +    return paint(in.color) * clip_cov;
  }
-diff --git a/pkg/ui/linux/text_linux.c b/pkg/ui/linux/text_linux.c
-index 24f5fe3..1050f23 100644
---- a/pkg/ui/linux/text_linux.c
-+++ b/pkg/ui/linux/text_linux.c
-@@ -671,7 +671,13 @@ static uint32_t emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, c
-             }
-             uint32_t end = i, next = i;
-             if (i < n && brk != UINT32_MAX && brk > start) { end = brk; next = brk + 1; }
--            if (em) emit_range(t, em, f, fb, shaped, start, end, box_x, base);
-+            if (em) {
-+                float ox = box_x, lw = 0.0f;
-+                uint8_t al = tr->align & 0x03u;
-+                for (uint32_t k = start; al != 0u && k < end; k++) lw += shaped[k].adv;
-+                if (al != 0u && lw < box_w) ox += (box_w - lw) * (al == 1u ? 0.5f : 1.0f);
-+                emit_range(t, em, f, fb, shaped, start, end, ox, base);
-+            }
-             if (!explicit_pitch) base += pitch;
-             line_idx++;
-             start = next;
 diff --git a/pkg/ui/linux/wayland_stubs.c b/pkg/ui/linux/wayland_stubs.c
 index 107ac65..9c5cf4b 100644
 --- a/pkg/ui/linux/wayland_stubs.c
@@ -325,7 +304,7 @@ index 107ac65..9c5cf4b 100644
 +}
  #endif
 diff --git a/pkg/ui/linux/wgpu_linux.c b/pkg/ui/linux/wgpu_linux.c
-index f138fb9..70f358b 100644
+index 6c4b2cf..198e681 100644
 --- a/pkg/ui/linux/wgpu_linux.c
 +++ b/pkg/ui/linux/wgpu_linux.c
 @@ -163,6 +163,7 @@ struct UiGpu {
@@ -425,10 +404,10 @@ index f138fb9..70f358b 100644
      (void)surf; (void)width_pt; (void)height_pt; (void)scale;
      errno = ENOSYS;
 diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
-index df9c828..90d4b44 100644
+index a93a2d3..9552199 100644
 --- a/pkg/ui/linux_shell_tests.blood
 +++ b/pkg/ui/linux_shell_tests.blood
-@@ -8142,6 +8142,73 @@ int main(void) {
+@@ -8191,6 +8191,73 @@ int main(void) {
      }
  }
  

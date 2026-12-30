@@ -19,7 +19,8 @@ Boxxy's widgets: buttons, linked strips, lists, switches, fields, dropdowns, sli
 - A dropdown with a search field needs the id of its popup: `Dropdown.new(search_in)`.
 - Functions that take a `body` closure need `@inline`, or Blood reports "borrowed view" where they are used.
 - Blood drops the last line of wrapped text when its box is half a point too low. Let text be as high as it wants.
-- The caret is as high as the text field without its padding, see `field_pad`.
+- The caret is as high as a line of the font, but never higher than the text field without its padding, see `field_pad`.
+- One step of a mouse wheel is `NOTCH` points, and Blood has changed that before. Never write the number elsewhere.
 
 ## Port from
 In Boxxy's `crates/`. Read the tests there first.
