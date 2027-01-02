@@ -226,6 +226,8 @@ test "corners are round only while the window floats on the desktop" {
 test "the sidebar slides in from outside, and the window buttons stay where they are" {
     let r = Rig.new(1)
     let content = ui.key("root").child("content").child("column")
+    let toggle = ui.key("root").child("corner").child("sidebar")
+    let last = layout(r.f).strip
     for opening in [true, false] {
         r.f.run(.ToggleSidebar)
         r.tell(.Wake)
@@ -235,6 +237,12 @@ test "the sidebar slides in from outside, and the window buttons stay where they
             r.send(.Tick { now_ns: r.now })
             let column = r.w.rect_of(content) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
             assert (column.x + column.w - 1200.0).abs() < 1.0
+            // Nothing crosses the button of the sidebar, and the tabs never turn back.
+            let button = r.w.rect_of(toggle) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+            let strip = (r.w.rect_of(content.child("header").child("tabs")) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)).x
+            assert button.x == PAD && button.w >= 39.9 && button.w <= 56.1 && button.x + button.w <= strip
+            assert if opening { strip > last - 0.6 } else { strip < last + 0.6 }
+            last = strip
             if r.w.rect_of(ui.key("root").child("side").child("dock")) is .Some(dock) {
                 assert (dock.x + dock.w - column.x).abs() < 1.0
                 if dock.x < -1.0 { moving += 1 }

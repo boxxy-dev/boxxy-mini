@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 rm -rf build/scenes
 mkdir -p build/scenes
 failed=0
+[ -n "$(ls tests/pictures 2>/dev/null)" ] || echo "scenes: no pictures in tests/pictures/, so nothing was compared. Copy them from build/scenes/ of a version that looks right" >&2
 for scene in $(build/boxxy-mini --list-scenes); do
     build/boxxy-mini --ephemeral --scene "$scene" --snap "build/scenes/$scene.png" || failed=1
     [ -s "build/scenes/$scene.png" ] || { echo "scenes: $scene drew nothing" >&2; failed=1; continue; }

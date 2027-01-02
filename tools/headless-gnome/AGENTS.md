@@ -9,6 +9,7 @@ Starts GNOME Shell without a screen, with its own settings folder and D-Bus, and
 - `run.sh`: starts the session and runs a command in it. `MON=1920x1080` changes the screen size.
 - `drive.py`: helpers for the mouse, screenshots, window positions and GNOME's JavaScript.
 - `titlebar.py`: resizes a window on all edges and corners. `want` and `got` must be equal. It only prints them, so read the output.
+- `pointer.py`: counts how often the pointer over the terminal changes its shape, and whether typing hides it. It prints `TOO MANY` when it flashes. Run it after upgrading Blood.
 - `tabs.py`: opens, uses, drags, renames and closes tabs, resizes and restarts the program, and takes a picture after each step. Look at the pictures.
 - `splits.py`: splits, resizes, moves, searches and closes panes, answers the question before closing, and takes a picture after each step. Look at the pictures.
 - `features.py`: uses the command palette, the Colors page, the bookmark editor and the form, runs a bookmark, and takes a picture after each step. Look at the pictures.

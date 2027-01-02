@@ -37,7 +37,7 @@ index d9d8a81..5a70a52 100644
      let s = ui.android.Surface.new<DummyMsg>(32u64, .Light)
      s.inner.window.input_with(mut app, .Resize { width: 240.0, height: 240.0 }, group_opacity_draw, dummy_app_on)
 diff --git a/pkg/ui/frame_buffers_phase1_tests.blood b/pkg/ui/frame_buffers_phase1_tests.blood
-index 2efbe8b..63b0a73 100644
+index f31600a..a27ea7b 100644
 --- a/pkg/ui/frame_buffers_phase1_tests.blood
 +++ b/pkg/ui/frame_buffers_phase1_tests.blood
 @@ -127,7 +127,7 @@ test "txc WGSL quad_fs uses 0.5 half-width AA and stroke_fs keeps 0.75 full-widt
@@ -50,7 +50,7 @@ index 2efbe8b..63b0a73 100644
          let hlsl: str = std.sys.Fs.read_text("pkg/ui/win/shaders.hlsl")?
          let mac: str = std.sys.Fs.read_text("pkg/ui/mac/metal_mac.m")?
 diff --git a/pkg/ui/gpu/abi.blood b/pkg/ui/gpu/abi.blood
-index 5c381b4..3fb7b8a 100644
+index 73584f1..66f4639 100644
 --- a/pkg/ui/gpu/abi.blood
 +++ b/pkg/ui/gpu/abi.blood
 @@ -39,6 +39,8 @@ pub const QUAD_GLASS_PILL: u32 = 3u32
@@ -78,7 +78,7 @@ index 5c381b4..3fb7b8a 100644
  @budget(max_heap_allocs: 0)
  pub fn QuadInst.with_radii(q: ui.engine.QuadInst, tl: f32, tr: f32, br: f32, bl: f32) -> ui.engine.QuadInst {
 diff --git a/pkg/ui/gpu/encode.blood b/pkg/ui/gpu/encode.blood
-index 2886d47..b21bcca 100644
+index 03d5537..31f4ed7 100644
 --- a/pkg/ui/gpu/encode.blood
 +++ b/pkg/ui/gpu/encode.blood
 @@ -277,6 +277,14 @@ priv fn has_gradient_border(st: ui.Style) -> bool {
@@ -96,16 +96,16 @@ index 2886d47..b21bcca 100644
  /// Matches the f16-quantized shadow visibility thresholds used by every quad backend.
  @inline
  @budget(max_heap_allocs: 0)
-@@ -309,7 +317,7 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
+@@ -310,7 +318,7 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
              && !ui.engine.is_no_clip(shown.clip[i]) {
              ax_run_clips += 1
          }
 -        if i < shown.style.len() && has_gradient_border(shown.style[i]) { grad_borders += 1 }
 +        if i < shown.style.len() && (has_gradient_border(shown.style[i]) || fading_border(shown.style[i]) is .Some(_)) { grad_borders += 1 }
-         if i < shown.style.len() && has_gradient_shadow(shown.style[i]) { grad_shadows += 1 }
+         if i < shown.style.len() && needs_companion_shadow(shown.style[i], 1.0) { companion_shadows += 1 }
      }
      // +2 for active/fading focus rings, +MAX_CARDS for optional rotation/stretch card markers.
-@@ -1037,8 +1045,9 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
+@@ -1040,8 +1048,9 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
              .Some(bc) => bc
              .None => if border_w > 0.0 { theme_palette(theme).border } else { clear }
          }
@@ -116,7 +116,7 @@ index 2886d47..b21bcca 100644
          } else {
              let kind: u32 = if shown.style[i].glass is ui.Glass.Pill { ui.engine.QUAD_GLASS_PILL } else { ui.engine.QUAD_GLASS }
              let rim_ink = if state_border is .Some(_) || border_w > 0.0 {
-@@ -1058,10 +1067,17 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
+@@ -1061,10 +1070,17 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
          }
          let q2 = if asym { q.with_radii(eff_radii[0u64], eff_radii[1u64], eff_radii[2u64], eff_radii[3u64]) } else { q }
          if frost > 0.0 {
@@ -136,7 +136,7 @@ index 2886d47..b21bcca 100644
      true
  }
 diff --git a/pkg/ui/linux/shaders.wgsl.inc b/pkg/ui/linux/shaders.wgsl.inc
-index 042f0ab..09f614c 100644
+index ddfb768..44fa36e 100644
 --- a/pkg/ui/linux/shaders.wgsl.inc
 +++ b/pkg/ui/linux/shaders.wgsl.inc
 @@ -85,6 +85,17 @@ fn f16x4(v: vec2<u32>) -> vec4<f32> {
@@ -216,7 +216,7 @@ index 042f0ab..09f614c 100644
      if (bw > 0.01 && ink.w > 0.001) {
          let inner_cov = clamp(0.5 - (d + bw) / (2.0 * aa), 0.0, 1.0);
          bc = ink * clamp(fill_cov - inner_cov, 0.0, 1.0);
-@@ -543,9 +563,9 @@ fn glyph_fs(in: GlyphVOut) -> @location(0) vec4<f32> {
+@@ -529,9 +549,9 @@ fn glyph_fs(in: GlyphVOut) -> @location(0) vec4<f32> {
      let lin = in.color;
      let alpha = max(lin.a, 1e-6);
      let luminance = clamp(dot(lin.rgb / alpha, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
@@ -227,8 +227,8 @@ index 042f0ab..09f614c 100644
 +    return paint(lin) * boosted;
  }
  
- struct StrokeVOut {
-@@ -763,7 +783,7 @@ fn stroke_fs(in: StrokeVOut) -> @location(0) vec4<f32> {
+ fn sample_glyph_tex(tex: texture_2d<f32>, samp: sampler, in: GlyphVOut) -> vec4<f32> {
+@@ -800,7 +820,7 @@ fn stroke_fs(in: StrokeVOut) -> @location(0) vec4<f32> {
          let duty = f32(s.info.y) / 255.0;
          if (fract(t * len / period) > duty) { discard; }
      }
@@ -237,7 +237,7 @@ index 042f0ab..09f614c 100644
      let a = ink.a * cov * fade;
      if (a <= 0.0005) { discard; }
      var out_col = vec4<f32>(ink.rgb * cov * fade, a);
-@@ -808,7 +828,7 @@ fn image_fs(in: ImageVOut) -> @location(0) vec4<f32> {
+@@ -845,7 +865,7 @@ fn image_fs(in: ImageVOut) -> @location(0) vec4<f32> {
          discard;
      }
      let c = textureSampleLevel(image_tex, image_samp, in.uv, 0.0);
@@ -246,7 +246,7 @@ index 042f0ab..09f614c 100644
      if (out_col.a <= 0.0005) { discard; }
      return out_col;
  }
-@@ -897,12 +917,21 @@ fn frost_cut_fs(in: QuadVOut) -> @location(0) vec4<f32> {
+@@ -934,12 +954,21 @@ fn frost_cut_fs(in: QuadVOut) -> @location(0) vec4<f32> {
  }
  
  // Bent toward the centre near the rim as a thick pane refracts, a little less colorful, lifted
@@ -269,7 +269,7 @@ index 042f0ab..09f614c 100644
      let half_sz = q.rect.zw * 0.5;
      let across = (in.pt - (q.rect.xy + half_sz)) / max(half_sz, vec2<f32>(1.0));
      let edge = exp(-max(-cov.y, 0.0) / 5.0);
-@@ -940,5 +969,5 @@ fn tri_fs(in: TriVOut) -> @location(0) vec4f {
+@@ -977,5 +1006,5 @@ fn tri_fs(in: TriVOut) -> @location(0) vec4f {
          clip_cov = clip_coverage(clips[slot], frag_pt(in.pos.xy), 0.5 / max(u.scale, 1.0));
          if (clip_cov <= 0.0005) { discard; }
      }
@@ -304,10 +304,10 @@ index 107ac65..9c5cf4b 100644
 +}
  #endif
 diff --git a/pkg/ui/linux/wgpu_linux.c b/pkg/ui/linux/wgpu_linux.c
-index 6c4b2cf..198e681 100644
+index eff598a..16f5681 100644
 --- a/pkg/ui/linux/wgpu_linux.c
 +++ b/pkg/ui/linux/wgpu_linux.c
-@@ -163,6 +163,7 @@ struct UiGpu {
+@@ -166,6 +166,7 @@ struct UiGpu {
      // The swapchain's own format, and the sRGB format the pipelines draw through views of it.
      WGPUTextureFormat   surface_fmt;
      WGPUTextureFormat   view_fmt;
@@ -315,7 +315,7 @@ index 6c4b2cf..198e681 100644
      WGPUCompositeAlphaMode alpha_mode;
      WGPUCompositeAlphaMode panel_alpha_mode;
      bool                surface_ok;
-@@ -193,6 +194,10 @@ static uint64_t now_ns(void) {
+@@ -197,6 +198,10 @@ static uint64_t now_ns(void) {
      return (uint64_t)ts.tv_sec * 1000000000uLL + (uint64_t)ts.tv_nsec;
  }
  
@@ -326,7 +326,7 @@ index 6c4b2cf..198e681 100644
  static float srgb_to_lin(uint8_t c) {
      float s = (float)c / 255.0f;
      return s <= 0.04045f ? s / 12.92f : powf((s + 0.055f) / 1.055f, 2.4f);
-@@ -305,7 +310,12 @@ static WGPURenderPipeline make_pso_for(UiGpu *g, WGPUPipelineLayout pl, const ch
+@@ -309,7 +314,12 @@ static WGPURenderPipeline make_pso_for(UiGpu *g, WGPUPipelineLayout pl, const ch
      target.format = format;
      target.blend = blend;
      target.writeMask = WGPUColorWriteMask_All;
@@ -339,7 +339,7 @@ index 6c4b2cf..198e681 100644
      frag.module = g->shader;
      frag.entryPoint = sv(fs);
      frag.targetCount = 1;
-@@ -348,6 +358,12 @@ static WGPUTextureFormat srgb_of(WGPUTextureFormat f) {
+@@ -352,6 +362,12 @@ static WGPUTextureFormat srgb_of(WGPUTextureFormat f) {
      return f;
  }
  
@@ -352,7 +352,7 @@ index 6c4b2cf..198e681 100644
  // Picks the swapchain format (an sRGB one, or an 8-bit one drawn through an sRGB view of it) and
  // the supported alpha modes before any pipeline is made for that format.
  static void choose_surface_format(UiGpu *g, UiSurfaceKind kind) {
-@@ -363,7 +379,7 @@ static void choose_surface_format(UiGpu *g, UiSurfaceKind kind) {
+@@ -367,7 +383,7 @@ static void choose_surface_format(UiGpu *g, UiSurfaceKind kind) {
      if (pick == WGPUTextureFormat_Undefined && caps.formatCount > 0) pick = caps.formats[0];
      if (pick != WGPUTextureFormat_Undefined) {
          g->surface_fmt = pick;
@@ -361,7 +361,7 @@ index 6c4b2cf..198e681 100644
      }
      g->alpha_mode = WGPUCompositeAlphaMode_Auto;
      g->panel_alpha_mode = WGPUCompositeAlphaMode_Auto;
-@@ -805,7 +821,8 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
+@@ -822,7 +838,8 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
      g->scale = (isfinite(scale) && scale >= 0.25f) ? scale : 1.0f;
      g->headless = !surf || surf->kind == UI_SURFACE_HEADLESS;
      g->surface_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
@@ -371,7 +371,7 @@ index 6c4b2cf..198e681 100644
  
      g->instance = acquire_instance();
      if (!g->instance) { free(g); return NULL; }
-@@ -1705,10 +1722,10 @@ uint64_t ui_gpu_render_scene(
+@@ -1819,10 +1836,10 @@ uint64_t ui_gpu_render_scene(
  
      bool transparent = g->alpha_mode == WGPUCompositeAlphaMode_Premultiplied ||
                         g->alpha_mode == WGPUCompositeAlphaMode_Inherit;
@@ -385,7 +385,7 @@ index 6c4b2cf..198e681 100644
      begin_frost(g, base_q, ov_q);
      bool via_scene = g->frost.on && !g->headless;
      g->frost.enc = enc;
-@@ -2149,7 +2166,7 @@ bool ui_gpu_save_png(UiGpu *g, const char *path) {
+@@ -2263,7 +2280,7 @@ bool ui_gpu_save_png(UiGpu *g, const char *path) {
      // is *_sRGB, or raw linear when unorm). Un-premultiply in linear space and encode to straight
      // gamma-sRGB RGBA8 so translucent pixels are neither darkened nor blown out.
      bool is_srgb = g->view_fmt == WGPUTextureFormat_BGRA8UnormSrgb ||
@@ -394,7 +394,7 @@ index 6c4b2cf..198e681 100644
      for (size_t i = 0; i < (size_t)total; i += 4u) {
          uint8_t bl = px[i + 0u];
          uint8_t gr = px[i + 1u];
-@@ -2226,6 +2243,8 @@ void ui_gpu_destroy(UiGpu *g) {
+@@ -2341,6 +2358,8 @@ void ui_gpu_destroy(UiGpu *g) {
  #else
  #include <errno.h>
  
@@ -404,10 +404,10 @@ index 6c4b2cf..198e681 100644
      (void)surf; (void)width_pt; (void)height_pt; (void)scale;
      errno = ENOSYS;
 diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
-index a93a2d3..9552199 100644
+index d7653ea..1c0714b 100644
 --- a/pkg/ui/linux_shell_tests.blood
 +++ b/pkg/ui/linux_shell_tests.blood
-@@ -8191,6 +8191,73 @@ int main(void) {
+@@ -8768,6 +8768,73 @@ int main(void) {
      }
  }
  
@@ -482,7 +482,7 @@ index a93a2d3..9552199 100644
      if std.os.target_os() != 0 { return }
      provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
 diff --git a/pkg/ui/phase0_contract_tests.blood b/pkg/ui/phase0_contract_tests.blood
-index 5ee7b9f..cd8ac13 100644
+index 868f06b..240a902 100644
 --- a/pkg/ui/phase0_contract_tests.blood
 +++ b/pkg/ui/phase0_contract_tests.blood
 @@ -613,5 +613,5 @@ test "phase0: core struct sizes remain pinned" {
@@ -493,7 +493,7 @@ index 5ee7b9f..cd8ac13 100644
 +    assert std.mem.size_of<ui.Style>() == 480u64
  }
 diff --git a/pkg/ui/routing/overscroll_tests.blood b/pkg/ui/routing/overscroll_tests.blood
-index 5475139..e667592 100644
+index 2fd0731..264d4a3 100644
 --- a/pkg/ui/routing/overscroll_tests.blood
 +++ b/pkg/ui/routing/overscroll_tests.blood
 @@ -823,7 +823,7 @@ priv fn outset_draw(s: OutsetApp, mut v: ui.View<u64>) {
@@ -506,10 +506,10 @@ index 5475139..e667592 100644
      let w = ui.Scene.open<u64>(128, 200.0, 400.0)
      let sh = ui.FakeShell {}
 diff --git a/pkg/ui/routing/scale_xy_tests.blood b/pkg/ui/routing/scale_xy_tests.blood
-index 02fc4cf..0cc0502 100644
+index 04096d8..c0d44f1 100644
 --- a/pkg/ui/routing/scale_xy_tests.blood
 +++ b/pkg/ui/routing/scale_xy_tests.blood
-@@ -31,7 +31,7 @@ priv fn near(a: f32, b: f32) -> bool {
+@@ -37,7 +37,7 @@ priv fn assert_rect(got: Option<ui.Rect>, want: ui.Rect, label: str) needs { std
  }
  
  test "scale_xy: keeps ui.Style at 456 bytes and scales X independently" {
@@ -532,29 +532,29 @@ index 6989d20..c4dc499 100644
  
  test "OpacityWindow maps presence opacity, guards degenerate bounds, and interns distinct StyleIds" {
 diff --git a/pkg/ui/style.blood b/pkg/ui/style.blood
-index 74d5d81..04be821 100644
+index 7db9568..e34b20a 100644
 --- a/pkg/ui/style.blood
 +++ b/pkg/ui/style.blood
 @@ -275,6 +275,9 @@ pub struct Style {
-     pressed_bg: Option<ui.Color> = Option.None
+     pub pressed_bg: Option<ui.Color> = Option.None
      /// Optional direct border / glass rim color; falls back to `ui.Theme.border` (when `border_w > 0`) or the glass default.
-     border: Option<ui.Color> = Option.None
+     pub border: Option<ui.Color> = Option.None
 +    /// Fades the outline from `border` at the top to this color at the bottom. Linux only: elsewhere,
 +    /// and on glass, gradient and vibrancy surfaces, it is `border` all around.
-+    border_end: Option<ui.Color> = Option.None
++    pub border_end: Option<ui.Color> = Option.None
      /// Optional explicit border / glass rim color used on the Paint-only path while hovered (and while pressed/focused when `pressed_border` is `.None`).
-     hover_border: Option<ui.Color> = Option.None
+     pub hover_border: Option<ui.Color> = Option.None
      /// Optional explicit border / glass rim color used on the Paint-only path while pressed or keyboard-focused.
 @@ -346,6 +349,9 @@ pub struct Style {
      /// On an `overlay` box on the Mac, the opacity (0..1) of a blur of what lies under it, laid
      /// inside its rounded rect before it draws (`ui.QUAD_FROST`); 0 none, and none off the overlay.
-     frost: f32 = 0.0
+     pub frost: f32 = 0.0
 +    /// How colorful that blur is: 1 as it was, 0 gray, above 1 livelier. `.None` keeps the lit and
 +    /// slightly faded look of the Mac. Linux only.
-+    frost_saturation: Option<f32> = Option.None
++    pub frost_saturation: Option<f32> = Option.None
      /// Its surface on the Mac: flat, or lit glass (`ui.QUAD_GLASS`, `ui.QUAD_GLASS_PILL`) whose rim
      /// is its border, or a faint white one.
-     glass: ui.Glass = ui.Glass.Flat
+     pub glass: ui.Glass = ui.Glass.Flat
 diff --git a/pkg/ui/window/chrome.blood b/pkg/ui/window/chrome.blood
 index f24b43a..707cffd 100644
 --- a/pkg/ui/window/chrome.blood
@@ -583,10 +583,10 @@ index f24b43a..707cffd 100644
  /// the title bar is pressed: a press released in place is still an ordinary click. False when no
  /// button is down or the system draws the title bar.
 diff --git a/pkg/ui/window/live_box.blood b/pkg/ui/window/live_box.blood
-index a9b5dda..9a6d4e3 100644
+index a6797f6..201b5e6 100644
 --- a/pkg/ui/window/live_box.blood
 +++ b/pkg/ui/window/live_box.blood
-@@ -30,7 +30,7 @@ fn live_bindings_ok(d: ui.engine.Decl, s: ui.engine.Shown) -> bool {
+@@ -30,7 +30,7 @@ pub fn live_bindings_ok(d: ui.engine.Decl, s: ui.engine.Shown) -> bool {
          if i < next || i >= d.len() || i >= s.id.len() || item.node >= s.exiting_from { return false }
          if d.id[i] != s.id[i] || d.kind[i] != s.kind[i] || !ui.engine.live_group(s.kind[i]) { return false }
          let st = s.style[i]
@@ -595,6 +595,3 @@ index a9b5dda..9a6d4e3 100644
              return false
          }
          if !ui.paint_bounds_ok(s.presented[i]) || !ui.paint_bounds_ok(s.clip[i]) || !(s.alpha[i] >= 0.0 && s.alpha[i] <= 1.0) {
--- 
-2.98.0
-

@@ -8,7 +8,7 @@ priv const MIN_HEIGHT: f32 = 240.0
 /// The font of GNOME's interface. Without it, the desktop's own takes its place.
 priv const FONT: str = "Adwaita Sans"
 priv const SEMIBOLD: u8 = 2
-const FONT_SLOTS: bx.kit.Fonts = bx.kit.Fonts { regular: ui.FACE_USER, bold: ui.FACE_USER + 1 }
+const FONT_SLOTS: bx.kit.Fonts = bx.kit.Fonts { regular: ui.FACE_USER, bold: ui.FACE_USER + 1, mono_bold: ui.FACE_USER + 2 }
 /// The size of a terminal's text that the shortcuts keep to, and the usual one.
 priv const SMALLEST: i32 = 6
 priv const LARGEST: i32 = 72
@@ -84,6 +84,7 @@ priv fn window_spec(dark: bool, w: f32, h: f32) -> ui.app.WindowSpec {
 priv fn load_fonts<Id, Msg>(mut r: ui.app.Runner<Id, Msg>) needs { ui.WindowHost } {
     r.font(FONT_SLOTS.regular, FONT)
     r.font(FONT_SLOTS.bold, FONT, SEMIBOLD)
+    r.font(FONT_SLOTS.mono_bold, "monospace", ui.FACE_BOLD)
 }
 
 priv fn report(opened: bool) -> u8 needs { std.sys.Stdio } {
@@ -337,8 +338,9 @@ priv fn Shared.work(m: Shared, mut r: ui.app.Runner<u64, Sent>, mut state: State
         if state.windows[i].frame.ext.bookmarks.work(mut w) { dirty = true }
         load_logo(mut state.windows[i].frame, mut w)
         if state.windows[i].frame.ext.prefs.work(mut w, TERMINAL_FACES + 4) { dirty = true }
-        let _ = w.set_cursor(state.windows[i].frame.cursor())
     })
+    // Blood would set its own again before each turn, and bring back a hidden one.
+    r.set_cursor(id, .Some(state.windows[i].frame.cursor()))
     let hides = state.windows[i].frame.hides_pointer()
     if hides && !state.windows[i].hides_pointer { let _ = ui.hide_pointer(r.window_handle(id)) }
     state.windows[i].hides_pointer = hides

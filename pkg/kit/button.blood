@@ -20,12 +20,10 @@ pub enum ButtonSize {
     Compact
     /// Wide and rounder, for the main step of a dialog.
     Call
-    /// Only an icon, in header bars.
+    /// Only an icon, in header bars. Takes a `width`.
     Header
     /// Only an icon.
     Icon
-    /// An icon above a small label.
-    Switcher
 }
 
 pub struct Button {
@@ -79,9 +77,8 @@ priv fn ButtonSize.frame(s: ButtonSize, width: ui.Sizing) -> ui.Box {
         .Standard => ui.Box { w: width, min_h: 34.0, pad: ui.Insets.xy(12.0, 5.0) }
         .Compact => ui.Box { w: width, min_h: 24.0, pad: ui.Insets.xy(8.0, 2.0) }
         .Call => ui.Box { w: width, min_w: 72.0, min_h: 34.0, pad: ui.Insets.xy(22.0, 6.0) }
-        .Header => ui.Box.fixed(40.0, 32.0)
+        .Header => ui.Box { w: match width { .Hug => .Fixed(40.0), _ => width }, h: .Fixed(32.0) }
         .Icon => ui.Box.fixed(28.0, 28.0)
-        .Switcher => ui.Box { w: width, min_h: 48.0, pad: ui.Insets.xy(4.0, 5.0), gap: 2.0 }
     }
 }
 
@@ -108,10 +105,9 @@ pub fn Kit.button<Msg>(k: Kit, mut v: ui.View<Msg>, key: str, b: Button, move ms
         if !b.flush { style = shaded(style, if b.size == .Call { t.shadow_card } else { t.shadow_control }, press) }
     }
     let frame = ui.Box { gap: 6.0, align: .Center, justify: .Center, style: v.style(style), ..b.size.frame(b.width) }
-    let text = if b.size == .Switcher { bx.theme.Text { size: bx.theme.BASE_SIZE * 0.75, weight: 700 } } else { bx.theme.HEADING }
-    let g = if b.size == .Switcher { v.open_col(key, ui.Box { gap: 2.0, ..frame }) } else { v.open_row(key, frame) }
+    let g = v.open_row(key, frame)
     if b.icon is .Some(icon) { k.icon(mut v, "icon", bx.icons.Want { icon, size: b.size.icon() }, b.icon_color ?? p.text) }
-    if !b.label.is_empty() { k.text(mut v, "label", b.label, text, p.text) }
+    if !b.label.is_empty() { k.text(mut v, "label", b.label, bx.theme.HEADING, p.text) }
     v.end(move g)
     finish(mut v, if b.name.is_empty() { b.label } else { b.name }, b.disabled, move msg)
 }

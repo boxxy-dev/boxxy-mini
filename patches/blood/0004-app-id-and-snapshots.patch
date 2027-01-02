@@ -13,10 +13,10 @@ Subject: [PATCH] ui.linux: app id and snapshots without a screen
  6 files changed, 71 insertions(+), 11 deletions(-)
 
 diff --git a/pkg/ui/linux/shell_linux.c b/pkg/ui/linux/shell_linux.c
-index abe1012..13d00ab 100644
+index 74d30ac..62854d0 100644
 --- a/pkg/ui/linux/shell_linux.c
 +++ b/pkg/ui/linux/shell_linux.c
-@@ -882,6 +882,25 @@ static uint64_t toggle_fullscreen(LinuxShell *s) {
+@@ -970,6 +970,25 @@ static uint64_t toggle_fullscreen(LinuxShell *s) {
      return 0;
  }
  
@@ -42,7 +42,7 @@ index abe1012..13d00ab 100644
  static bool linux_cmdline_arg_complete(const char *buf, size_t n, size_t cap, const char *arg) {
      if (n + 1u < cap) return true;
      if (!buf || !arg || arg < buf) return false;
-@@ -1051,6 +1070,7 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
+@@ -1139,6 +1158,7 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
          s->title[n] = 0;
      }
      read_cmdline(s);
@@ -50,7 +50,7 @@ index abe1012..13d00ab 100644
      s->xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
      bool ok = false;
      if (s->png_path || s->headless_daemon) {
-@@ -1059,7 +1079,7 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
+@@ -1147,7 +1167,7 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
              s->max_frames = 0;
          } else if (!s->custom_headless) {
              const char *script_env = getenv("BLOOD_UI_HEADLESS_SCRIPT");
@@ -59,7 +59,7 @@ index abe1012..13d00ab 100644
                  s->max_frames = 0;
              } else {
                  s->custom_headless = true;
-@@ -1108,6 +1128,11 @@ static uint64_t headless_next_event(LinuxShell *s, HostEvent *ev_buf) {
+@@ -1196,6 +1216,11 @@ static uint64_t headless_next_event(LinuxShell *s, HostEvent *ev_buf) {
      memset(&ev, 0, sizeof(ev));
      ev.t_ns = 1000000000uLL + (uint64_t)s->script_step * TICK_NS;
      int step = s->script_step++;
@@ -71,7 +71,7 @@ index abe1012..13d00ab 100644
      switch (step) {
          case 0: ev.kind = EV_MOVE; ev.a = (int32_t)(s->w_pt * 8u); ev.b = (int32_t)(s->h_pt * 8u); break;
          case 1: ev.kind = EV_KEY; ev.a = 9; break;
-@@ -2114,6 +2139,10 @@ static void destroy_shell(LinuxShell *s, bool save_png) {
+@@ -2204,6 +2229,10 @@ static void destroy_shell(LinuxShell *s, bool save_png) {
      if (!s) return;
      if (save_png && s->kind == UI_SURFACE_HEADLESS && s->gpu && !s->headless_daemon && s->png_path) {
          bool ok = ui_gpu_save_png(s->gpu, s->png_path);
@@ -82,7 +82,7 @@ index abe1012..13d00ab 100644
          printf("saved PNG: %s (%s)\n", s->png_path, ok ? "ok" : "FAILED");
          printf("ui headless run (Blood + owned wgpu-native Vulkan + FreeType R8 atlas):\n");
          printf("  last frame: %u quads, %u text runs, %u strokes, %u images, viewport %ux%u@%.0fx\n",
-@@ -2126,6 +2155,7 @@ static void destroy_shell(LinuxShell *s, bool save_png) {
+@@ -2216,6 +2245,7 @@ static void destroy_shell(LinuxShell *s, bool save_png) {
                     (unsigned long long)s->gpu_us[(s->gpu_n * 99u) / 100u], (unsigned long long)s->gpu_us[s->gpu_n - 1u]);
          }
      }
@@ -91,10 +91,10 @@ index abe1012..13d00ab 100644
  #if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
      pthread_mutex_lock(&g_linux_a11y_mu);
 diff --git a/pkg/ui/linux/shell_linux.h b/pkg/ui/linux/shell_linux.h
-index e9b3bb7..d568080 100644
+index f6d59d9..3c36573 100644
 --- a/pkg/ui/linux/shell_linux.h
 +++ b/pkg/ui/linux/shell_linux.h
-@@ -123,6 +123,7 @@ typedef struct LinuxShell {
+@@ -125,6 +125,7 @@ typedef struct LinuxShell {
      const char   *png_path;
      char          png_buf[1024];
      int           script_step;
@@ -103,7 +103,7 @@ index e9b3bb7..d568080 100644
      // Finite poll limit from --frames N in silent headless mode (0 = unlimited).
      int           max_frames;
 diff --git a/pkg/ui/linux/wayland_linux.c b/pkg/ui/linux/wayland_linux.c
-index b20862a..e30b872 100644
+index c6d0d15..62015b9 100644
 --- a/pkg/ui/linux/wayland_linux.c
 +++ b/pkg/ui/linux/wayland_linux.c
 @@ -34,6 +34,14 @@ void blood_linux_stage_layer(const LayerRequest *request, uint64_t count) {
@@ -121,7 +121,7 @@ index b20862a..e30b872 100644
  void blood_linux_stage_chrome(uint64_t flags, uint64_t corner_pt) {
      staged_chrome = flags;
      staged_corner = corner_pt;
-@@ -1687,7 +1695,8 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
+@@ -1894,7 +1902,8 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
          wl_surface_set_buffer_scale(s->wl_surf, sc);
          s->wl_buffer_scale = sc;
      }
@@ -157,10 +157,10 @@ index 9c5cf4b..fbe0db3 100644
 -}
  #endif
 diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
-index 9552199..ea0a7d7 100644
+index 1c0714b..be51f59 100644
 --- a/pkg/ui/linux_shell_tests.blood
 +++ b/pkg/ui/linux_shell_tests.blood
-@@ -7543,6 +7543,22 @@ int main(void) {
+@@ -8120,6 +8120,22 @@ int main(void) {
      assert(create_toplevel(&s, "app"));
      uint32_t w[16];
  
@@ -214,6 +214,3 @@ index 707cffd..d1f84d6 100644
  /// Lets the pointer drag the window once it travels 4 points from the current press. Call it when
  /// the title bar is pressed: a press released in place is still an ordinary click. False when no
  /// button is down or the system draws the title bar.
--- 
-2.98.0
-

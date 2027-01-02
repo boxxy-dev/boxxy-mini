@@ -6,13 +6,19 @@ priv const PAD: f32 = 8.0
 priv const GAP: f32 = 6.0
 priv const HEADER_BUTTON: f32 = 40.0
 /// Keeps a part of the header bar free, to move the window by.
-priv const SPACER: f32 = 30.0
+priv const SPACER: f32 = 24.0
 /// How wide a letter of the badge can be, whose place is needed before it is drawn.
 priv const BADGE_LETTER: f32 = 6.5
 priv const SIDEBAR_MIN: f32 = 200.0
 priv const SIDEBAR_MAX: f32 = 800.0
 priv const SIDEBAR_STEP: f32 = 10.0
 priv const HANDLE: f32 = 4.0
+/// How much wider the button of the sidebar is while that is open.
+priv const STRETCH: f32 = 16.0
+/// The part of the sidebar above its page.
+const SIDEBAR_HEADER: f32 = 48.0
+priv const PAGE_ICONS_LEFT: f32 = 6.0
+const PAGE_ICONS_RIGHT: f32 = 12.0
 /// What a docked sidebar leaves to the terminal.
 priv const CONTENT_MIN: f32 = 320.0
 
@@ -43,6 +49,20 @@ priv fn buttons_width(count: u64) -> f32 { if count == 0 { 0.0 } else { count.to
 
 fn badge_width(badge: str) -> f32 { if badge.is_empty() { 0.0 } else { badge.len().to_f32() * BADGE_LETTER + 24.0 } }
 
+/// How wide the buttons in the corner of the window are, which lie over the sidebar too.
+priv fn Frame.corner_width<E>(f: Frame<E>) -> f32 { buttons_width(if f.draws_buttons() { f.buttons.leading.len() } else { 0 }) + HEADER_BUTTON }
+
+/// The place of the icons of `pages` pages in the sidebar, with the space around them.
+fn page_icons(pages: u64) -> f32 { PAGE_ICONS_LEFT + buttons_width(pages) - if pages == 0 { 0.0 } else { GAP } + PAGE_ICONS_RIGHT }
+
+/// How much wider the button of the open sidebar gets, if the icons of its pages leave the room.
+fn Frame.stretch<E>(f: Frame<E>, sidebar: f32, pages: u64) -> f32 {
+    std.num.clamp<f32>(sidebar - PAD - f.corner_width() - page_icons(pages), 0.0, STRETCH)
+}
+
+/// Where the header of the open sidebar starts, beside the corner.
+fn Frame.sidebar_start<E>(f: Frame<E>, sidebar: f32, pages: u64) -> f32 { PAD + f.corner_width() + f.stretch(sidebar, pages) }
+
 /// Where everything ends up, also while the sidebar still slides.
 fn layout<E>(f: Frame<E>) -> Layout { layout_at(f, if f.sidebar.open { 1.0 } else { 0.0 }) }
 
@@ -54,8 +74,9 @@ fn layout_at<E>(f: Frame<E>, open: f32) -> Layout {
     let left = std.f32.round((sidebar + t.chrome_border) * open * f.scale) / f.scale
     let width = std.num.max<f32>(f.width - left, 120.0)
     let header = if f.settings.hide_headerbar { 0.0 } else { HEADER + t.chrome_border }
-    let (leading, trailing): (u64, u64) = if f.draws_buttons() { (f.buttons.leading.len(), f.buttons.trailing.len()) } else { (0, 0) }
-    let before = PAD + buttons_width(leading) + HEADER_BUTTON + GAP + SPACER + GAP
+    let trailing: u64 = if f.draws_buttons() { f.buttons.trailing.len() } else { 0 }
+    // The corner is over the open sidebar, so the tabs need no room for it then.
+    let before = PAD + (f.corner_width() + GAP + SPACER + GAP) * (1.0 - open)
     let after = PAD + buttons_width(trailing) + HEADER_BUTTON + GAP + badge_width(f.badge) + 2.0 * GAP
     let room = std.num.max<f32>(width - before - after, 160.0)
     let count = f.places()

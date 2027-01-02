@@ -2,7 +2,7 @@
 namespace bx.mini
 
 /// The window's font slots for the terminals, behind those of the widgets.
-priv const TERMINAL_FACES: u8 = FONT_SLOTS.bold + 1
+priv const TERMINAL_FACES: u8 = FONT_SLOTS.mono_bold + 1
 
 /// How `command` starts in `folder`, or without one the user's shell.
 priv fn order(place: bx.core.Place, s: bx.settings.Settings, size: bx.launch.Size, folder: Option<str>, command: Vec<str>) -> bx.launch.Order {
@@ -23,11 +23,19 @@ priv const SAMPLE: str = "\x1b]133;A\x07\x1b[1;32mme@example\x1b[0m:\x1b[1;34m~/
 /// Separators of Powerline prompts, which Blood draws as shapes.
 priv const PROMPT: str = "\r\n \x1b[35m\u{E0B6}\x1b[30;45m ~/project \x1b[0;35m\u{E0B4}\x1b[0m \x1b[33m\u{E0B6}\x1b[30;43m main \x1b[0;33m\u{E0B4}\x1b[0m\r\n\r\n \x1b[36m\u{E0B2}\x1b[30;46m src \x1b[0;36m\u{E0B0}\x1b[0m \x1b[32m\u{E0B3} one \u{E0B1} \u{E0B7} two \u{E0B5}\x1b[0m\r\n"
 
+/// Characters that no text font has. They look different on each computer, so there is no picture to
+/// compare with.
+priv const SCRIPTS: str = "|12345678|12345678|\r\n|🙂🚀❤\u{FE0F}👍\u{1F3FD}|emoji   |\r\n|👩\u{200D}💻👨\u{200D}👩\u{200D}👧🇩🇪🇯🇵|joined  |\r\n|你好世界|Chinese |\r\n|こんにち|Japanese|\r\n|안녕하세|Korean  |\r\n|\u{F07B} \u{E702} \u{F121} \u{F17C} |icons   |\r\n|é ñ ů ẽ |accents |\r\n|☺ ★ ⌘ ✓ |symbols |\r\n\r\n\u{5E9}\u{5DC}\u{5D5}\u{5DD}  \u{645}\u{631}\u{62D}\u{628}\u{627}  1\u{FE0F}\u{20E3} 2\u{FE0F}\u{20E3}\r\n"
+
 /// Fills a terminal without a shell.
 priv fn show_sample(mut p: bx.pane.Pane, what: Show) {
     let now: u64 = 0
     if what is .Prompt {
         p.show(PROMPT, now)
+        return
+    }
+    if what is .Fonts {
+        p.show(SCRIPTS, now)
         return
     }
     if what is .Card {

@@ -14,10 +14,10 @@ pub struct Scene {
     part: Option<Part> = .None
 }
 
-/// What prepared terminals show: colors, a selection with everything that lies over the text, or the
-/// card of a picture.
+/// What prepared terminals show: colors, a selection with everything that lies over the text, the card
+/// of a picture, a prompt, or characters that come from other fonts.
 @derive(Copy, std.Eq)
-enum Show { Text, Marks, Card, Prompt }
+enum Show { Text, Marks, Card, Prompt, Fonts }
 
 /// The parts of the window that a prepared screen shows, besides four tabs.
 @derive(Copy, std.Eq)
@@ -36,6 +36,7 @@ pub fn scenes() -> Vec<Scene> {
         Scene { name: "terminal-marks", theme: bx.theme.boxxy_dark(), show: .Marks }
         Scene { name: "terminal-card", theme: bx.theme.boxxy_light(), show: .Card }
         Scene { name: "terminal-prompt", theme: bx.theme.boxxy_dark(), show: .Prompt }
+        Scene { name: "terminal-fonts", theme: bx.theme.boxxy_dark(), show: .Fonts }
         Scene { name: "tabs-many", theme: bx.theme.boxxy_dark(), around: .Many }
         Scene { name: "tab-drag", theme: bx.theme.boxxy_dark(), around: .Drag }
         Scene { name: "tab-torn", theme: bx.theme.boxxy_light(), around: .Torn }

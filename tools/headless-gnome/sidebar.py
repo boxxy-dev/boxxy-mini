@@ -15,5 +15,5 @@ def film(name):
         if os.path.exists(p): os.remove(p)
         shot(p); print(name,i,round((time.time()-t)*1000),flush=True)
 to(x+30,y+22,4); film('open')
-time.sleep(1); to(x+430,y+22,4); film('close')
+time.sleep(1); to(x+30,y+22,4); film('close')
 app.terminate()

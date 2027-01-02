@@ -1,4 +1,4 @@
-/// Draws the header bar: the buttons of the window and its tabs.
+/// Draws the header bar: the buttons of the window and its tabs, and the corner they share with the sidebar.
 namespace bx.shell
 
 const KIND_ICON: f32 = 14.0
@@ -32,19 +32,56 @@ fn Frame.header_view<E, M>(f: Frame<E>, l: Layout, mut v: ui.View<Event<M>>) {
     let below = f.below_header()
     let t = f.kit.tokens.with_header_like(below.alpha(1.0))
     let back = f.header_fill()
-    v.row("header", ui.Box { h: .Fixed(HEADER), gap: GAP, align: .Center, pad: ui.Insets.xy(PAD, 0.0), style: v.style(fill(back)) }) { mut v =>
-        f.window_buttons(f.buttons.leading, t, mut v)
-        f.header_button("sidebar", .DockLeft, "Toggle Sidebar", t, .Sidebar, mut v)
-        v.spacer("room", .Fixed(SPACER), .Fixed(1.0))
+    v.row("header", ui.Box { h: .Fixed(HEADER), gap: GAP, align: .Center, pad: ui.Insets { left: l.strip - l.left, top: 0.0, right: PAD, bottom: 0.0 }, style: v.style(fill(back)) }) { mut v =>
         f.strip_view(l, t, mut v)
         f.kit.button(mut v, "add", bx.kit.Button { icon: .Some(.Plus), icon_color: .Some(t.header_text), size: .Icon, tone: .Flat, name: "New Tab" }, .NewTab)
         v.space()
         f.badge_view(t, mut v)
         f.kit.button(mut v, "overview", bx.kit.Button { icon: .Some(.TabOverview), size: .Header, name: "Tabs Overview", in_header: .Some(t.header_text), selected: f.overview.open }, .Overview(.Toggle))
-        f.window_buttons(f.buttons.trailing, t, mut v)
+        f.window_buttons(f.buttons.trailing, t.header_text, mut v)
     }
     grab(mut v)
     if t.chrome_border > 0.0 { v.rect("line", ui.Box { h: .Fixed(t.chrome_border), style: v.style(fill(t.ink)) }) }
+}
+
+/// The buttons in the corner of the window, which stay there while the sidebar slides below them.
+/// `stretch` is how much wider the last one is.
+fn Frame.corner_view<E, M>(f: Frame<E>, stretch: f32, mut v: ui.View<Event<M>>) {
+    let t = f.kit.tokens.with_header_like(f.below_header().alpha(1.0))
+    // The header bar and the sidebar can be of different brightness.
+    let text = if f.sidebar.open { f.kit.tokens.sidebar_text } else { t.header_text }
+    v.row("corner", ui.Box { w: .Hug, h: .Fixed(HEADER), gap: GAP, align: .Center, pad: ui.Insets { left: PAD, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        f.window_buttons(f.buttons.leading, text, mut v)
+        f.kit.button(mut v, "sidebar", bx.kit.Button { icon: .Some(.DockLeft), size: .Header, width: .Fixed(HEADER_BUTTON + stretch), name: "Toggle Sidebar", in_header: .Some(text) }, .Sidebar)
+    }
+}
+
+/// The name of the page and the icons of all, beside the corner. The icons keep to the edge of the
+/// sidebar at `edge`. The name stays where it is, as wide as in the open one, and the edge covers it.
+fn Frame.sidebar_header_view<E: bx.ext.Extension<M>, M>(f: Frame<E>, l: Layout, start: f32, edge: f32, open: f32, mut v: ui.View<Event<M>>) {
+    let t = f.kit.tokens
+    let pages = f.ext.pages()
+    let shown = f.page_shown() ?? ""
+    let icons = page_icons(pages.len())
+    let width = edge - start
+    if width <= 0.0 { return }
+    v.row("row", ui.Box { justify: .End, align: .Center, style: v.style(ui.Style { clip_children: true }), ..ui.Box.fixed(width, HEADER) }) { mut v =>
+        let room = width - icons
+        if room > 0.0 {
+            v.row("name", ui.Box { align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 0.0, bottom: 0.0 }, style: v.style(ui.Style { clip_children: true, opacity: std.num.clamp<f32>(open, 0.0, 1.0) }), ..ui.Box.fixed(room, HEADER) }) { mut v =>
+                let look = ui.Style { color: .Some(bx.kit.paint(t.sidebar_text)), font: f.kit.font(bx.theme.TITLE_4) }
+                let whole = std.num.max<f32>(l.sidebar - start - icons - 10.0, 1.0)
+                for p in pages { if p.id == shown { v.text_box("text", p.title, .Fixed(whole), .Fixed(f.kit.line_of(bx.theme.TITLE_4)), v.style(look)) } }
+            }
+        }
+        v.row("pages", ui.Box { gap: GAP, align: .Center, pad: ui.Insets { left: PAGE_ICONS_LEFT, top: 0.0, right: PAGE_ICONS_RIGHT, bottom: 0.0 }, ..ui.Box.fixed(icons, HEADER) }) { mut v =>
+            for p in pages {
+                // The one that shows closes the sidebar.
+                f.kit.button(mut v, p.id, bx.kit.Button { icon: .Some(p.icon), size: .Header, name: p.title.clone(), selected: p.id == shown, in_header: .Some(t.sidebar_text) }, if p.id == shown { .Sidebar } else { .Page(p.id.clone()) })
+            }
+        }
+    }
+    grab(mut v)
 }
 
 fn Frame.badge_view<E, M>(f: Frame<E>, t: bx.theme.Tokens, mut v: ui.View<Event<M>>) {
@@ -57,17 +94,17 @@ fn Frame.badge_view<E, M>(f: Frame<E>, t: bx.theme.Tokens, mut v: ui.View<Event<
     }
 }
 
-priv fn Frame.header_button<E, M>(f: Frame<E>, key: str, icon: bx.icons.Icon, name: str, t: bx.theme.Tokens, move msg: Event<M>, mut v: ui.View<Event<M>>) {
-    f.kit.button(mut v, key, bx.kit.Button { icon: .Some(icon), size: .Header, name: name.clone(), in_header: .Some(t.header_text) }, move msg)
+priv fn Frame.header_button<E, M>(f: Frame<E>, key: str, icon: bx.icons.Icon, name: str, text: bx.theme.Color, move msg: Event<M>, mut v: ui.View<Event<M>>) {
+    f.kit.button(mut v, key, bx.kit.Button { icon: .Some(icon), size: .Header, name: name.clone(), in_header: .Some(text) }, move msg)
 }
 
-priv fn Frame.window_buttons<E, M>(f: Frame<E>, buttons: Vec<bx.desktop.Button>, t: bx.theme.Tokens, mut v: ui.View<Event<M>>) {
+priv fn Frame.window_buttons<E, M>(f: Frame<E>, buttons: Vec<bx.desktop.Button>, text: bx.theme.Color, mut v: ui.View<Event<M>>) {
     if !f.draws_buttons() { return }
     for b in buttons {
         match b {
-            .Minimize => f.header_button("minimize", .Minus, "Minimize Window", t, .Minimize, mut v)
-            .Maximize => if f.chrome.maximized { f.header_button("maximize", .ViewRestore, "Restore Window", t, .Maximize, mut v) } else { f.header_button("maximize", .ViewFullscreen, "Maximize Window", t, .Maximize, mut v) }
-            .Close => f.header_button("close", .WindowClose, "Close Window", t, .Close, mut v)
+            .Minimize => f.header_button("minimize", .Minus, "Minimize Window", text, .Minimize, mut v)
+            .Maximize => if f.chrome.maximized { f.header_button("maximize", .ViewRestore, "Restore Window", text, .Maximize, mut v) } else { f.header_button("maximize", .ViewFullscreen, "Maximize Window", text, .Maximize, mut v) }
+            .Close => f.header_button("close", .WindowClose, "Close Window", text, .Close, mut v)
         }
     }
 }

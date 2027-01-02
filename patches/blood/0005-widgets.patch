@@ -322,7 +322,7 @@ index 0000000..5096ab8
 +    assert s == 1
 +}
 diff --git a/pkg/ui/gpu/abi.blood b/pkg/ui/gpu/abi.blood
-index 3fb7b8a..eb8a8fd 100644
+index 66f4639..7261a5b 100644
 --- a/pkg/ui/gpu/abi.blood
 +++ b/pkg/ui/gpu/abi.blood
 @@ -41,6 +41,8 @@ pub const QUAD_GLOW: u32 = 4u32
@@ -364,10 +364,10 @@ index 3fb7b8a..eb8a8fd 100644
  /// `NO_CLIP` clears the index bit and leaves `im.clip` inline; out-of-range indices fail closed.
  @budget(max_heap_allocs: 0)
 diff --git a/pkg/ui/gpu/encode.blood b/pkg/ui/gpu/encode.blood
-index b21bcca..f766636 100644
+index 31f4ed7..0f1222b 100644
 --- a/pkg/ui/gpu/encode.blood
 +++ b/pkg/ui/gpu/encode.blood
-@@ -25,7 +25,8 @@ fn paint_state(state: u8, focus_visible: bool) -> u8 {
+@@ -25,7 +25,8 @@ pub fn paint_state(state: u8, focus_visible: bool) -> u8 {
  /// `hover`; hovered uses `hover`; idle keeps `base`.
  @inline
  @budget(max_heap_allocs: 0)
@@ -380,7 +380,7 @@ index b21bcca..f766636 100644
 @@ -41,14 +42,14 @@ priv fn pick_state_color(base: Option<ui.Color>, hover: Option<ui.Color>, presse
  @inline
  @budget(max_heap_allocs: 0)
- fn resolve_quad_border(st: ui.Style, state: u8 = 0u8) -> Option<ui.Color> {
+ pub fn resolve_quad_border(st: ui.Style, state: u8 = 0u8) -> Option<ui.Color> {
 -    pick_state_color(st.border, st.hover_border, st.pressed_border, state)
 +    pick_state_color(st.border, st.hover_border, st.pressed_border, state, st.focus_ring_only)
  }
@@ -388,16 +388,16 @@ index b21bcca..f766636 100644
  /// Resolves the Paint-only ink color for `st` in `state`.
  @inline
  @budget(max_heap_allocs: 0)
- fn resolve_ink_color(st: ui.Style, state: u8 = 0u8) -> Option<ui.Color> {
+ pub fn resolve_ink_color(st: ui.Style, state: u8 = 0u8) -> Option<ui.Color> {
 -    pick_state_color(st.color, st.hover_color, st.pressed_color, state)
 +    pick_state_color(st.color, st.hover_color, st.pressed_color, state, st.focus_ring_only)
  }
  
  /// Resolves a flat, non-vibrant surface fill from `st` and interactive state.
-@@ -58,7 +59,7 @@ fn resolve_ink_color(st: ui.Style, state: u8 = 0u8) -> Option<ui.Color> {
+@@ -58,7 +59,7 @@ pub fn resolve_ink_color(st: ui.Style, state: u8 = 0u8) -> Option<ui.Color> {
  /// and steps unstyled buttons across `ui.Theme` `bg` / `surface` / `border`.
  @budget(max_heap_allocs: 0)
- fn resolve_quad_fill(st: ui.Style, is_button: bool, state: u8, theme: ui.tokens.Theme) -> ui.Color {
+ pub fn resolve_quad_fill(st: ui.Style, is_button: bool, state: u8, theme: ui.tokens.Theme) -> ui.Color {
 -    match pick_state_color(st.bg, st.hover_bg, st.pressed_bg, state) {
 +    match pick_state_color(st.bg, st.hover_bg, st.pressed_bg, state, st.focus_ring_only) {
          .Some(fc) => fc
@@ -414,22 +414,22 @@ index b21bcca..f766636 100644
 +    std.os.target_os() == 0 && !st.vibrancy && st.offset_shadow is .Some(o) && o.color.a > 0.0 && (o.dx != 0.0 || o.dy != 0.0)
 +}
 +
- /// True when a gradient needs a separate clear-fill rect to cast its drop shadow.
+ /// True when a surface's quad kind reuses the shadow lanes (gradient or glass) and needs a
+ /// separate clear-fill rect to cast its drop shadow at `alpha`.
  @inline
- @budget(max_heap_allocs: 0)
-@@ -319,9 +327,10 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
+@@ -320,9 +328,10 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
          }
          if i < shown.style.len() && (has_gradient_border(shown.style[i]) || fading_border(shown.style[i]) is .Some(_)) { grad_borders += 1 }
-         if i < shown.style.len() && has_gradient_shadow(shown.style[i]) { grad_shadows += 1 }
-+        if i < shown.style.len() && has_offset_shadow(shown.style[i]) { grad_shadows += 1 }
+         if i < shown.style.len() && needs_companion_shadow(shown.style[i], 1.0) { companion_shadows += 1 }
++        if i < shown.style.len() && has_offset_shadow(shown.style[i]) { companion_shadows += 1 }
      }
      // +2 for active/fading focus rings, +MAX_CARDS for optional rotation/stretch card markers.
--    ui.engine.grow_vec(mut fb.quads, shown.id.len() + grad_borders + grad_shadows + decl.paints.len() + shown.field_paints.len() + 2u64 + MAX_CARDS)
-+    ui.engine.grow_vec(mut fb.quads, shown.id.len() + grad_borders + grad_shadows + decl.paints.len() + shown.field_paints.len() + shown.bars.len() * 2 + 2u64 + MAX_CARDS)
+-    ui.engine.grow_vec(mut fb.quads, shown.id.len() + grad_borders + companion_shadows + decl.paints.len() + shown.field_paints.len() + 2u64 + MAX_CARDS)
++    ui.engine.grow_vec(mut fb.quads, shown.id.len() + grad_borders + companion_shadows + decl.paints.len() + shown.field_paints.len() + shown.bars.len() * 2 + 2u64 + MAX_CARDS)
      ui.engine.grow_vec(mut fb.live_targets, decl.live_boxes.len())
      let gt_from = shown.ghost_texts_from.to_u64()
      let gi_from = shown.ghost_icons_from.to_u64()
-@@ -525,6 +534,9 @@ fn quad_reach(st: ui.Style, focus: bool) -> f32 {
+@@ -528,6 +537,9 @@ pub fn quad_reach(st: ui.Style, focus: bool) -> f32 {
              + std.num.max<f32>(dy, dy.to_f16().to_f32()) + 2.0
          if shadow > pad { pad = shadow }
      }
@@ -439,15 +439,15 @@ index b21bcca..f766636 100644
      pad + ui.nonneg_f32(st.border_w)
  }
  
-@@ -584,6 +596,7 @@ priv struct DrawBands {
-     focus_end: u64 = 0u64
+@@ -588,6 +600,7 @@ priv struct DrawBands {
      focus_fade_end: u64 = 0u64
      mark_cur: u64 = 0u64
+     editor_cur: u64 = 0u64
 +    bar_cur: u64 = 0u64
  }
  
  /// Magic tag in `TextRun.clip` lane 0 of a zero-size, transparent locale marker run
-@@ -866,7 +879,7 @@ priv fn emit_tris_before(shown: ui.engine.Shown, limit_node: u64, mut bands: Dra
+@@ -870,7 +883,7 @@ priv fn emit_tris_before(shown: ui.engine.Shown, limit_node: u64, mut bands: Dra
  
  /// Emits one live or ghost `ImageInst` for `shown` row `node`, returning its draw band if visible.
  @inline
@@ -456,7 +456,7 @@ index b21bcca..f766636 100644
      mut bands: DrawBands, mut fb: FrameBuffers) -> Option<u32> {
      let clip = safe_clip(shown.clip[node])
      if !touches_clip(shown.presented[node], clip, 0.0) { return .None }
-@@ -880,14 +893,19 @@ priv fn emit_image(shown: ui.engine.Shown, node: u64, image: ui.ImageId,
+@@ -884,14 +897,19 @@ priv fn emit_image(shown: ui.engine.Shown, node: u64, image: ui.ImageId,
      }
      let flags: u32 = (if overlay { ui.engine.QUAD_OVERLAY } else { 0 })
          | (band << ui.engine.IMAGE_DRAW_BAND_SHIFT)
@@ -478,7 +478,7 @@ index b21bcca..f766636 100644
      mut bands: DrawBands, mut fb: FrameBuffers, mut trace: ui.BandTrace) {
      let n = shown.presented.len()
      while bands.img_cur < decl.images.len() {
-@@ -897,7 +915,7 @@ priv fn emit_images_before(decl: ui.engine.Decl, shown: ui.engine.Shown, limit_n
+@@ -901,7 +919,7 @@ priv fn emit_images_before(decl: ui.engine.Decl, shown: ui.engine.Shown, limit_n
          if node >= limit_node { break }
          bands.img_cur += 1u64
          if node < n && !im.image.is_none() {
@@ -487,7 +487,7 @@ index b21bcca..f766636 100644
                  if ui.trace_active(trace) { ui.trace_img(mut trace, idx, band) }
              }
          }
-@@ -961,10 +979,45 @@ priv fn surface_reach(st: ui.Style, at: ui.Rect, alpha: f32, focus: FocusRing, b
+@@ -964,10 +982,45 @@ priv fn surface_reach(st: ui.Style, at: ui.Rect, alpha: f32, focus: FocusRing, b
                  reach = ui.Rect.new(rx0, ry0, rw, rh)
              }
          }
@@ -533,7 +533,7 @@ index b21bcca..f766636 100644
  /// A live binding needs a body even when its initial fill is clear.
  /// The body always follows the optional keyboard focus ring.
  @inline
-@@ -987,7 +1040,7 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
+@@ -990,7 +1043,7 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
      let fill = clear
      if !vibrancy && shown.style[i].gradient is .None {
          fill = resolve_quad_fill(shown.style[i], is_btn, state, theme)
@@ -542,7 +542,7 @@ index b21bcca..f766636 100644
              has_body = false
              if !draw_focus { return false }
          }
-@@ -1012,6 +1065,16 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
+@@ -1015,6 +1068,16 @@ priv fn emit_surface(shown: ui.engine.Shown, theme: ui.tokens.Theme, i: u64, is_
          fb.quads.push(apply_quad_clip(fq2, clip, clip_r, mut fb))
      }
      if !has_body { return false }
@@ -559,7 +559,7 @@ index b21bcca..f766636 100644
      if !vibrancy && (frost > 0.0 || is_glass) {
          fb.glass_layers |= if overlay { 2u8 } else { 1u8 }
      }
-@@ -1229,7 +1292,7 @@ priv fn emit_icons_before(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: u
+@@ -1232,7 +1295,7 @@ priv fn emit_icons_before(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: u
                      continue
                  }
                  let before = fb.images.len()
@@ -568,7 +568,7 @@ index b21bcca..f766636 100644
                      if fb.ghost_images_from == fb.ghost_images_end {
                          fb.ghost_images_from = before
                      }
-@@ -1317,10 +1380,15 @@ priv fn emit_sidecars_before(decl: ui.engine.Decl, shown: ui.engine.Shown, theme
+@@ -1320,10 +1383,15 @@ priv fn emit_sidecars_before(decl: ui.engine.Decl, shown: ui.engine.Shown, theme
              let nd = shown.lives[bands.ov_stroke_cur].node.to_u64()
              if nd < next { next = nd }
          }
@@ -586,7 +586,7 @@ index b21bcca..f766636 100644
          emit_icons_before(decl, shown, theme, gctx, step, mut bands, mut fb, mut trace)
      }
 diff --git a/pkg/ui/linux/shaders.wgsl.inc b/pkg/ui/linux/shaders.wgsl.inc
-index 09f614c..13ec49b 100644
+index 44fa36e..de80dab 100644
 --- a/pkg/ui/linux/shaders.wgsl.inc
 +++ b/pkg/ui/linux/shaders.wgsl.inc
 @@ -396,6 +396,15 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
@@ -606,10 +606,10 @@ index 09f614c..13ec49b 100644
      var out_col = vec4<f32>(0.0);
      let shadow = f16x4(q.shadow);
 diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
-index ea0a7d7..a2150d2 100644
+index be51f59..443f423 100644
 --- a/pkg/ui/linux_shell_tests.blood
 +++ b/pkg/ui/linux_shell_tests.blood
-@@ -8215,7 +8215,7 @@ test "Linux windows that blend in sRGB mix colors as CSS does, keep shadows out
+@@ -8792,7 +8792,7 @@ test "Linux windows that blend in sRGB mix colors as CSS does, keep shadows out
  #include <webgpu/webgpu.h>
  #include "pkg/ui/linux/wgpu_linux.c"
  
@@ -618,7 +618,7 @@ index ea0a7d7..a2150d2 100644
  static uint8_t px[W * H * 4];
  static int at(int x, int y, int c) { return px[(y * W + x) * 4 + c]; }
  static bool near(int a, int b) { return abs(a - b) <= 2; }
-@@ -8253,6 +8253,14 @@ int main(void) {
+@@ -8830,6 +8830,14 @@ int main(void) {
      assert(at(18, 4, 1) < 24 && near(at(18, 32, 1), 129) && at(18, 60, 1) > 230);
      assert(near(at(77, 32, 1), at(18, 32, 1)) && near(at(48, 32, 1), at(4, 32, 1)));
  
@@ -634,7 +634,7 @@ index ea0a7d7..a2150d2 100644
      QuadInst q[4] = { { .rect = { 0, 0, W, H }, .fill = { half, (_Float16)0.1f, (_Float16)0.1f, 1 } } };
      const _Float16 lively[3] = { 1, (_Float16)0.001f, (_Float16)1.6f };
 diff --git a/pkg/ui/phase0_contract_tests.blood b/pkg/ui/phase0_contract_tests.blood
-index cd8ac13..f3003fd 100644
+index 240a902..81142d0 100644
 --- a/pkg/ui/phase0_contract_tests.blood
 +++ b/pkg/ui/phase0_contract_tests.blood
 @@ -613,5 +613,5 @@ test "phase0: core struct sizes remain pinned" {
@@ -645,25 +645,25 @@ index cd8ac13..f3003fd 100644
 +    assert std.mem.size_of<ui.Style>() == 624u64
  }
 diff --git a/pkg/ui/routing/ephemera.blood b/pkg/ui/routing/ephemera.blood
-index 1561990..e8821b9 100644
+index a4a42ab..22e1870 100644
 --- a/pkg/ui/routing/ephemera.blood
 +++ b/pkg/ui/routing/ephemera.blood
-@@ -210,6 +210,14 @@ pub struct Ephemera {
-     cancel_ime: bool = false
-     scroll: Vec<ui.engine.ScrollAt>
-     scroll_cap: u64
+@@ -213,6 +213,14 @@ pub struct Ephemera {
+     pub cancel_ime: bool = false
+     pub scroll: Vec<ui.engine.ScrollAt>
+     pub scroll_cap: u64
 +    /// The scroll container whose bar is under the pointer.
-+    bar_hover: ui.Id = ui.Id { bits: 0u64 }
++    pub bar_hover: ui.Id = ui.Id { bits: 0u64 }
 +    /// The scroll bar being dragged, and how far down its thumb the pointer holds it.
-+    bar_grip: Option<(ui.Id, f32)> = .None
++    pub bar_grip: Option<(ui.Id, f32)> = .None
 +    /// The node scrolled into view last, which happens once.
-+    revealed: ui.Id = ui.Id { bits: 0u64 }
++    pub revealed: ui.Id = ui.Id { bits: 0u64 }
 +    /// Whether Tab moved the focus since the last frame.
-+    tabbed: bool = false
-     scroll_clock: u64
++    pub tabbed: bool = false
+     pub scroll_clock: u64
      /// Preallocated scratch index for multi-stretch `fit_scrolls` (sized to
      /// `table_size(scroll_cap)`, or empty with 0 slots when `scroll_cap == 0`). Holds
-@@ -1009,6 +1017,40 @@ pub fn Ephemera.fit_scrolls(mut e: ui.engine.Ephemera, decl: ui.engine.Decl, lai
+@@ -1074,6 +1082,40 @@ pub fn Ephemera.fit_scrolls(mut e: ui.engine.Ephemera, decl: ui.engine.Decl, lai
      changed
  }
  
@@ -705,7 +705,7 @@ index 1561990..e8821b9 100644
      if !std.f32.is_finite(v) { return 1.0 }
      if v < 0.0 { return 0.0 }
 diff --git a/pkg/ui/routing/overscroll_tests.blood b/pkg/ui/routing/overscroll_tests.blood
-index e667592..0d4bd39 100644
+index 264d4a3..3acb903 100644
 --- a/pkg/ui/routing/overscroll_tests.blood
 +++ b/pkg/ui/routing/overscroll_tests.blood
 @@ -823,7 +823,7 @@ priv fn outset_draw(s: OutsetApp, mut v: ui.View<u64>) {
@@ -718,10 +718,10 @@ index e667592..0d4bd39 100644
      let w = ui.Scene.open<u64>(128, 200.0, 400.0)
      let sh = ui.FakeShell {}
 diff --git a/pkg/ui/routing/projection.blood b/pkg/ui/routing/projection.blood
-index a6d56b7..c71175b 100644
+index f52d0b0..80e7d14 100644
 --- a/pkg/ui/routing/projection.blood
 +++ b/pkg/ui/routing/projection.blood
-@@ -471,6 +471,78 @@ priv fn yields_to_rotation(picks: RotationPicks, from: u64, to: u64, card_count:
+@@ -555,6 +555,78 @@ priv fn yields_to_rotation(picks: RotationPicks, from: u64, to: u64, card_count:
      card_count + after >= MAX_CARDS
  }
  
@@ -800,7 +800,7 @@ index a6d56b7..c71175b 100644
  /// Phase 3 seals Shown for both the scheduler and synchronous live resize.
  /// Projection, accessibility and native encoding only borrow the sealed result.
  /// What this frame shows at its present time `t_ns`. Reads `decl`, `laid`, `eph` and
-@@ -752,6 +824,12 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
+@@ -844,6 +916,12 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
              r.y = p_child_ay + (r.y - p_child_ay) * p_child_sy
              parent_scale_y *= p_child_sy
          }
@@ -813,7 +813,7 @@ index a6d56b7..c71175b 100644
          if shown.rotation_supported && shown.card_len.to_u64() < MAX_CARDS {
              let angle = shown.style[i].rotation
              if tracked { angle = motion.value(id, .Rotation, angle, t_ns).x }
-@@ -902,6 +980,7 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
+@@ -1002,6 +1080,7 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
                      shown.fade_images.push(FadeImage {
                          node: i.to_u32(),
                          image,
@@ -821,7 +821,7 @@ index a6d56b7..c71175b 100644
                          stamp: fade_img_stamp,
                      })
                  }
-@@ -917,6 +996,7 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
+@@ -1017,6 +1096,7 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
      paint_live(decl, t_ns, mut shown)
      collect_surfaces(decl, mut shown)
      resolve_tris(decl, mut shown)
@@ -830,10 +830,10 @@ index a6d56b7..c71175b 100644
      // Sweep retires completed tracks after presentation. Observe each
      // completion now: another animation can keep the window busy indefinitely.
 diff --git a/pkg/ui/routing/routes.blood b/pkg/ui/routing/routes.blood
-index 3f0dadc..9b26c4d 100644
+index 5582f71..8773daa 100644
 --- a/pkg/ui/routing/routes.blood
 +++ b/pkg/ui/routing/routes.blood
-@@ -339,6 +339,22 @@ fn add_region(mut r: Routing, overlay: bool, area: ui.authority.Region) {
+@@ -359,6 +359,22 @@ fn add_region(mut r: Routing, overlay: bool, area: ui.authority.Region) {
      if overlay { r.overlays.push(area) } else { r.scratch.rows.push(area) }
  }
  
@@ -856,7 +856,7 @@ index 3f0dadc..9b26c4d 100644
  fn push_region(mut r: Routing, h: Hit, m: Membership, decl: Decl, laid: Laid, shown: Shown,
      fields: [FieldBinding], stops: [ui.authority.GlyphStop], mut slide: u64) {
      let rect = h.at
-@@ -379,7 +395,7 @@ fn push_region(mut r: Routing, h: Hit, m: Membership, decl: Decl, laid: Laid, sh
+@@ -399,7 +415,7 @@ fn push_region(mut r: Routing, h: Hit, m: Membership, decl: Decl, laid: Laid, sh
      if target.window != r.window { return }
      let lane: ui.authority.Lane = if h.kind is .Scroll { .Scroll } else { .Control }
      add_region(mut r, h.overlay, ui.authority.Region { lane, target: .Some(target), ..area })
@@ -866,10 +866,10 @@ index 3f0dadc..9b26c4d 100644
          r.staged.scrolls.push(laid_scroll_range(decl, laid, h.node.to_u64(), h.id))
      } else if target.action == Action.Field.to_u32() {
 diff --git a/pkg/ui/routing/scale_xy_tests.blood b/pkg/ui/routing/scale_xy_tests.blood
-index 0cc0502..c87406e 100644
+index c0d44f1..718f252 100644
 --- a/pkg/ui/routing/scale_xy_tests.blood
 +++ b/pkg/ui/routing/scale_xy_tests.blood
-@@ -31,7 +31,7 @@ priv fn near(a: f32, b: f32) -> bool {
+@@ -37,7 +37,7 @@ priv fn assert_rect(got: Option<ui.Rect>, want: ui.Rect, label: str) needs { std
  }
  
  test "scale_xy: keeps ui.Style at 456 bytes and scales X independently" {
@@ -879,7 +879,7 @@ index 0cc0502..c87406e 100644
      let w = ui.Scene.open<u64>(64, 400.0, 800.0)
      let sh = ui.FakeShell {}
 diff --git a/pkg/ui/slab/motion.blood b/pkg/ui/slab/motion.blood
-index c34def5..0780183 100644
+index b04caba..b188504 100644
 --- a/pkg/ui/slab/motion.blood
 +++ b/pkg/ui/slab/motion.blood
 @@ -1072,6 +1072,7 @@ priv fn copy_ghost_payload(
@@ -891,7 +891,7 @@ index c34def5..0780183 100644
          })
          return ix
 diff --git a/pkg/ui/slab/slab.blood b/pkg/ui/slab/slab.blood
-index a7efbd6..a204618 100644
+index fffe0a8..6b2d220 100644
 --- a/pkg/ui/slab/slab.blood
 +++ b/pkg/ui/slab/slab.blood
 @@ -183,6 +183,7 @@ pub fn Decl.intern_style(mut d: Decl, node: u32, s: ui.Style) -> u32 {
@@ -902,33 +902,33 @@ index a7efbd6..a204618 100644
      d.palette.buckets[b] = StyleBucket { gen: d.palette.gen, slot }
      d.palette.tail_node = node
      d.palette.tail_bucket = b
-@@ -264,6 +265,8 @@ pub struct Decl {
+@@ -266,6 +267,8 @@ pub struct Decl {
      /// Conservative latch: `true` once any `Style` with `overlay == true` is interned since `clear`.
      /// Private-tail truncation never clears it; `Decl.clear` resets it to `false`.
-     has_overlay: bool = false
+     pub has_overlay: bool = false
 +    /// The same for `Style.reveal`.
-+    has_reveal: bool = false
++    pub has_reveal: bool = false
      /// Duration scale for the Android keyboard-focus state-layer fade (`<= 0` snaps).
      pub focus_fade_scale: f32 = 1.0
      /// Nodes whose fixed axes participate in placement springs, in declaration order.
-@@ -275,7 +278,7 @@ pub struct Decl {
+@@ -284,7 +287,7 @@ pub struct Decl {
  
  /// Node `node` shows uploaded image `image`, stretched over its rect.
  @derive(Eq, Copy)
--pub struct ImageAt { node: u32, image: ui.ImageId }
-+pub struct ImageAt { node: u32, image: ui.ImageId, inked: bool = false }
+-pub struct ImageAt { pub node: u32, pub image: ui.ImageId }
++pub struct ImageAt { pub node: u32, pub image: ui.ImageId, pub inked: bool = false }
  
  /// Node `node` carries shared tag `tag`: the node that takes the tag next grows out of its rect.
  @derive(Eq, Copy)
-@@ -452,6 +455,7 @@ pub fn Decl.clear(mut d: ui.engine.Decl) {
-     d.keys.clear()
+@@ -541,6 +544,7 @@ pub fn Decl.clear(mut d: ui.engine.Decl) {
      d.has_routes = false
+     d.has_scene_editors = false
      d.has_overlay = false
 +    d.has_reveal = false
      d.focus_fade_scale = 1.0
      d.sprung.clear()
-     d.owner_gen.clear()
-@@ -577,6 +581,7 @@ priv fn next_image_stamp() -> u64 {
+     d.margins.clear()
+@@ -682,6 +686,7 @@ priv fn next_image_stamp() -> u64 {
  priv struct FadeImage {
      priv node: u32 = ui.NO_NODE
      priv image: ui.ImageId = ui.ImageId { raw: 0 }
@@ -936,16 +936,16 @@ index a7efbd6..a204618 100644
      /// `next_image_stamp()` when this image was last live; preserved across ghost carries so
      /// `ShellCore.encode` skips slots released or replaced after the snapshot.
      priv stamp: u64 = 0
-@@ -697,6 +702,8 @@ pub struct Shown {
-     live: Vec<ui.engine.StrokeInst>
-     lives: Vec<ui.canvas.Rec>
-     surfaces: Vec<ui.engine.SurfacePlacement> = []
+@@ -802,6 +807,8 @@ pub struct Shown {
+     pub live: Vec<ui.engine.StrokeInst>
+     pub lives: Vec<ui.canvas.Rec>
+     pub surfaces: Vec<ui.engine.SurfacePlacement> = []
 +    /// The scroll bars of this frame, in the order their containers end.
-+    bars: Vec<ui.engine.BarAt> = []
++    pub bars: Vec<ui.engine.BarAt> = []
      /// Resolved triangles in each owning node's local coordinates (base-before-overlay), shifted by
      /// `shown.presented[node]` during `encode_gpu`.
-     tris: Vec<ui.engine.TriInst> = []
-@@ -784,6 +791,7 @@ pub fn Shown.new(cap: u64) -> ui.engine.Shown {
+     pub tris: Vec<ui.engine.TriInst> = []
+@@ -897,6 +904,7 @@ pub fn Shown.new(cap: u64) -> ui.engine.Shown {
          live: Vec.new<ui.engine.StrokeInst>()
          lives: Vec.new<ui.canvas.Rec>()
          surfaces: Vec.with_capacity<ui.engine.SurfacePlacement>(base.surfaces)
@@ -953,7 +953,7 @@ index a7efbd6..a204618 100644
          tris: Vec.new<ui.engine.TriInst>()
          tri_nodes: Vec.new<u32>()
          field_slides: Vec.with_capacity<ui.engine.TextSlide>(sub_cap(cap, 8u64, cap))
-@@ -903,6 +911,7 @@ pub fn Shown.clear(mut s: ui.engine.Shown) {
+@@ -1016,6 +1024,7 @@ pub fn Shown.clear(mut s: ui.engine.Shown) {
      s.clip_slot_radii.clear()
      s.live.clear()
      s.lives.clear()
@@ -962,10 +962,10 @@ index a7efbd6..a204618 100644
      s.tris.clear()
      s.tri_nodes.clear()
 diff --git a/pkg/ui/slab_motion_tests.blood b/pkg/ui/slab_motion_tests.blood
-index 2e43256..569dd26 100644
+index fbbc08d..3461275 100644
 --- a/pkg/ui/slab_motion_tests.blood
 +++ b/pkg/ui/slab_motion_tests.blood
-@@ -1828,7 +1828,7 @@ priv fn inherit_exit_frame(
+@@ -1845,7 +1845,7 @@ priv fn inherit_exit_frame(
  }
  
  test "fade_exit descendants inherit parent exit transition without changing prev.style.transition" {
@@ -988,10 +988,10 @@ index c4dc499..d2718f2 100644
  
  test "OpacityWindow maps presence opacity, guards degenerate bounds, and interns distinct StyleIds" {
 diff --git a/pkg/ui/step.blood b/pkg/ui/step.blood
-index ee78975..daa2012 100644
+index 5a8a745..32ca2db 100644
 --- a/pkg/ui/step.blood
 +++ b/pkg/ui/step.blood
-@@ -1556,6 +1556,7 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
+@@ -1894,6 +1894,7 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
      w.surfaces_dirty = false
      if paint {
          if w.eph.advance_wheel_eases(w.now_ns, !(w.motion.pref is .Full)) { w.scroll_moved = true }
@@ -999,7 +999,7 @@ index ee78975..daa2012 100644
          if w.eph.advance_stretches(w.now_ns) { w.scroll_moved = true }
          let projects_paint = S.projects_paint()
          let stop_phase: FieldStopPhase = if build { .Rebuild }
-@@ -2489,6 +2490,9 @@ priv fn clear_ancestor_walk(mut d: InputDriver) {
+@@ -2849,6 +2850,9 @@ priv fn clear_ancestor_walk(mut d: InputDriver) {
  /// abort or quit).
  priv fn release_stashed_cancel<Msg>(mut w: ui.Scene<Msg>) -> ui.engine.FrameKind {
      w.eph.drag = .None
@@ -1009,7 +1009,7 @@ index ee78975..daa2012 100644
      let released = w.eph.press_to(ui.Id.none())
      let left = w.eph.hover_to(ui.Id.none())
      let flushed = flush_deferred_selection(mut w)
-@@ -2501,7 +2505,7 @@ priv fn release_stashed_cancel<Msg>(mut w: ui.Scene<Msg>) -> ui.engine.FrameKind
+@@ -2862,7 +2866,7 @@ priv fn release_stashed_cancel<Msg>(mut w: ui.Scene<Msg>) -> ui.engine.FrameKind
      if left && ui.scene_reads_hover(w) {
          ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Msg }
      } else {
@@ -1018,7 +1018,7 @@ index ee78975..daa2012 100644
      }
  }
  
-@@ -4350,6 +4354,7 @@ priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mo
+@@ -4852,6 +4856,7 @@ priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mo
              let target = tab_focus(w, mods.shift)
              let moved = focus_button(mut w.eph, target)
              let field_moved = ui.engine.place_field_focus(mut w, target)
@@ -1026,7 +1026,7 @@ index ee78975..daa2012 100644
              (paint_if(moved || field_moved), .Done)
          }
          ui.KeyIn.Enter | ui.KeyIn.Space => {
-@@ -4912,6 +4917,48 @@ fn input_tick_need<Msg>(w: ui.Scene<Msg>) -> ui.engine.FrameKind {
+@@ -5436,6 +5441,48 @@ fn input_tick_need<Msg>(w: ui.Scene<Msg>) -> ui.engine.FrameKind {
      else { paint_if(moving(w)) }
  }
  
@@ -1073,9 +1073,9 @@ index ee78975..daa2012 100644
 +}
 +
  fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> InputPlan<Msg> {
-     let prev_hover_only = w.hover_only_paint
-     let was_idle = w.pending is ui.engine.FrameKind.Idle
-@@ -4923,6 +4970,11 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
+     input_begin_meta(mut w, ev, serial, ui.engine.InputMeta { time_ns: w.now_ns })
+ }
+@@ -5453,6 +5500,11 @@ priv fn input_begin_meta<Msg: std.Clone>(
              let prev_y = w.eph.pointer_y
              w.eph.pointer_x = x
              w.eph.pointer_y = y
@@ -1087,7 +1087,7 @@ index ee78975..daa2012 100644
              let held = w.eph.grip
              let active_drag = w.eph.drag
              w.eph.drag = .None
-@@ -4969,15 +5021,21 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
+@@ -5501,15 +5553,21 @@ priv fn input_begin_meta<Msg: std.Clone>(
              }
              w.eph.pointer_x = x
              w.eph.pointer_y = y
@@ -1112,7 +1112,7 @@ index ee78975..daa2012 100644
              }
              if w.eph.drag is .Some(dg) {
                  if ui.engine.drag_grip_live(w.authority, w.members, dg) {
-@@ -5004,6 +5062,11 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
+@@ -5543,6 +5601,11 @@ priv fn input_begin_meta<Msg: std.Clone>(
              let prev_y = w.eph.pointer_y
              w.eph.pointer_x = x
              w.eph.pointer_y = y
@@ -1123,9 +1123,9 @@ index ee78975..daa2012 100644
 +            }
              let picked = w.pick(.Control, x, y)
              let id = if picked is .Some(p) { ui.Id { bits: p.target.owner.key } } else { ui.Id.none() }
-             let keep = ui.engine.prior_field_sel(w, id)
+             let extend = meta.mods.shift && !id.is_none() && w.eph.focus == id
 diff --git a/pkg/ui/style.blood b/pkg/ui/style.blood
-index 04be821..8bfe5ef 100644
+index e34b20a..a2b620c 100644
 --- a/pkg/ui/style.blood
 +++ b/pkg/ui/style.blood
 @@ -249,6 +249,40 @@ pub enum Overscroll {
@@ -1158,32 +1158,32 @@ index 04be821..8bfe5ef 100644
 +    thumb: ui.Color
 +    thumb_hover: ui.Color
 +    track_hover: ui.Color
-+    width: f32 = 6.0
-+    width_hover: f32 = 12.0
++    pub width: f32 = 6.0
++    pub width_hover: f32 = 12.0
 +    /// Space to the edge of the container.
-+    inset: f32 = 2.0
-+    radius: f32 = 3.0
-+    min_thumb: f32 = 28.0
++    pub inset: f32 = 2.0
++    pub radius: f32 = 3.0
++    pub min_thumb: f32 = 28.0
 +}
 +
  /// Visual, padding, clip, motion, and typography style of a declared node; `Decl.styles[0]` is `Style.plain()`.
  @derive(Eq, Hash, Copy)
  pub struct Style {
 @@ -303,6 +337,14 @@ pub struct Style {
-     shadow_blur: f32 = 0.0
-     shadow_dy: f32 = 0.0
-     shadow_alpha: f32 = 0.0
+     pub shadow_blur: f32 = 0.0
+     pub shadow_dy: f32 = 0.0
+     pub shadow_alpha: f32 = 0.0
 +    /// A hard shadow in a color of its own, beside the soft one. Linux only.
-+    offset_shadow: Option<ui.OffsetShadow> = Option.None
++    pub offset_shadow: Option<ui.OffsetShadow> = Option.None
 +    /// Keyboard focus only draws its ring, and leaves the colors as if at rest.
-+    focus_ring_only: bool = false
++    pub focus_ring_only: bool = false
 +    /// Places an `overlay` box at another node instead of where the layout put it.
-+    float: Option<ui.Float> = Option.None
++    pub float: Option<ui.Float> = Option.None
 +    /// A scroll bar over the right edge of a `Scroll` container. Linux only.
-+    scroll_bar: Option<ui.ScrollBar> = Option.None
++    pub scroll_bar: Option<ui.ScrollBar> = Option.None
      /// Uniform presentation scale for this node and its children. Layout stays at natural size.
      /// The anchor is a fraction of the node's bounds, measured from the physical top left.
-     scale: f32 = 1.0
+     pub scale: f32 = 1.0
 @@ -365,6 +407,9 @@ pub struct Style {
      /// once `scroll_y > 0.001`). Applies only to `Scroll` containers (not `List`) and shares the
      /// scene's cached offscreen card slots (yielding to active rotations when overlapping or full) when supported.
@@ -1195,10 +1195,10 @@ index 04be821..8bfe5ef 100644
      /// when its effective alpha is in `(0.001, 0.999)` and (this node is an `overlay` or has no
      /// `overlay` descendants), so overlapping children fade as one layer instead of double-blending.
 diff --git a/pkg/ui/view.blood b/pkg/ui/view.blood
-index 9ae76bf..0f8e91e 100644
+index fd5b0dd..3e03540 100644
 --- a/pkg/ui/view.blood
 +++ b/pkg/ui/view.blood
-@@ -3185,6 +3185,13 @@ pub fn View.image_styled<Msg>(mut v: ui.View<Msg>, key: str, size: ui.Size, imag
+@@ -3242,6 +3242,13 @@ pub fn View.image_styled<Msg>(mut v: ui.View<Msg>, key: str, size: ui.Size, imag
      v.decl.images.push(ui.engine.ImageAt { node, image })
  }
  
@@ -1213,10 +1213,10 @@ index 9ae76bf..0f8e91e 100644
  /// resolves its rect, corner radii, clip, visibility, and overlay layer into `Shown.surfaces`
  /// and emits accessibility role `Role.Embed`.
 diff --git a/pkg/ui/window/live_box.blood b/pkg/ui/window/live_box.blood
-index 9a6d4e3..68d072a 100644
+index 201b5e6..18cc83b 100644
 --- a/pkg/ui/window/live_box.blood
 +++ b/pkg/ui/window/live_box.blood
-@@ -30,7 +30,7 @@ fn live_bindings_ok(d: ui.engine.Decl, s: ui.engine.Shown) -> bool {
+@@ -30,7 +30,7 @@ pub fn live_bindings_ok(d: ui.engine.Decl, s: ui.engine.Shown) -> bool {
          if i < next || i >= d.len() || i >= s.id.len() || item.node >= s.exiting_from { return false }
          if d.id[i] != s.id[i] || d.kind[i] != s.kind[i] || !ui.engine.live_group(s.kind[i]) { return false }
          let st = s.style[i]
@@ -1225,6 +1225,3 @@ index 9a6d4e3..68d072a 100644
              return false
          }
          if !ui.paint_bounds_ok(s.presented[i]) || !ui.paint_bounds_ok(s.clip[i]) || !(s.alpha[i] >= 0.0 && s.alpha[i] <= 1.0) {
--- 
-2.98.0
-

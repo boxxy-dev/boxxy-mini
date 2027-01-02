@@ -54,12 +54,19 @@ fn Pane.measure(mut p: Pane, w: ui.Window, now: u64) needs { ui.WindowHost } {
     p.fit(now)
 }
 
+/// Programs may hand over a picture as a file or in shared memory, as in Boxxy. Blood allows only
+/// temporary files by itself.
+priv fn picture_sources() -> ui.terminal.KittyTransferLimits {
+    ui.terminal.KittyTransferLimits { allow_file: true, allow_shared_mem: true, ..ui.terminal.KittyTransferLimits.local_with_tmpdir(.None) }
+}
+
 /// Takes in the output that is there. `work` shows it. Returns whether there was any.
 pub fn Pane.read(mut p: Pane, mut s: bx.launch.Shell, now: u64) -> bool needs { std.os.Libc, pty.PtySys, ui.terminal.KittyTransferSys } {
     if p.ended { return false }
     let total: u64 = 0
     let new = std.bytes.Bytes.new()
     let actions: Vec<ui.terminal.PaneAction> = []
+    let pictures = picture_sources()
     // While the terminal works through one piece, a busy program writes the next.
     while total < MOST_READ && !p.ended {
         new.clear()
@@ -76,7 +83,7 @@ pub fn Pane.read(mut p: Pane, mut s: bx.launch.Shell, now: u64) -> bool needs { 
         if new.len() == 0 { break }
         total += new.len()
         p.show_before_pause(new.view_of())
-        p.state.feed_local_deferred(new.view_of(), now, ui.terminal.KittyTransferLimits.local_with_tmpdir(.None), mut actions)
+        p.state.feed_local_deferred(new.view_of(), now, pictures, mut actions)
         p.take(std.mem.take(mut actions), now)
         p.note_screen()
     }

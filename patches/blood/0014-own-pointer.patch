@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Boxxy Mini <boxxy@localhost>
+Date: Thu, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH] ui.app: a pointer shape that the app chooses
+
+---
+ pkg/ui/app/runner.blood                | 15 ++++++++++++++-
+ pkg/ui/app/runner_internal_tests.blood | 16 ++++++++++++++++
+ 2 files changed, 30 insertions(+), 1 deletion(-)
+
+diff --git a/pkg/ui/app/runner.blood b/pkg/ui/app/runner.blood
+index 20a130a5..2c8ebaad 100644
+--- a/pkg/ui/app/runner.blood
++++ b/pkg/ui/app/runner.blood
+@@ -30,6 +30,7 @@ pub struct WindowSlot<WinId, Msg> {
+     priv host_vis: HostVisibility = .Hidden
+     priv opened_this_turn: bool = false
+     priv held: bool = false
++    priv cursor: Option<ui.PointerCursor> = .None
+     priv focused: bool = false
+     priv has_change: bool = false
+     priv last_info: Option<ui.WindowInfo> = .None
+@@ -779,6 +780,18 @@ pub fn Runner.hold<WinId: std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg>, id: Win
+     if find_live(r, id) is .Some(ix) { r.live[ix].held = on }
+ }
+ 
++/// Gives the pointer over `id` a shape that the app chooses, in place of what `View.cursor` and
++/// fields ask for. It stays until another call. `.None` goes back to the scene's own.
++pub fn Runner.set_cursor<WinId: std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg>, id: WinId, cursor: Option<ui.PointerCursor>) needs { ui.WindowHost } {
++    let .Some(ix) = find_live(r, id) else { return }
++    r.live[ix].cursor = cursor
++    if cursor is .Some(c) { let _ = r.live[ix].sh.set_cursor(c) }
++}
++
++priv fn wanted_cursor<WinId, Msg>(r: ui.app.Runner<WinId, Msg>, ix: u64) -> ui.PointerCursor {
++    r.live[ix].cursor ?? r.live[ix].session.scene.cursor()
++}
++
+ @budget(max_heap_allocs: 0)
+ pub fn Runner.invalidate_all<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
+     let i: u64 = 0u64
+@@ -2139,7 +2152,7 @@ pub fn Runner.poll_and_begin_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut
+     if use_host_clock { let _ = sample_host_clock(mut r) }
+     for i in 0..r.live.len() {
+         if r.live[i].sh.is_open() {
+-            let cursor = r.live[i].session.scene.cursor()
++            let cursor = wanted_cursor(r, i)
+             let _ = r.live[i].sh.set_cursor(cursor)
+         }
+     }
+diff --git a/pkg/ui/app/runner_internal_tests.blood b/pkg/ui/app/runner_internal_tests.blood
+index 7756d839..f8edf724 100644
+--- a/pkg/ui/app/runner_internal_tests.blood
++++ b/pkg/ui/app/runner_internal_tests.blood
+@@ -535,6 +535,22 @@ test "a held window keeps what it has to draw, and does not keep the loop awake"
+     }
+ }
+ 
++test "a pointer that the app chose stays until it lets go of it" {
++    provide { ui.WindowHost } {
++        let r = ui.app.Runner.open_headless<TWin, TMsg>()
++        defer r.close()
++        let _ = add_headless(mut r, .Main, "M", ui.app.WindowSpec.standard(100.0, 80.0), false)
++        let _ = add_headless(mut r, .Aux, "A", ui.app.WindowSpec.standard(100.0, 80.0), false)
++        assert finish_pump_draws(mut r, r.begin_step()) is .Done
++        r.set_cursor(.Main, .Some(.Text))
++        r.invalidate(.Main)
++        assert finish_pump_draws(mut r, r.begin_step()) is .Done
++        assert wanted_cursor(r, 0u64) == .Text && wanted_cursor(r, 1u64) == .Default
++        r.set_cursor(.Main, .None)
++        assert wanted_cursor(r, 0u64) == .Default
++    }
++}
++
+ test "QuitPolicy.Ask and LastWindowClosed handle closing the final window" {
+     provide { ui.WindowHost } {
+         let r_ask = ui.app.Runner.open_headless<TWin, TMsg>()

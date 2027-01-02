@@ -114,6 +114,12 @@ priv fn ExtRig.send(mut r: ExtRig, move m: Typed) {
     r.wait()
 }
 
+priv fn ExtRig.click(mut r: ExtRig, at: (f32, f32)) {
+    r.step(.Move { x: at.0, y: at.1 })
+    r.step(.Down { x: at.0, y: at.1 })
+    r.step(.Up { x: at.0, y: at.1 })
+}
+
 /// Who has the keyboard: the page, the popup and the terminal.
 priv fn ExtRig.keys(r: ExtRig) -> (bool, bool, bool) { (r.f.ext.page.focused, r.f.ext.popup.focused, r.f.live[0].pane.is_focused()) }
 
@@ -157,4 +163,38 @@ test "a page that slides in gets the keyboard once it is in sight" {
     assert r.keys() == (false, false, false)
     r.wait()
     assert r.keys() == (true, false, false)
+}
+
+/// Where a part of the window is.
+priv fn ExtRig.place(r: ExtRig, id: ui.Id) -> ui.Rect { r.w.rect_of(id) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0) }
+
+priv fn icon_id(page: str) -> ui.Id { ui.key("root").child("side-header").child("row").child("pages").child(page) }
+
+test "the icons of the pages are in line with the button of the sidebar, also in a narrow one" {
+    let r = ExtRig.new()
+    for width in [400.0f32, SIDEBAR_MIN] {
+        r.f.sidebar.width = width
+        r.f.show_page("one")
+        r.wake()
+        r.wait()
+        let button = r.place(ui.key("root").child("corner").child("sidebar"))
+        let (one, two) = (r.place(icon_id("one")), r.place(icon_id("two")))
+        assert (button.w - 40.0 - STRETCH).abs() < 0.1 && button.h == 32.0
+        for icon in [one, two] { assert icon.y == button.y && icon.h == button.h && icon.w == 40.0 }
+        assert button.x + button.w <= one.x && (two.x + two.w - (width - PAGE_ICONS_RIGHT)).abs() < 0.1
+    }
+    // With many pages, the button stays as it is.
+    assert r.f.stretch(SIDEBAR_MIN, 4) == 0.0 && page_icons(0) == PAGE_ICONS_LEFT + PAGE_ICONS_RIGHT
+}
+
+test "the icon of the page that shows closes the sidebar, and the others change the page" {
+    let r = ExtRig.new()
+    r.f.show_page("one")
+    for open in [true, false] {
+        r.wake()
+        r.wait()
+        let at = r.place(icon_id("two"))
+        r.click((at.x + 20.0, at.y + 16.0))
+        assert r.f.sidebar.open == open && r.f.page_shown<Fields, Typed>() == .Some("two")
+    }
 }

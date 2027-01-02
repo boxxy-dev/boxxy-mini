@@ -4,7 +4,7 @@ namespace bx.kit
 
 /// The font slots of the window, see `ui.app.Runner.font`.
 @derive(Copy, std.Eq, std.Show)
-pub struct Fonts { pub regular: u8 = ui.FACE_REGULAR, pub bold: u8 = ui.FACE_BOLD, pub mono: u8 = ui.FACE_MONO }
+pub struct Fonts { pub regular: u8 = ui.FACE_REGULAR, pub bold: u8 = ui.FACE_BOLD, pub mono: u8 = ui.FACE_MONO, pub mono_bold: u8 = ui.FACE_MONO }
 
 pub struct Kit {
     pub tokens: bx.theme.Tokens
@@ -69,7 +69,7 @@ pub fn font_pattern(family: str, style: str, other: str = "") -> str {
     "${out}:$style"
 }
 
-pub fn Kit.mono(k: Kit, t: bx.theme.Text) -> ui.Font { ui.Font { face: k.fonts.mono, ..k.font(t) } }
+pub fn Kit.mono(k: Kit, t: bx.theme.Text) -> ui.Font { ui.Font { face: if t.weight >= 600 { k.fonts.mono_bold } else { k.fonts.mono }, ..k.font(t) } }
 
 /// The height of one line.
 pub fn Kit.line_of(k: Kit, t: bx.theme.Text) -> f32 { t.size * k.zoom * LINE_HEIGHT }

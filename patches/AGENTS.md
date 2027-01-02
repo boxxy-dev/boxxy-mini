@@ -10,13 +10,14 @@ Changes we need in Blood until upstream has them. Blood takes issues, but no out
 | `blood/0004-app-id-and-snapshots.patch` | The app id of windows (`ui.set_app_id`), and pictures without a screen or fake input (`ui.snapshot`), which turns on Blood's script for headless windows | Not checked |
 | `blood/0005-widgets.patch` | Hard shadows (`Style.offset_shadow`), boxes that float at a control or a point (`Style.float`), scroll bars (`Style.scroll_bar`), images in the text color (`View.image_inked`), rows that scroll into view (`Style.reveal`), focus that shows only its ring, `line_height` for wrapped text on Linux, and Tab passes by decorative parts | Not checked |
 | `blood/0006-terminal.patch` | What a terminal app needs from `vt`, `ui.terminal` and `ui`: the live prompt on resize, the look of cursors and faint text (`PaneLook`), key releases, Ctrl with other alphabets, all chords for the app (`ui.own_all_chords`), hiding the pointer, and command marks. `ui.terminal` needs no permissions anymore, its transports are the package `ui.terminal.transport` | Not checked |
-| `blood/0007-fallback-fonts.patch` | Characters that the font lacks come from any installed font that has them (`linux/fallback_linux.h`), and emoji are drawn in color | [#2861](https://github.com/anomalyco/blood/issues/2861) for Asian text |
+| `blood/0007-fallback-fonts.patch` | Characters that the font lacks come from any installed font that has them, also the emoji font (`linux/fallback_linux.h`). Blood itself draws emoji in color since `0.0.30`, but only from a fixed font | [#2861](https://github.com/anomalyco/blood/issues/2861) for Asian text |
 | `blood/0008-live-blur.patch` | Turns the desktop blur of an open window on and off (`ui.set_window_blur`) | Not checked |
 | `blood/0009-window-drag.patch` | Drags something from one window of the program to another (`ui.begin_window_drag`, `ui.window_drag`). Wayland tells no window where the others are, so the desktop carries an offer that only this process knows | Not checked |
 | `blood/0010-activate-window.patch` | Brings a window to the front with the permission of whoever asked for it (`ui.activate_window`, `xdg_activation_v1`). Wayland only | Not checked |
-| `blood/0011-smooth-triangles.patch` | Smooth edges of triangles on Linux, which the round and pointed ends of Powerline prompts are made of | [#9671](https://github.com/anomalyco/blood/issues/9671), still needed in `0.0.28` |
+| `blood/0011-smooth-triangles.patch` | Smooth edges of triangles on Linux, which the round and pointed ends of Powerline prompts are made of | [#9671](https://github.com/anomalyco/blood/issues/9671), still needed in `0.0.30` |
 | `blood/0012-hold-frames.patch` | Lets the loop go on while the desktop shows the last frame, instead of stopping it (`ui.frame_waits`, `Runner.hold`). Wayland only | None found |
 | `blood/0013-fast-unicode.patch` | Faster ways in `vt` for arrows over letters, flags, hearts, Hebrew and Arabic, with the same result as the slow ones | None found |
+| `blood/0014-own-pointer.patch` | The app chooses the shape of the pointer over a window (`Runner.set_cursor`). Since `0.0.29` or `0.0.30`, Blood sets it before each turn of the loop, from what buttons and fields ask for | Not checked |
 
 `tools/setup.sh` applies them all, then adds the headers of `wgpu-native`, which a package used by another project has to bring along.
 
@@ -28,9 +29,9 @@ Changes we need in Blood until upstream has them. Blood takes issues, but no out
 5. Run `./dev verify` and check whether Blood now has what our patches add.
 
 ## Rules
-- Each patch applies with `git am` to the pinned Blood version (`v0.0.28`), in order of its number.
+- Each patch applies with `git am` to the pinned Blood version (`v0.0.30`), in order of its number.
 - Only what any app would want. Nothing about Boxxy.
-- Each patch has tests. Run Blood's `ui` tests with and without it: on the first machine four fail without any patch in `0.0.28`, and eight with them. The four more replace parts of Blood with stand-ins that don't know our patches: `field_offsets` with Arabic, `Linux clipboard copies directly`, `Wayland clipboard send snapshots under lock` and `emit_wrapped wraps past 64 lines`. Many `refused` tests with `link exit 135` mean that `/tmp` is full.
+- Each patch has tests. Run Blood's `ui` tests with and without it: on the first machine nine fail without any patch in `0.0.30`, and 14 with them. Four of the five more replace parts of Blood with stand-ins that don't know our patches: `field_offsets` with Arabic, `Linux clipboard copies directly`, `Wayland clipboard send snapshots under lock` and `emit_wrapped wraps past 64 lines`. The fifth, `hb_linux.h bounds emoji candidate spans`, looks for a line of Blood's source that patch 0007 replaces. Many `refused` tests with `link exit 135` mean that `/tmp` is full.
 - Blood's GPU tests skip themselves silently unless `wgpu-native` is in `/usr/local`. Put it there for one command, with `WGPU` as the folder that holds its `lib` and `include`:
   ```sh
   bwrap --dev-bind / / --ro-bind $WGPU/lib /usr/local/lib --ro-bind $WGPU/include /usr/local/include blood test pkg/ui

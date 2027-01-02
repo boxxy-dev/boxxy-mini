@@ -100,6 +100,8 @@ priv fn Frame.window_view<E: bx.ext.Extension<M>, M: std.Clone + std.Storable>(f
     if f.sidebar.open || open > 0.001 {
         // Blood places nothing left of the window, so the part inside it cuts off the rest.
         v.row("side", ui.Box { w: .Fixed(now.left), h: .Fixed(f.height), justify: .End, style: v.style(ui.Style { clip_children: true }) }) { mut v => f.sidebar_view(l, mut v) }
+        let start = f.sidebar_start(l.sidebar, f.ext.pages().len())
+        over(mut v, "side-header", start, 0.0) { mut v => f.sidebar_header_view(l, start, now.left - t.chrome_border, open, mut v) }
         if f.sidebar.open {
             over(mut v, "edge", now.left - t.chrome_border - HANDLE, 0.0) { mut v =>
                 v.rect("handle", ui.Box { ..ui.Box.fixed(HANDLE + t.chrome_border, f.height) })
@@ -112,6 +114,7 @@ priv fn Frame.window_view<E: bx.ext.Extension<M>, M: std.Clone + std.Storable>(f
             }
         }
     }
+    if l.header > 0.0 || open > 0.001 { f.corner_view(f.stretch(l.sidebar, f.ext.pages().len()) * open, mut v) }
 }
 
 /// The thin line around a window with round corners, which sets it apart from others below it.
@@ -129,11 +132,7 @@ priv fn Frame.sidebar_view<E: bx.ext.Extension<M>, M: std.Clone + std.Storable>(
     let shown = f.page_shown() ?? ""
     v.row("dock", ui.Box { w: .Fixed(l.sidebar + t.chrome_border), h: .Fixed(f.height) }) { mut v =>
         v.col("sidebar", ui.Box { w: .Fixed(l.sidebar), h: .Fill, style: v.style(ui.Style { clip_children: true, ..f.kit.surface(.Sidebar) }) }) { mut v =>
-            v.row("pages", ui.Box { gap: GAP, align: .Center, pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 16.0 } }) { mut v =>
-                for p in f.ext.pages() {
-                    f.kit.button(mut v, p.id, bx.kit.Button { label: p.title.clone(), icon: .Some(p.icon), size: .Switcher, width: .Fill, selected: p.id == shown }, .Page(p.id.clone()))
-                }
-            }
+            v.row("top", ui.Box { h: .Fixed(SIDEBAR_HEADER) }) { _v => }
             grab(mut v)
             v.scope("page", |move m: M| -> Event<M> { .Ext(move m) }) { mut v => f.ext.draw_page(f.kit, shown, l.sidebar, mut v) }
         }

@@ -14,10 +14,10 @@ Subject: [PATCH] ui.linux: smooth triangle edges
  7 files changed, 129 insertions(+), 26 deletions(-)
 
 diff --git a/pkg/ui/AGENTS.md b/pkg/ui/AGENTS.md
-index 83a7039..4437cfe 100644
+index e00d605..f59e81f 100644
 --- a/pkg/ui/AGENTS.md
 +++ b/pkg/ui/AGENTS.md
-@@ -131,7 +131,7 @@ Retained UI toolkit layered over `abi`, `color`, `gpu`, `motion`, `ui.authority`
+@@ -134,7 +134,7 @@ Retained UI toolkit layered over `abi`, `color`, `gpu`, `motion`, `ui.authority`
    `dropped` counter (read via `Ctx.dropped()`, copied to the public `Rec.dropped`, and reset
    by `Ctx.begin`) and are reported by `ui.lint_layout` as `LayoutRule.CanvasOverflow`.
    `ui.engine.TRI_SHARP_AB`/`TRI_SHARP_BC`/`TRI_SHARP_CA` request exact top-left shared-edge coverage
@@ -25,12 +25,12 @@ index 83a7039..4437cfe 100644
 +  on Metal, D3D12 and Linux `wgpu`, and every other edge is antialiased.
  - **Commands** — `cmds.after(delay, msg)` clamps negative durations to zero; `cmds.focus(key)` works in the same update that reveals an enabled target (dispatch refreshes the draft declaration before running effects), or clears focus when passed `ui.Id.none()`. Consecutive `cmds.send` calls drain depth-first (FIFO within each frame) before `draw`, stopping at any non-`Send` effect so `cmds.focus`/`animate`/`authority` still see the refreshed draft declaration.
  - **Single-line `TextField`** — `set`, `paste`, and `commit` normalize through `ui.field_single_line` (tabs and line breaks — CR, LF, CRLF as one, U+0085, U+2028, U+2029 — become spaces; other C0, DEL, and C1 controls are dropped). `set` moves the caret to the end and clears undo/redo; a changing `paste` adds a separate undo step and clears redo (pre-edit values exceeding `ui.FIELD_HISTORY_BYTES` clear the entire undo stack instead of being retained), and an empty normalized paste returns `.Handled` without changing selection.
- - **Two-layer rendering & frost** — frames render in two layers (base and `Style.overlay: true`), each assigning ascending 8-bit draw bands (`0..=ui.engine.MAX_DRAW_BAND`, 255) and advancing the band when a later lower-rank primitive overlaps an earlier higher-rank primitive's clipped bounds, so `quad -> tri -> image -> stroke -> icon -> glyph` holds within each band (or once band 255 saturates). On macOS and Linux (`UI_CAP_QUAD_FROST`, bit 18), `ui.engine.QUAD_FROST` blurs the base layer once between the base pass and the overlay render pass, paints the `PIPE_FROST` backdrops before the overlay bands in that same pass, applies only to overlay quads, caps at `MAX_FROSTED` (8) per frame, skips `kind == 1`, opaque `kind == 0` (`fill[3] >= 0.996`), frost alpha not `> 0.004`, and sub-1 pt extents, and uses per-corner `radii`. Linux (`linux/wgpu_linux.c`) blurs in overlay order and again when a frosted quad overlaps an earlier one, so a menu also blurs the dialog under it.
+ - **Multiline `SharedDocument`** - `SharedDocument.apply_change` requires matching `document`, live enabled exact `target` (window and epoch), `change.basis == .Some(s.rev())`, and in-bounds selection (except `Undo`/`Redo`). `.Type`, `.Commit`, and `.Paste` share the private field normalizer in multiline mode: CRLF (as one), CR, LF, U+0085, U+2028, and U+2029 become `"\n"`, `"\t"` is kept, and other C0, DEL, and C1 controls are dropped (`SharedDocument.new` leaves initial text as passed; empty normalized text is a no-op that keeps selection). Each committed edit is its own undo step (no typing coalescing) and places the writer pane's caret at the resulting offset while remapping sibling panes; a byte-identical replace collapses the writer's selection to the end of the matched span and returns `.None`. Give independent `SharedDocument` lifetimes distinct `id`s (fresh `ControlRegistry` instances restart generation/epoch counters). `Scene.edit_field`/`edit_field_with` require focus (unlike `Scene.edit_document`) and dispatch `.MultiLine` requests carrying the displayed `EditorTarget` to `View.editor`'s `send` (requiring matching `document`, exact `target`, and `basis == .Some(s.rev())`; rejecting `basis: .None` and platform-owned multiline fields); `true` means `send` produced a message, not that text changed. `Scene.input` routes typing, `Enter`/`Shift+Enter` (`"\n"`, overridable via `v.on_key`; `Tab` stays focus traversal), logical-line `Home`/`End`/line-delete (no-op at a line edge; does not join lines; `ui.edit_step` stays span-edge for single-line callers), document-edge chords, `Escape` selection collapse, clipboard (multiline-normalized paste), undo/redo, select-all, and injected `Input.Preedit`/`Input.Commit` events (including focused offscreen editors). Caret/selection moves and `Escape` collapse dispatch revision-stamped `.Select` through `send` so `SharedDocument` owns pane selection across sibling edits, and multiline `.Reply` edits mirror same-revision selection changes (such as byte-identical replacements). `reconcile_field_selection` and empty `field_preedit` both preserve the revision-matched `preedit_document`/`doc_rev` span (including after selection motion during composition) and park a diverging pane selection in `deferred_selection` so an empty-`Preedit` + composed-`Commit` pair still replaces the marked span. Focused editable `View.editor` panes paint `tr`-clamped 2D caret, selection (with a small gap marker across selected newlines and consumed wrap spaces), and wrapped IME preedit clause/underline marks (spliced into `shown.field_text` and emitted as per-line `TextRun`s within the shared per-frame 1 MiB / 65,536-line cap for committed panes and a separate 1 MiB / 65,536-line cap for the focused preedit splice; over-cap committed panes emit no 2D marks or `ime_cursor` and pass `pane.scroll_y` verbatim, while an over-cap preedit falls back to a single run and keeps `ime_cursor` active on a fallback rect when the inner rect is non-empty and `shown.field_text` fits the splice so an active host IME is not dropped mid-composition), publish `shown.ime_cursor` (activating native-shell IME on macOS and Windows; Wayland uses it only when built with `UI_LINUX_HAS_TEXT_INPUT=1` and the optional, currently absent `text-input-unstable-v3` bindings, while default Linux builds and X11 return `0`; Windows and that optional Wayland `ti_done` path push `UI_EV_COMMIT` before clearing preedit, and macOS pushes empty-`Preedit` + composed-`Commit` under one lock, or composed-`Commit` alone when only one inbox slot is free), and scroll vertically to keep the caret visible (`declare_editor` copies `pane.scroll_y` for all live panes to seed focused scroll on focus; while focused, `Shown.field_scroll` carries the live offset including `0.0`, so later `SharedDocument.position` `scroll_y` changes are ignored until blur; retained panes clamp to `max(0.0, Font.block_height - viewport_h)`, while `View.platform_field` stays verbatim). Confirmed `FrameData` snapshots (including focused offscreen editors with positive `text_rect`, deferred-presentation and `pointer_frozen` safe) back 2D `Up`/`Down` (with `Shift` and sticky `text_rect`-local goal-`x`, all OSes; at a zero-gap soft-wrap split where `tln.hi == next.lo`, hitting `tln.hi` steps back one cluster so downstream affinity cannot trap `Up` or skip a line on `Down`) and 2D pointer hit-testing/selection (click, `Shift`-click, drag including past top/bottom edges, logical-line-clamped double-click and drag, and logical-line `[lo, hi)` triple-click and drag excluding trailing `\n`/`\r\n`; points above line 0 clamp to line 0 at `x`, points at or below the last line's slot/band bottom map to end-of-document; stale `text_rev`, over-cap, zero-extent, and collapsed/non-finite snapshots fail closed, while `Up`/`Down` remains claimed ahead of `View.key` and no-ops). Selection-changing pointer presses and drag moves dispatch revision-stamped `.Select` through `send` while keeping drag/multi-click state armed when accepted (and clicking cancels active preedit). Committed-line chrome paint and hit-testing/navigation share bounded per-line monotonic LTR `GlyphStop`s measured via `FieldStopHost.offsets` (falling back to 128 B-chunked `bidi_offsets_text`) for visible lines plus focused caret/selection-edge neighbors (focused pane and caret neighbors prioritized; up to 1,024 B/line, 512 spans, 8,192 stops/frame); RTL/bidi (non-monotonic, cached as zero-count sentinels to avoid re-probing), over-cap, and unmeasured lines share the uniform grapheme-cluster fallback, while active preedit splices keep `text_line`. Per-line bidi/RTL `GlyphStop`s, `PageUp`/`PageDown`, and internal wheel scrolling are not yet wired. Pass returned deltas to `Scene.reconcile_document` on every window showing the document (including the originating window when IME preedit is active).
 diff --git a/pkg/ui/README.md b/pkg/ui/README.md
-index a57f739..a327835 100644
+index 07e9521..1d7b8b6 100644
 --- a/pkg/ui/README.md
 +++ b/pkg/ui/README.md
-@@ -273,7 +273,7 @@ test "clicking Add counts up" {
+@@ -280,7 +280,7 @@ test "clicking Add counts up" {
    are not delivered.
  - Single-line text fields turn tabs and line breaks into spaces and drop other control characters.
  - The `frost` style works on macOS and Linux. It needs `overlay: true` and a fill that is not fully opaque, and at most 8 frosted nodes draw per frame.
@@ -40,10 +40,10 @@ index a57f739..a327835 100644
  ## Further reading
  
 diff --git a/pkg/ui/linux/shaders.wgsl.inc b/pkg/ui/linux/shaders.wgsl.inc
-index 51d1b3f..5f29b45 100644
+index fff0d5a..c84b1f9 100644
 --- a/pkg/ui/linux/shaders.wgsl.inc
 +++ b/pkg/ui/linux/shaders.wgsl.inc
-@@ -975,29 +975,59 @@ fn frost_fs(in: QuadVOut) -> @location(0) vec4<f32> {
+@@ -991,29 +991,59 @@ fn frost_fs(in: QuadVOut) -> @location(0) vec4<f32> {
      return vec4<f32>(ign_dither_srgb(in.pos.xy, col), col.a);
  }
  
@@ -120,10 +120,10 @@ index 51d1b3f..5f29b45 100644
 +    return vec4<f32>(ign_dither_srgb(in.pos.xy, ink), ink.a);
  }
 diff --git a/pkg/ui/linux/wgpu_linux.c b/pkg/ui/linux/wgpu_linux.c
-index b13cbe6..5e8980a 100644
+index 070191a..be41581 100644
 --- a/pkg/ui/linux/wgpu_linux.c
 +++ b/pkg/ui/linux/wgpu_linux.c
-@@ -1379,7 +1379,7 @@ static void draw_layer(
+@@ -1459,7 +1459,7 @@ static void draw_layer(
          if (!rp) return;
          if (t_count) {
              wgpuRenderPassEncoderSetPipeline(rp, g->tri_pso);
@@ -132,7 +132,7 @@ index b13cbe6..5e8980a 100644
          }
          draw_images(g, rp, i_start, i_count);
          draw(rp, g->stroke_pso, s_start, s_count);
-@@ -1403,7 +1403,7 @@ static void draw_layer(
+@@ -1483,7 +1483,7 @@ static void draw_layer(
              uint32_t t_end = ui_tri_band_end(g->tris, ti, te, b);
              if (t_end > ti) {
                  wgpuRenderPassEncoderSetPipeline(rp, g->tri_pso);
@@ -142,10 +142,10 @@ index b13cbe6..5e8980a 100644
              ti = t_end;
          }
 diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
-index 7f76e38..dc17e6b 100644
+index a3f274f..3044ca8 100644
 --- a/pkg/ui/linux_shell_tests.blood
 +++ b/pkg/ui/linux_shell_tests.blood
-@@ -8522,6 +8522,74 @@ int main(void) {
+@@ -9099,6 +9099,74 @@ int main(void) {
      }
  }
  
@@ -289,6 +289,3 @@ index e3ed330..6e4ad89 100644
      assert cell_art_prims(0xe0b1u32, cw, ch).len() == 2
      assert cell_art_prims(0xe0b3u32, cw, ch).len() == 2
  }
--- 
-2.98.0
-

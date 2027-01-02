@@ -13,6 +13,7 @@ Boxxy's widgets: buttons, linked strips, lists, switches, fields, dropdowns, sli
 - Widgets are methods of `Kit`. Those with state have a struct, an event enum and `update`, and hand their events to the app through a closure.
 
 ## Traps
+- `Kit.mono` is bold only if the app gives `Fonts.mono_bold` a font of its own.
 - Declare popups and dialogs last in the root of the window, which has to be a stack. Declare a dialog also while it is closed, or it can't move out.
 - A dialog is never quite invisible while it opens, and takes no input while it closes. Otherwise fields in it, or below it, don't get the keyboard.
 - `Code` reaches the clipboard only in `Code.work`, which the app calls after each turn of its loop. The gallery doesn't.

@@ -241,6 +241,3 @@ index 71f5a43..e3ab3af 100644
 +        assert op_width_from_utf8(raw[0u64..n], .Unicode) == 1u64 && std.text.next_grapheme_bytes(raw[0u64..n], 0u64) == n
 +    }
 +}
--- 
-2.98.0
-

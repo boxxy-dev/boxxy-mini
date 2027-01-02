@@ -12,10 +12,10 @@ Subject: [PATCH] ui.linux: drag between windows on Wayland
  5 files changed, 310 insertions(+), 11 deletions(-)
 
 diff --git a/pkg/ui/linux/shell_linux.h b/pkg/ui/linux/shell_linux.h
-index 272784b..b753fc1 100644
+index a28afd5..1ed8710 100644
 --- a/pkg/ui/linux/shell_linux.h
 +++ b/pkg/ui/linux/shell_linux.h
-@@ -363,6 +363,7 @@ UI_LINUX_INTERNAL void     wayland_clear_remap_backoff(LinuxShell *s);
+@@ -384,6 +384,7 @@ UI_LINUX_INTERNAL void     wayland_clear_remap_backoff(LinuxShell *s);
  UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s);
  UI_LINUX_INTERNAL uint64_t wayland_chrome_request(LinuxShell *s, uint64_t request);
  UI_LINUX_INTERNAL uint64_t wayland_chrome_state(const LinuxShell *s);
@@ -24,7 +24,7 @@ index 272784b..b753fc1 100644
  UI_LINUX_INTERNAL uint64_t wayland_set_cursor(LinuxShell *s, uint32_t kind);
  UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMetrics *out);
 diff --git a/pkg/ui/linux/wayland_linux.c b/pkg/ui/linux/wayland_linux.c
-index eec0cbf..1399c4a 100644
+index b19813c..cc4c43d 100644
 --- a/pkg/ui/linux/wayland_linux.c
 +++ b/pkg/ui/linux/wayland_linux.c
 @@ -88,6 +88,10 @@ uint64_t blood_linux_chrome_state(uint64_t handle) {
@@ -278,7 +278,7 @@ index eec0cbf..1399c4a 100644
      xdg_toplevel_move(s->xdg_top, s->wl_seat, s->press_serial);
      if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) shell_die(s);
  }
-@@ -1520,7 +1661,7 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
+@@ -1709,7 +1850,7 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
      } else if (strcmp(iface, wl_data_device_manager_interface.name) == 0) {
          WlClipState *cs = wl_clip_find(s);
          if (cs && !cs->mgr) {
@@ -287,7 +287,7 @@ index eec0cbf..1399c4a 100644
              cs->mgr = wl_registry_bind(reg, name, &wl_data_device_manager_interface, bind_ver);
              if (cs->mgr) {
                  cs->mgr_ver = bind_ver;
-@@ -1958,10 +2099,12 @@ static uint64_t set_blur(LinuxShell *s, bool on) {
+@@ -2158,10 +2299,12 @@ static uint64_t set_blur(LinuxShell *s, bool on) {
      return 1;
  }
  
@@ -301,7 +301,7 @@ index eec0cbf..1399c4a 100644
      if (s->dead || !s->xdg_top || !s->own_titlebar) return 0;
      switch (request) {
          case 1u:
-@@ -1982,6 +2125,14 @@ UI_LINUX_INTERNAL uint64_t wayland_chrome_request(LinuxShell *s, uint64_t reques
+@@ -2182,6 +2325,14 @@ UI_LINUX_INTERNAL uint64_t wayland_chrome_request(LinuxShell *s, uint64_t reques
      return 1;
  }
  
@@ -330,10 +330,10 @@ index 0e1dc38..3100839 100644
 +}
  #endif
 diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
-index 1eeb498..19927e2 100644
+index 931d495..d25d9fe 100644
 --- a/pkg/ui/linux_shell_tests.blood
 +++ b/pkg/ui/linux_shell_tests.blood
-@@ -7563,6 +7563,109 @@ int main(void) {
+@@ -8140,6 +8140,109 @@ int main(void) {
      }
  }
  
@@ -501,6 +501,3 @@ index 9469bdc..17f5e17 100644
  /// Asks to minimize the window; the compositor may ignore it.
  pub fn minimize_window(handle: u64) -> bool needs { ui.ChromeHost } {
      handle != 0 && ui.ChromeHost.request(handle, 2) == 1
--- 
-2.98.0
-

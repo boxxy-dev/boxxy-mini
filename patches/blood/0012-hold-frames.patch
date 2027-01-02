@@ -15,7 +15,7 @@ Subject: [PATCH] ui.app: draw without waiting for the screen
  8 files changed, 83 insertions(+), 2 deletions(-)
 
 diff --git a/pkg/ui/app/runner.blood b/pkg/ui/app/runner.blood
-index 423da56..de367e7 100644
+index fb4e9bb..20a130a 100644
 --- a/pkg/ui/app/runner.blood
 +++ b/pkg/ui/app/runner.blood
 @@ -29,6 +29,7 @@ pub struct WindowSlot<WinId, Msg> {
@@ -26,7 +26,7 @@ index 423da56..de367e7 100644
      priv focused: bool = false
      priv has_change: bool = false
      priv last_info: Option<ui.WindowInfo> = .None
-@@ -750,6 +751,14 @@ pub fn Runner.invalidate<WinId: std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg>, i
+@@ -770,6 +771,14 @@ pub fn Runner.invalidate<WinId: std.Eq, Msg>(mut r: ui.app.Runner<WinId, Msg>, i
      }
  }
  
@@ -41,7 +41,7 @@ index 423da56..de367e7 100644
  @budget(max_heap_allocs: 0)
  pub fn Runner.invalidate_all<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
      let i: u64 = 0u64
-@@ -958,6 +967,10 @@ pub fn Runner.reconcile_windows<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Run
+@@ -986,6 +995,10 @@ pub fn Runner.reconcile_windows<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Run
  priv fn advance_step<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
      while r.cur_slot < r.live.len() {
          let ix = r.cur_slot
@@ -52,7 +52,7 @@ index 423da56..de367e7 100644
          if !r.live[ix].session.has_work() && !r.live[ix].opened_this_turn && !r.live[ix].sh.has_pending_submit() {
              if slot_needs_disarm(r.live[ix]) {
                  present_slot(mut r.live[ix], ui.engine.FrameKind.Idle)
-@@ -1214,7 +1227,10 @@ priv fn compute_wait_ms<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> u64 {
+@@ -1242,7 +1255,10 @@ priv fn compute_wait_ms<WinId, Msg>(r: ui.app.Runner<WinId, Msg>) -> u64 {
      let i: u64 = 0u64
      while i < r.live.len() {
          if r.live[i].session.has_work() || r.live[i].sh.has_pending_submit() {
@@ -103,7 +103,7 @@ index cdf57e9..7756d83 100644
      provide { ui.WindowHost } {
          let r_ask = ui.app.Runner.open_headless<TWin, TMsg>()
 diff --git a/pkg/ui/app/spec.blood b/pkg/ui/app/spec.blood
-index e752569..fb27aa2 100644
+index 606b9b9..486dc76 100644
 --- a/pkg/ui/app/spec.blood
 +++ b/pkg/ui/app/spec.blood
 @@ -188,6 +188,12 @@ pub const DEFAULT_IDLE_WAIT_MS: u64 = 60_000u64
@@ -120,22 +120,22 @@ index e752569..fb27aa2 100644
  pub const DEGRADED_FD_WAIT_MS: u64 = 4u64
  
 diff --git a/pkg/ui/linux/shell_linux.h b/pkg/ui/linux/shell_linux.h
-index d603065..096f7ce 100644
+index 57edf65..c4fcd2b 100644
 --- a/pkg/ui/linux/shell_linux.h
 +++ b/pkg/ui/linux/shell_linux.h
-@@ -193,6 +193,7 @@ typedef struct LinuxShell {
+@@ -204,6 +204,7 @@ typedef struct LinuxShell {
  #endif
      struct wl_callback   *frame_cb;
      bool                  frame_skipped;
 +    uint64_t              frame_asked_ns; // when frame_cb was asked for, or last given up on
      bool                  configured;
      int32_t               pending_w, pending_h;
-     bool                  pending_full;
+     int32_t               acked_w, acked_h;   // last acked bounded surface size (0 = client choice)
 diff --git a/pkg/ui/linux/wayland_linux.c b/pkg/ui/linux/wayland_linux.c
-index 72816be..9ad4c08 100644
+index 00f6655..a2828bf 100644
 --- a/pkg/ui/linux/wayland_linux.c
 +++ b/pkg/ui/linux/wayland_linux.c
-@@ -1976,6 +1976,7 @@ UI_LINUX_INTERNAL void wayland_request_frame(LinuxShell *s) {
+@@ -2175,6 +2175,7 @@ UI_LINUX_INTERNAL void wayland_request_frame(LinuxShell *s) {
      }
      sync_blur_region(s);
      s->frame_cb = wl_surface_frame(s->wl_surf);
@@ -143,7 +143,7 @@ index 72816be..9ad4c08 100644
      if (s->frame_cb) wl_callback_add_listener(s->frame_cb, &frame_l, s);
  }
  
-@@ -2008,6 +2009,17 @@ UI_LINUX_INTERNAL bool wayland_frame_ready(LinuxShell *s) {
+@@ -2207,6 +2208,17 @@ UI_LINUX_INTERNAL bool wayland_frame_ready(LinuxShell *s) {
      return !s->frame_cb && !atomic_load_explicit(&s->dead, memory_order_acquire) && !ui_shell_core_is_closing(&s->core);
  }
  
@@ -161,7 +161,7 @@ index 72816be..9ad4c08 100644
  UI_LINUX_INTERNAL void wayland_clear_remap_backoff(LinuxShell *s) {
      WaylandRegistry *reg = wayland_registry(s);
      if (reg) reg->remap_retry_ns = 0uLL;
-@@ -2107,11 +2119,12 @@ static uint64_t set_blur(LinuxShell *s, bool on) {
+@@ -2307,11 +2319,12 @@ static uint64_t set_blur(LinuxShell *s, bool on) {
  }
  
  // Requests match ui.begin_window_move, ui.minimize_window, ui.toggle_maximized, ui.hide_pointer,
@@ -176,10 +176,10 @@ index 72816be..9ad4c08 100644
      switch (request) {
          case 1u:
 diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
-index dc17e6b..dee543a 100644
+index 3044ca8..4ddf16d 100644
 --- a/pkg/ui/linux_shell_tests.blood
 +++ b/pkg/ui/linux_shell_tests.blood
-@@ -7239,8 +7239,18 @@ int main(void) {
+@@ -7816,8 +7816,18 @@ int main(void) {
      present(host);
      if (renders != 2 || !s.frame_cb) return 8;
  
@@ -227,6 +227,3 @@ index 0c8f8f6..1e473ce 100644
 +        assert !ui.frame_waits(0)
      }
  }
--- 
-2.98.0
-

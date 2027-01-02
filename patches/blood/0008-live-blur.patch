@@ -10,19 +10,19 @@ Subject: [PATCH] ui.linux: start and stop desktop blur while a window is open
  3 files changed, 32 insertions(+), 2 deletions(-)
 
 diff --git a/pkg/ui/linux/wayland_linux.c b/pkg/ui/linux/wayland_linux.c
-index 129c16a..eec0cbf 100644
+index 04d6f27..b19813c 100644
 --- a/pkg/ui/linux/wayland_linux.c
 +++ b/pkg/ui/linux/wayland_linux.c
-@@ -1510,7 +1510,7 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
-         s->deco_mgr = wl_registry_bind(reg, name, &zxdg_decoration_manager_v1_interface, 1);
-     } else if (strcmp(iface, wp_cursor_shape_manager_v1_interface.name) == 0 && !s->cur_mgr) {
-         s->cur_mgr = wl_registry_bind(reg, name, &wp_cursor_shape_manager_v1_interface, 1);
+@@ -1699,7 +1699,7 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
+     } else if (strcmp(iface, wp_fractional_scale_manager_v1_interface.name) == 0 && !s->wl_frac_mgr && ver >= 1u) {
+         s->wl_frac_mgr = wl_registry_bind(reg, name, &wp_fractional_scale_manager_v1_interface, 1u);
+         attach_wayland_fractional_scale(s);
 -    } else if (s->want_blur && strcmp(iface, ext_background_effect_manager_v1_interface.name) == 0 && !s->blur_mgr) {
 +    } else if (s->transparent && strcmp(iface, ext_background_effect_manager_v1_interface.name) == 0 && !s->blur_mgr) {
          s->blur_mgr = wl_registry_bind(reg, name, &ext_background_effect_manager_v1_interface, 1);
          if (s->blur_mgr) ext_background_effect_manager_v1_add_listener(s->blur_mgr, &blur_l, s);
  #if UI_LINUX_HAS_TEXT_INPUT
-@@ -1947,9 +1947,21 @@ UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s) {
+@@ -2147,9 +2147,21 @@ UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s) {
      return 1;
  }
  
@@ -46,10 +46,10 @@ index 129c16a..eec0cbf 100644
      switch (request) {
          case 1u:
 diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
-index 3ba6cb8..1eeb498 100644
+index b52610c..931d495 100644
 --- a/pkg/ui/linux_shell_tests.blood
 +++ b/pkg/ui/linux_shell_tests.blood
-@@ -7650,6 +7650,17 @@ int main(void) {
+@@ -8227,6 +8227,17 @@ int main(void) {
      assert(!(wayland_chrome_state(&s) & 32u));
      blur_caps(&s, s.blur_mgr, EXT_BACKGROUND_EFFECT_MANAGER_V1_CAPABILITY_BLUR);
      assert(wayland_chrome_state(&s) == (1u | 2u | 32u));
@@ -85,6 +85,3 @@ index 130015f..9469bdc 100644
  /// Asks to maximize the window, or to restore it. `chrome_state` follows once the compositor agrees.
  pub fn toggle_maximized(handle: u64) -> bool needs { ui.ChromeHost } {
      handle != 0 && ui.ChromeHost.request(handle, 3) == 1
--- 
-2.98.0
-

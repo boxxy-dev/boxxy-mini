@@ -18,7 +18,7 @@ Subject: [PATCH] ui.linux: bring a window to the front with an activation
  create mode 100644 pkg/ui/linux/third_party/xdg-activation-v1-protocol.c
 
 diff --git a/pkg/ui/linux/protocols_linux.c b/pkg/ui/linux/protocols_linux.c
-index c603fa7..0d8723e 100644
+index df1a7e4..0138f68 100644
 --- a/pkg/ui/linux/protocols_linux.c
 +++ b/pkg/ui/linux/protocols_linux.c
 @@ -11,6 +11,8 @@ UI_LINUX_DEP_LIB("wayland-client");
@@ -31,18 +31,18 @@ index c603fa7..0d8723e 100644
  WL_PRIVATE __attribute__((weak)) const struct wl_interface zwp_tablet_tool_v2_interface = {
      .name = "zwp_tablet_tool_v2", .version = 1,
 diff --git a/pkg/ui/linux/shell_linux.h b/pkg/ui/linux/shell_linux.h
-index b753fc1..d603065 100644
+index 1ed8710..57edf65 100644
 --- a/pkg/ui/linux/shell_linux.h
 +++ b/pkg/ui/linux/shell_linux.h
-@@ -12,6 +12,7 @@
- #include "third_party/xdg-decoration-unstable-v1-client-protocol.h"
- #include "third_party/cursor-shape-v1-client-protocol.h"
+@@ -14,6 +14,7 @@
+ #include "third_party/viewporter-client-protocol.h"
+ #include "third_party/fractional-scale-v1-client-protocol.h"
  #include "third_party/ext-background-effect-v1-client-protocol.h"
 +#include "third_party/xdg-activation-v1-client-protocol.h"
  #if UI_LINUX_HAS_TEXT_INPUT
  #include "third_party/text-input-unstable-v3-client-protocol.h"
  #endif
-@@ -161,6 +162,7 @@ typedef struct LinuxShell {
+@@ -172,6 +173,7 @@ typedef struct LinuxShell {
      struct ext_background_effect_manager_v1 *blur_mgr;
      struct ext_background_effect_surface_v1 *blur;
      bool                  can_blur;
@@ -50,7 +50,7 @@ index b753fc1..d603065 100644
      uint32_t              corner_pt;             // blur stays inside corners the app rounds by this much
      uint32_t              blur_w, blur_h, blur_r; // the region last asked for, in surface units
      struct wl_output     *wl_out[MAX_OUTPUTS];
-@@ -363,6 +365,7 @@ UI_LINUX_INTERNAL void     wayland_clear_remap_backoff(LinuxShell *s);
+@@ -384,6 +386,7 @@ UI_LINUX_INTERNAL void     wayland_clear_remap_backoff(LinuxShell *s);
  UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s);
  UI_LINUX_INTERNAL uint64_t wayland_chrome_request(LinuxShell *s, uint64_t request);
  UI_LINUX_INTERNAL uint64_t wayland_chrome_state(const LinuxShell *s);
@@ -571,7 +571,7 @@ index 0000000..04ed8af
 +};
 +
 diff --git a/pkg/ui/linux/wayland_linux.c b/pkg/ui/linux/wayland_linux.c
-index 1399c4a..72816be 100644
+index cc4c43d..00f6655 100644
 --- a/pkg/ui/linux/wayland_linux.c
 +++ b/pkg/ui/linux/wayland_linux.c
 @@ -88,6 +88,10 @@ uint64_t blood_linux_chrome_state(uint64_t handle) {
@@ -585,7 +585,7 @@ index 1399c4a..72816be 100644
  uint64_t blood_linux_drag_state(uint64_t handle) {
      BORROW_SHELL(s, handle);
      return s && !s->dead && s->kind == UI_SURFACE_WAYLAND ? wayland_drag_state(s) : 0;
-@@ -1654,6 +1658,8 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
+@@ -1843,6 +1847,8 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
      } else if (s->transparent && strcmp(iface, ext_background_effect_manager_v1_interface.name) == 0 && !s->blur_mgr) {
          s->blur_mgr = wl_registry_bind(reg, name, &ext_background_effect_manager_v1_interface, 1);
          if (s->blur_mgr) ext_background_effect_manager_v1_add_listener(s->blur_mgr, &blur_l, s);
@@ -594,7 +594,7 @@ index 1399c4a..72816be 100644
  #if UI_LINUX_HAS_TEXT_INPUT
      } else if (strcmp(iface, zwp_text_input_manager_v3_interface.name) == 0 && !s->ti_mgr) {
          s->ti_mgr = wl_registry_bind(reg, name, &zwp_text_input_manager_v3_interface, 1);
-@@ -1789,6 +1795,7 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
+@@ -1989,6 +1995,7 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
      if (s->blur_mgr) { ext_background_effect_manager_v1_destroy(s->blur_mgr); s->blur_mgr = NULL; }
      s->can_blur = false;
      s->blur_w = s->blur_h = s->blur_r = 0u;
@@ -602,7 +602,7 @@ index 1399c4a..72816be 100644
      if (s->wl_surf) { wl_surface_destroy(s->wl_surf); s->wl_surf = NULL; }
      release_wl_keyboard(s);
      release_wl_pointer(s);
-@@ -2125,6 +2132,17 @@ UI_LINUX_INTERNAL uint64_t wayland_chrome_request(LinuxShell *s, uint64_t reques
+@@ -2325,6 +2332,17 @@ UI_LINUX_INTERNAL uint64_t wayland_chrome_request(LinuxShell *s, uint64_t reques
      return 1;
  }
  
@@ -636,10 +636,10 @@ index 3100839..9c5cf4b 100644
      (void)handle;
      return 0;
 diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
-index 19927e2..7f76e38 100644
+index d25d9fe..a3f274f 100644
 --- a/pkg/ui/linux_shell_tests.blood
 +++ b/pkg/ui/linux_shell_tests.blood
-@@ -7563,6 +7563,52 @@ int main(void) {
+@@ -8140,6 +8140,52 @@ int main(void) {
      }
  }
  
@@ -719,6 +719,3 @@ index 17f5e17..91e4781 100644
  /// How far a drag between windows is.
  @derive(Copy, Eq, Show)
  pub enum DragPhase {
--- 
-2.98.0
-

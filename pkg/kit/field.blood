@@ -108,18 +108,21 @@ pub fn Kit.search_field<Msg>(k: Kit, mut v: ui.View<Msg>, key: str, f: SearchFie
     let badge = if f.badge.is_empty() { 0.0f32 } else { 34.0f32 }
     v.stack(key, ui.Box { h: .Fixed(SEARCH_HEIGHT) }) { mut v =>
         k.field(mut v, "field", Field { hint: f.hint.clone(), icon: .Some(.EditFind), icon_size: SEARCH_ICON, below: f.below, height: SEARCH_HEIGHT, steers: f.steers, end: 10.0 + badge + if has_text { 26.0 } else { 0.0 } }, value, send)
-        let end = ui.Box { h: .Fill, gap: 6.0, align: .Center, justify: .End, pad: ui.Insets.xy(10.0, 0.0), style: v.style(ui.Style { blocks_input: false }) }
+        let end = ui.Box { h: .Fill, gap: 2.0, align: .Center, justify: .End, pad: ui.Insets.xy(if has_text { 6.0 } else { 10.0 }, 0.0), style: v.style(ui.Style { blocks_input: false }) }
         v.row("end", end) { mut v =>
             if !f.badge.is_empty() {
                 let look = ui.Style { radius: 4.0, bg: .Some(paint(t.window)), border: .Some(paint(t.outline(t.ink))), border_w: 1.0 }
-                v.row("badge", ui.Box { w: .Hug, pad: ui.Insets.xy(5.0, 2.0), style: v.style(look) }) { mut v =>
-                    v.text("text", f.badge, v.style(ui.Style { font: ui.Font { face: k.fonts.mono, ..k.font(bx.theme.CAPTION) }, color: .Some(paint(faded(t.card_text, 0.75))) }))
+                v.row("badge", ui.Box { w: .Hug, pad: ui.Insets.xy(5.0, 1.0), style: v.style(look) }) { mut v =>
+                    v.text("text", f.badge, v.style(ui.Style { font: k.mono(bx.theme.CAPTION_HEADING), color: .Some(paint(faded(t.card_text, 0.75))) }))
                 }
             }
             if has_text {
-                let round = ui.Style { corners: .Circle, hover_bg: .Some(paint(t.window)), focus_for: v.scope_id().child("clear"), focus_ring_only: true }
-                v.row("clear", ui.Box { align: .Center, justify: .Center, style: v.style(round), ..ui.Box.fixed(20.0, 20.0) }) { mut v =>
-                    k.icon(mut v, "icon", bx.icons.Want { icon: .EntryClear, size: CLEAR_ICON }, faded(t.card_text, 0.75))
+                let round = ui.Style { corners: .Circle, bg: .Some(ui.Color.clear()), hover_bg: .Some(paint(t.window)), inherit_hover: true, focus_for: v.scope_id().child("clear"), focus_ring_only: true }
+                // Easier to hit than it looks.
+                v.row("clear", ui.Box { align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }), ..ui.Box.fixed(28.0, 28.0) }) { mut v =>
+                    v.row("round", ui.Box { align: .Center, justify: .Center, style: v.style(round), ..ui.Box.fixed(20.0, 20.0) }) { mut v =>
+                        k.icon(mut v, "icon", bx.icons.Want { icon: .EntryClear, size: CLEAR_ICON }, faded(t.card_text, 0.75))
+                    }
                 }
                 finish(mut v, "Clear search", false, move clear)
             }

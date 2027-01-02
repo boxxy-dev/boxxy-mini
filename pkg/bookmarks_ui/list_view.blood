@@ -3,6 +3,8 @@ namespace bx.bookmarks_ui
 
 const PAGE: str = "bookmarks"
 const SEARCH: str = "search"
+/// The space beside what is in the page.
+priv const SIDE: f32 = 12.0
 priv const ROW: f32 = 40.0
 priv const ROW_GAP: f32 = 2.0
 priv const DOTS: f32 = 28.0
@@ -24,7 +26,7 @@ fn icon_of(l: bx.bookmarks.Language) -> bx.icons.Icon { if l == .Python { .Pytho
 pub fn Bookmarks.page(b: Bookmarks, k: bx.kit.Kit, width: f32, mut v: ui.View<Event>) {
     let t = k.tokens
     let dim = t.sidebar_text.alpha(0.55)
-    v.col(PAGE, ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 12.0 } }) { mut v =>
+    v.col(PAGE, ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets { left: SIDE, top: 0.0, right: SIDE, bottom: 12.0 } }) { mut v =>
         if b.rows.is_empty() {
             v.col("empty", ui.Box { h: .Fill, gap: 12.0, align: .Center, justify: .Center, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
                 k.icon(mut v, "icon", bx.icons.Want { icon: .UserBookmarks, size: 48.0 }, dim)
@@ -44,8 +46,9 @@ pub fn Bookmarks.page(b: Bookmarks, k: bx.kit.Kit, width: f32, mut v: ui.View<Ev
         } else {
             // Rows of a search are not in the places that a drag would save.
             let movable = b.search.text.value.trim().is_empty() && b.rows.len() > 1
-            k.scroll(mut v, "list", ui.Box { h: .Fill, gap: ROW_GAP, pad: ui.Insets { left: 0.0, top: 0.0, right: 4.0, bottom: 4.0 } }) { mut v =>
-                for i in 0..b.found.len() { b.row(k, mut v, i, movable, width - 24.0) }
+            // Reaches the edge of the sidebar, so that its scroll bar lies beside the rows.
+            k.scroll(mut v, "list", ui.Box { w: .Fixed(width - SIDE), h: .Fill, gap: ROW_GAP, pad: ui.Insets { left: 0.0, top: 0.0, right: SIDE + 4.0, bottom: 4.0 } }) { mut v =>
+                for i in 0..b.found.len() { b.row(k, mut v, i, movable, width - 2.0 * SIDE) }
             }
         }
         new_button(k, mut v, .Fill, .New)
