@@ -260,6 +260,7 @@ priv fn Shared.serve_window(mut m: Shared, mut r: ui.app.Runner<u64, Sent>, mut 
             state.windows[i].frame.set_faces(bx.pane.load_faces(mut w, m.kept.settings.font_name, TERMINAL_FACES))
         })
         if state.windows[i].is_large { let _ = ui.toggle_maximized(handle) }
+        let _ = ui.accept_drops(handle, true)
         let token = std.mem.take(mut state.windows[i].token)
         if !token.is_empty() { let _ = ui.activate_window(handle, token) }
         let _ = r.send(mut state, id, Sent { win: id, event: .Window(info) }, update)
@@ -275,6 +276,7 @@ priv fn Shared.serve_window(mut m: Shared, mut r: ui.app.Runner<u64, Sent>, mut 
     if serve_preferences(id, mut state.windows[i].frame, mut m.shelf, mut m.kept, m.place, mut m.watch) { dirty = true }
     if serve_welcome(mut state.windows[i].frame, mut m.shelf, mut m.kept, m.place) { dirty = true }
     if m.serve_store(mut state.windows[i].frame, id) { dirty = true }
+    if ui.take_drop(handle) is .Some(d) && state.windows[i].frame.take_drop(d) { dirty = true }
     if dirty { state.windows[i].dirty = true }
 }
 

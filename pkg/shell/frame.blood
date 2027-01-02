@@ -294,7 +294,7 @@ priv fn Frame.wants_keys<E>(f: Frame<E>) -> Told {
 }
 
 /// Whether something lies over the window that has to be answered first.
-priv fn Frame.has_popup<E>(f: Frame<E>) -> bool { f.has_own_popup() || f.ext_over is .Some(_) }
+fn Frame.has_popup<E>(f: Frame<E>) -> bool { f.has_own_popup() || f.ext_over is .Some(_) }
 
 priv fn Frame.has_own_popup<E>(f: Frame<E>) -> bool { (f.menu is .Some(_)) || (f.context is .Some(_)) || f.question.open || f.update_dialog.open }
 

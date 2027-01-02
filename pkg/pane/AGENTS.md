@@ -3,7 +3,7 @@
 One terminal pane, built over Blood's `ui.terminal`: colors, fonts, padding, scroll bar, links, clipboard, search and image previews.
 
 - **Layer:** `shell`. May use: `base`, `logic`, `look`.
-- **State:** built. Still missing, because Blood has none on Wayland: input methods and dropped files. Middle click pastes the clipboard, not the selected text of other programs.
+- **State:** built. Still missing, because Blood has none on Wayland: input methods. Middle click pastes the clipboard, not the selected text of other programs.
 
 ## Rules
 - What programs do in Boxxy must work here too: `vim`, `btop`, `yazi`, `tmux`, `fzf`, `ssh`.

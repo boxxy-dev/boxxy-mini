@@ -244,6 +244,22 @@ priv fn Frame.drop_at<E>(f: Frame<E>, pane: u64, over: Option<u64>, x: f32, y: f
     .None
 }
 
+/// Pastes what another program let go over a pane, which gets the keyboard. False where there is none.
+pub fn Frame.take_drop<E>(mut f: Frame<E>, d: ui.Drop) -> bool {
+    if f.has_popup() || f.overview.open { return false }
+    let .Some(p) = f.tabs.shown_panes() else { return false }
+    let l = layout(f)
+    for (id, a) in p.layout(l.width, l.body).0 {
+        if !a.contains(d.x - l.left, d.y - l.header) { continue }
+        let .Some(i) = f.at(id) else { return false }
+        let _ = f.tabs.items[f.tabs.active].panes.focus(id)
+        f.live[i].pane.drop_text(d.text, d.is_list)
+        f.arrange()
+        return true
+    }
+    false
+}
+
 /// Returns whether the keyboard goes back to the terminal.
 fn Frame.on_line<E>(mut f: Frame<E>, id: u64, move i: ui.InputEvent) -> bool {
     let .Some(p) = f.tabs.shown_panes() else { return false }

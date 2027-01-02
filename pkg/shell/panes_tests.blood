@@ -214,3 +214,15 @@ test "the search bar has the keyboard while the user types in it, and shortcuts 
     r.key(.Escape, ui.Mods {})
     assert !r.f.live[2].pane.is_searching() && r.w.focused() == bx.pane.screen_id(pane_id(ui.key("root"), 3))
 }
+
+test "files go to the pane that they are dropped on, which gets the keyboard" {
+    let r = two_tabs()
+    let a = place_of(r, 1)
+    let d = ui.Drop { text: "file:///tmp/a%20b\r\n", is_list: true, x: a.x + 40.0, y: a.y + 200.0 }
+    assert r.f.active_pane() == .Some(3) && r.f.take_drop(d)
+    assert r.f.active_pane() == .Some(1) && r.f.live[0].pane.is_focused() && !r.f.live[2].pane.is_focused()
+    // Not on the header bar, nor below something that has to be answered first.
+    assert !r.f.take_drop(ui.Drop { text: "text", x: a.x + 40.0, y: 5.0 })
+    r.f.open_menu(1)
+    assert !r.f.take_drop(d)
+}

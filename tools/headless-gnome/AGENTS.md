@@ -22,6 +22,7 @@ Starts GNOME Shell without a screen, with its own settings folder and D-Bus, and
 - `prefs.py`: uses the font chooser, themes, styles, accent colors and the shortcut recorder, sets a background image, starts the program again, and takes a picture after each step. Needs `MON=1500x1000`. Look at the pictures.
 - `overview.py`: opens the tab overview, searches and picks tabs in it, films the flight, uses Vi mode, and takes pictures. Needs `MON=1300x850`. Look at the pictures.
 - `windows.py`: opens windows, drags tabs out of them and between them, and takes a picture after each step. `shells` must stay 3 until the last step. Needs `MON=1600x1000`. Look at the pictures.
+- `drops.py`: drags files and text from a small GTK 4 program into panes, and prints `BAD` when something else arrives. Needs `MON=1600x1000` and Python with GTK 4. Look at the pictures.
 - `sidebar.py`: opens and closes the sidebar and takes pictures as fast as it can meanwhile, about 80 per second. Good for judging any motion.
 - `scale.py`: takes pictures of a program at 100%, 125%, 150% and 200%.
 

@@ -20,6 +20,7 @@ The app window: header bar, window buttons, tabs with their panes, sidebar frame
 - A tab dragged out of the header bar is handed to the desktop with `Ask.Drag`. From then on the pointer's events are ignored, and only `follow` moves the tab. Where the desktop can't, the window follows the pointer itself, and other windows don't take the tab.
 - The overview flies on one spring. While it does, the real panes are drawn scaled above it under their usual ids, so that they can have the keyboard before they arrive.
 
+- What other programs drop goes to the pane below the pointer, which gets the keyboard (`take_drop`). Anywhere else, and below a menu, a question or the overview, it is ignored.
 - A toast with a button stays until it is answered, and lets the others go first.
 - A program's own message (`OSC 9`, `99`, `777`) leaves the window as `Ask.Notify` only when the user isn't looking at that pane, at most 5 in 10 seconds (`news.blood`).
 - A tab can start with a program instead of a shell (`Program`). With `hold` its pane stays after it ended.

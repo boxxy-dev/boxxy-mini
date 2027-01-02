@@ -1,0 +1,448 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Boxxy Mini <boxxy@localhost>
+Date: Thu, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH] ui.linux: files and text from other programs on Wayland
+
+---
+ pkg/ui/linux/shell_linux.h     |   2 +
+ pkg/ui/linux/wayland_linux.c   | 125 ++++++++++++++++++++++++++++++++-
+ pkg/ui/linux/wayland_stubs.c   |   8 +++
+ pkg/ui/linux_shell_tests.blood | 113 +++++++++++++++++++++++++++++
+ pkg/ui/window/chrome.blood     |  34 +++++++++
+ 5 files changed, 279 insertions(+), 3 deletions(-)
+
+diff --git a/pkg/ui/linux/shell_linux.h b/pkg/ui/linux/shell_linux.h
+index c4fcd2b..c679119 100644
+--- a/pkg/ui/linux/shell_linux.h
++++ b/pkg/ui/linux/shell_linux.h
+@@ -389,6 +389,8 @@ UI_LINUX_INTERNAL uint64_t wayland_chrome_request(LinuxShell *s, uint64_t reques
+ UI_LINUX_INTERNAL uint64_t wayland_chrome_state(const LinuxShell *s);
+ UI_LINUX_INTERNAL uint64_t wayland_activate(LinuxShell *s, const uint8_t *token, uint64_t len);
+ UI_LINUX_INTERNAL uint64_t wayland_drag_state(const LinuxShell *s);
++UI_LINUX_INTERNAL uint64_t wayland_drop_state(const LinuxShell *s);
++UI_LINUX_INTERNAL uint64_t wayland_drop_read(LinuxShell *s, uint8_t *out, uint64_t cap);
+ UI_LINUX_INTERNAL void     wayland_set_title(LinuxShell *s);
+ UI_LINUX_INTERNAL uint64_t wayland_set_cursor(LinuxShell *s, uint32_t kind);
+ UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMetrics *out);
+diff --git a/pkg/ui/linux/wayland_linux.c b/pkg/ui/linux/wayland_linux.c
+index a2828bf..8f43593 100644
+--- a/pkg/ui/linux/wayland_linux.c
++++ b/pkg/ui/linux/wayland_linux.c
+@@ -96,6 +96,14 @@ uint64_t blood_linux_drag_state(uint64_t handle) {
+     BORROW_SHELL(s, handle);
+     return s && !s->dead && s->kind == UI_SURFACE_WAYLAND ? wayland_drag_state(s) : 0;
+ }
++uint64_t blood_linux_drop_state(uint64_t handle) {
++    BORROW_SHELL(s, handle);
++    return s && !s->dead && s->kind == UI_SURFACE_WAYLAND ? wayland_drop_state(s) : 0;
++}
++uint64_t blood_linux_drop_read(uint64_t handle, uint8_t *out, uint64_t cap) {
++    BORROW_SHELL(s, handle);
++    return s && !s->dead && s->kind == UI_SURFACE_WAYLAND ? wayland_drop_read(s, out, cap) : 0;
++}
+ #endif
+ 
+ #define WL_CLIP_MAX                   (4u * 1024u * 1024u)
+@@ -107,6 +115,9 @@ uint64_t blood_linux_drag_state(uint64_t handle) {
+ #define WL_CLIP_PEND_TTL_NS           1000000000uLL
+ #define WL_CLIP_MIME_CAP         128u
+ #define WL_CLIP_PENDING_CAP      8u
++// How long the program that something was dragged from may take to start sending it.
++#define WL_DROP_WAIT_NS          500000000uLL
++#define WL_DROP_LIST             "text/uri-list"
+ 
+ typedef struct WlClipOffer {
+     struct wl_data_offer *offer;
+@@ -115,8 +126,17 @@ typedef struct WlClipOffer {
+     uint64_t              self_token;
+ 
+     bool                  is_drag; // of ui.begin_window_drag
++    bool                  has_list;
+ } WlClipOffer;
+ 
++// Something from another program, over the window or let go there. Without a type it isn't wanted.
++typedef struct WlDrop {
++    struct wl_data_offer *offer; // once let go, until it is read
++    char                  mime[WL_CLIP_MIME_CAP];
++    uint32_t              action;
++    double                x, y;
++} WlDrop;
++
+ typedef struct WlClipState {
+     LinuxShell                    *owner;
+     struct wl_display             *owner_dpy;
+@@ -133,6 +153,11 @@ typedef struct WlClipState {
+     struct wl_data_offer          *dnd_offer;
+     bool                           drag_here;
+     uint32_t                       drag_action;
++    bool                           wants_drops;
++    WlDrop                         hover;
++    WlDrop                         drop;
++    uint8_t                       *drop_text;
++    size_t                         drop_len;
+     WlClipOffer                    pending_offers[WL_CLIP_PENDING_CAP];
+     uint32_t                       last_serial;
+     bool                           has_serial;
+@@ -216,6 +241,7 @@ static void wl_clip_destroy_slot(WlClipState *cs) {
+     if (cs->src_queue) { wl_event_queue_destroy(cs->src_queue); cs->src_queue = NULL; }
+     if (cs->sel_offer) { wl_data_offer_destroy(cs->sel_offer); cs->sel_offer = NULL; }
+     if (cs->dnd_offer) { wl_data_offer_destroy(cs->dnd_offer); cs->dnd_offer = NULL; }
++    if (cs->drop.offer) { wl_data_offer_destroy(cs->drop.offer); cs->drop.offer = NULL; }
+     for (uint32_t i = 0u; i < WL_CLIP_PENDING_CAP; i++) {
+         if (cs->pending_offers[i].offer) {
+             wl_data_offer_destroy(cs->pending_offers[i].offer);
+@@ -230,6 +256,7 @@ static void wl_clip_destroy_slot(WlClipState *cs) {
+     if (cs->mgr) { wl_data_device_manager_destroy(cs->mgr); cs->mgr = NULL; }
+     free(cs->buf);
+     free(cs->pend);
++    free(cs->drop_text);
+     memset(cs, 0, sizeof(*cs));
+ }
+ 
+@@ -432,6 +459,7 @@ static void wl_clip_offer_ev(void *d, struct wl_data_offer *offer, const char *m
+     for (uint32_t i = 0u; i < WL_CLIP_PENDING_CAP; i++) {
+         if (cs->pending_offers[i].offer == offer) {
+             if (g_wl_drag.phase == DRAG_ACTIVE && strcmp(mime, g_wl_drag.mime) == 0) cs->pending_offers[i].is_drag = true;
++            if (strcmp(mime, WL_DROP_LIST) == 0) cs->pending_offers[i].has_list = true;
+             if (tok != 0uLL) cs->pending_offers[i].self_token = tok;
+             else wl_clip_record_mime(
+                 cs->pending_offers[i].mime, WL_CLIP_MIME_CAP, &cs->pending_offers[i].rank, mime
+@@ -500,6 +528,12 @@ static void wl_drag_at(WlClipState *cs, wl_fixed_t x, wl_fixed_t y) {
+     wl_drag_wake(cs->owner);
+ }
+ 
++static void wl_drop_at(WlClipState *cs, wl_fixed_t x, wl_fixed_t y) {
++    double us = (double)ui_scale_of(cs->owner);
++    cs->hover.x = wl_fixed_to_double(x) / us;
++    cs->hover.y = wl_fixed_to_double(y) / us;
++}
++
+ static void wl_clip_dd_enter(void *d, struct wl_data_device *dev, uint32_t ser, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *id) {
+     (void)dev;
+     WlClipState *cs = (WlClipState *)d;
+@@ -508,12 +542,24 @@ static void wl_clip_dd_enter(void *d, struct wl_data_device *dev, uint32_t ser,
+     cs->dnd_offer = id;
+     cs->drag_action = 0u;
+     cs->drag_here = false;
++    memset(&cs->hover, 0, sizeof(cs->hover));
+     if (!id) return;
++    bool has_list = false;
+     for (uint32_t i = 0u; i < WL_CLIP_PENDING_CAP; i++) {
+-        if (cs->pending_offers[i].offer == id) cs->drag_here = cs->pending_offers[i].is_drag && sf == cs->owner->wl_surf;
++        if (cs->pending_offers[i].offer != id) continue;
++        cs->drag_here = cs->pending_offers[i].is_drag && sf == cs->owner->wl_surf;
++        has_list = cs->pending_offers[i].has_list;
++    }
++    (void)wl_clip_take_pending(cs, id, cs->hover.mime, NULL, NULL);
++    if (has_list) memcpy(cs->hover.mime, WL_DROP_LIST, sizeof(WL_DROP_LIST));
++    if (cs->drag_here || !cs->wants_drops || sf != cs->owner->wl_surf) cs->hover.mime[0] = '\0';
++    wl_data_offer_accept(id, ser, cs->drag_here ? g_wl_drag.mime : cs->hover.mime[0] ? cs->hover.mime : NULL);
++    if (cs->hover.mime[0]) {
++        // Only a copy: the other program would delete what it thinks was moved.
++        if (cs->mgr_ver >= WL_DATA_OFFER_SET_ACTIONS_SINCE_VERSION)
++            wl_data_offer_set_actions(id, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
++        wl_drop_at(cs, x, y);
+     }
+-    (void)wl_clip_take_pending(cs, id, NULL, NULL, NULL);
+-    wl_data_offer_accept(id, ser, cs->drag_here ? g_wl_drag.mime : NULL);
+     if (!cs->drag_here) return;
+     wl_data_offer_set_actions(id, WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE, WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE);
+     wl_drag_at(cs, x, y);
+@@ -526,6 +572,7 @@ static void wl_clip_dd_leave(void *d, struct wl_data_device *dev) {
+         wl_data_offer_destroy(cs->dnd_offer);
+         cs->dnd_offer = NULL;
+     }
++    if (cs) cs->hover.mime[0] = '\0';
+     if (!cs || !cs->drag_here) return;
+     cs->drag_here = false;
+     if (g_wl_drag.over != cs->owner) return;
+@@ -537,10 +584,22 @@ static void wl_clip_dd_motion(void *d, struct wl_data_device *dev, uint32_t tm,
+     (void)dev; (void)tm;
+     WlClipState *cs = (WlClipState *)d;
+     if (cs && cs->drag_here) wl_drag_at(cs, x, y);
++    else if (cs && cs->hover.mime[0]) wl_drop_at(cs, x, y);
+ }
+ static void wl_clip_dd_drop(void *d, struct wl_data_device *dev) {
+     (void)dev;
+     WlClipState *cs = (WlClipState *)d;
++    if (cs && cs->hover.mime[0] && cs->dnd_offer) {
++        // Reading it has to wait for the other program, so that is left to wayland_drop_read.
++        if (cs->drop.offer) wl_data_offer_destroy(cs->drop.offer);
++        cs->drop = cs->hover;
++        cs->drop.offer = cs->dnd_offer;
++        cs->drop.action = cs->drag_action;
++        cs->dnd_offer = NULL;
++        cs->hover.mime[0] = '\0';
++        wl_drag_wake(cs->owner);
++        return;
++    }
+     if (!cs || !cs->drag_here || g_wl_drag.phase != DRAG_ACTIVE) return;
+     cs->drag_here = false;
+     g_wl_drag.phase = DRAG_DROPPED;
+@@ -2324,6 +2383,12 @@ UI_LINUX_INTERNAL uint64_t wayland_chrome_request(LinuxShell *s, uint64_t reques
+     if (!s->dead && request == 4u) return hide_pointer(s);
+     if (request == 5u || request == 6u) return set_blur(s, request == 5u);
+     if (request == 7u) return begin_drag(s);
++    if (request == 9u || request == 10u) {
++        WlClipState *cs = wl_clip_find(s);
++        if (!cs || !cs->mgr) return 0;
++        cs->wants_drops = request == 9u;
++        return 1;
++    }
+     if (request == 8u) return s->dead ? 0u : frame_waits(s);
+     if (s->dead || !s->xdg_top || !s->own_titlebar) return 0;
+     switch (request) {
+@@ -2364,6 +2429,60 @@ UI_LINUX_INTERNAL uint64_t wayland_drag_state(const LinuxShell *s) {
+     return g_wl_drag.phase | 8u | x << 8 | y << 36;
+ }
+ 
++// Whether the drop that was read last is a list of addresses, and where it was let go in 1/16 points: see
++// ui.take_drop.
++UI_LINUX_INTERNAL uint64_t wayland_drop_state(const LinuxShell *s) {
++    const WlClipState *cs = wl_clip_find(s);
++    if (!cs) return 0uLL;
++    uint64_t x = (uint64_t)llround(fmax(cs->drop.x, 0.0) * 16.0) & 0xfffffffuLL;
++    uint64_t y = (uint64_t)llround(fmax(cs->drop.y, 0.0) * 16.0) & 0xfffffffuLL;
++    return (strcmp(cs->drop.mime, WL_DROP_LIST) == 0 ? 1u : 0u) | x << 8 | y << 36;
++}
++
++// Gets what was let go over the window from the program that it comes from.
++static void wl_drop_receive(LinuxShell *s, WlClipState *cs) {
++    struct wl_data_offer *offer = cs->drop.offer;
++    cs->drop.offer = NULL;
++    free(cs->drop_text);
++    cs->drop_text = NULL;
++    cs->drop_len = 0u;
++    int fds[2];
++    if (pipe(fds) == 0) {
++        int fl = fcntl(fds[0], F_GETFL, 0);
++        if (fl >= 0) (void)fcntl(fds[0], F_SETFL, fl | O_NONBLOCK);
++        (void)fcntl(fds[0], F_SETFD, FD_CLOEXEC);
++        (void)fcntl(fds[1], F_SETFD, FD_CLOEXEC);
++        wl_data_offer_receive(offer, cs->drop.mime, fds[1]);
++        close(fds[1]);
++        if (wl_clip_flush_receive(s, fds[0])) {
++            short revents = 0;
++            if (wl_clip_poll_fd(fds[0], POLLIN, wl_clip_add_ns(mono_ns(), WL_DROP_WAIT_NS), &revents) > 0)
++                cs->drop_text = wl_clip_read_fd(fds[0], &cs->drop_len);
++            close(fds[0]);
++        }
++    }
++    // Some programs end text with a zero.
++    while (cs->drop_len > 0u && cs->drop_text[cs->drop_len - 1u] == 0u) cs->drop_len--;
++    // Without an action, finishing is a protocol error. Without finishing, the drag counts as given up.
++    if (cs->drop_len > 0u && cs->drop.action) wl_data_offer_finish(offer);
++    wl_data_offer_destroy(offer);
++    if (!s->dead && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) shell_die(s);
++}
++
++// Returns the length of what was dropped. With room for all of it, copies and forgets it.
++UI_LINUX_INTERNAL uint64_t wayland_drop_read(LinuxShell *s, uint8_t *out, uint64_t cap) {
++    WlClipState *cs = wl_clip_find(s);
++    if (!cs) return 0uLL;
++    if (cs->drop.offer) wl_drop_receive(s, cs);
++    uint64_t len = (uint64_t)cs->drop_len;
++    if (!out || cap == 0uLL || cap < len) return len;
++    if (len > 0uLL) memcpy(out, cs->drop_text, cs->drop_len);
++    free(cs->drop_text);
++    cs->drop_text = NULL;
++    cs->drop_len = 0u;
++    return len;
++}
++
+ // Bits match ui.ChromeState.
+ UI_LINUX_INTERNAL uint64_t wayland_chrome_state(const LinuxShell *s) {
+     return (s->own_titlebar && s->xdg_top ? 1u : 0u) | (s->acked_max ? 2u : 0u) |
+diff --git a/pkg/ui/linux/wayland_stubs.c b/pkg/ui/linux/wayland_stubs.c
+index 9c5cf4b..ad35a78 100644
+--- a/pkg/ui/linux/wayland_stubs.c
++++ b/pkg/ui/linux/wayland_stubs.c
+@@ -33,4 +33,12 @@ uint64_t blood_linux_drag_state(uint64_t handle) {
+     (void)handle;
+     return 0;
+ }
++uint64_t blood_linux_drop_state(uint64_t handle) {
++    (void)handle;
++    return 0;
++}
++uint64_t blood_linux_drop_read(uint64_t handle, uint8_t *out, uint64_t cap) {
++    (void)handle; (void)out; (void)cap;
++    return 0;
++}
+ #endif
+diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
+index 4ddf16d..98fa956 100644
+--- a/pkg/ui/linux_shell_tests.blood
++++ b/pkg/ui/linux_shell_tests.blood
+@@ -8299,6 +8299,119 @@ int main(void) {
+     }
+ }
+ 
++test "files and text that other programs drop on a Wayland window arrive as copies" {
++    if std.os.target_os() != 0 { return }
++    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
++        // No compositor answers: every event is made here.
++        let probe = r##"#include "pkg/ui/linux/shell_linux.c"
++#include <assert.h>
++#include <sys/socket.h>
++
++void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
++
++static LinuxShell a = { .kind = UI_SURFACE_WAYLAND, .w_pt = 600u, .h_pt = 400u, .ui_scale = 2.0f, .mu = PTHREAD_MUTEX_INITIALIZER, .wake_fds = { -1, -1 } };
++static int peer;
++static void open_shell(LinuxShell *s) {
++    int sv[2];
++    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
++    peer = sv[1];
++    ui_shell_core_init(&s->core, true);
++    s->wl_dpy = wl_display_connect_to_fd(sv[0]);
++    s->wl_reg = wl_display_get_registry(s->wl_dpy);
++    s->wl_comp = wl_registry_bind(s->wl_reg, 1, &wl_compositor_interface, 4);
++    s->wl_seat = wl_registry_bind(s->wl_reg, 3, &wl_seat_interface, 5);
++    s->wl_ptr = wl_seat_get_pointer(s->wl_seat);
++    s->wl_surf = wl_compositor_create_surface(s->wl_comp);
++    WlClipState *cs = wl_clip_acquire(s);
++    cs->mgr = wl_registry_bind(s->wl_reg, 4, &wl_data_device_manager_interface, 3);
++    cs->mgr_ver = 3u;
++    wl_clip_ensure_device(s);
++}
++static uint64_t at(uint64_t list, uint64_t x, uint64_t y) { return list | (x * 16u) << 8 | (y * 16u) << 36; }
++static struct wl_data_offer *enter(WlClipState *cs, const char *mime, const char *other) {
++    struct wl_data_offer *id = (struct wl_data_offer *)wl_proxy_create((struct wl_proxy *)cs->dev, &wl_data_offer_interface);
++    wl_clip_dd_offer(cs, cs->dev, id);
++    wl_clip_offer_ev(cs, id, mime);
++    wl_clip_offer_ev(cs, id, other);
++    wl_clip_dd_enter(cs, cs->dev, 9u, a.wl_surf, wl_fixed_from_int(10), wl_fixed_from_int(10), id);
++    return id;
++}
++static void let_go(WlClipState *cs, struct wl_data_offer *id) {
++    wl_clip_offer_action(cs, id, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
++    wl_clip_dd_motion(cs, cs->dev, 0u, wl_fixed_from_int(120), wl_fixed_from_int(60));
++    a.head = a.tail;
++    wl_clip_dd_drop(cs, cs->dev);
++    // Compositors also say that it left.
++    wl_clip_dd_leave(cs, cs->dev);
++}
++// The other program: waits for the file to write into, and writes.
++static void *send_text(void *text) {
++    for (;;) {
++        char data[4096], room[CMSG_SPACE(sizeof(int) * 4)];
++        struct iovec io = { data, sizeof(data) };
++        struct msghdr m = { .msg_iov = &io, .msg_iovlen = 1, .msg_control = room, .msg_controllen = sizeof(room) };
++        if (recvmsg(peer, &m, 0) <= 0) return NULL;
++        struct cmsghdr *c = CMSG_FIRSTHDR(&m);
++        if (!c || c->cmsg_type != SCM_RIGHTS) continue;
++        int fd;
++        memcpy(&fd, CMSG_DATA(c), sizeof(fd));
++        nanosleep(&(struct timespec) { .tv_nsec = 150000000 }, NULL);
++        assert(write(fd, text, strlen(text) + 1u) > 0);
++        close(fd);
++        return NULL;
++    }
++}
++static void expect(const char *text, uint64_t state) {
++    pthread_t t;
++    uint8_t out[256] = { 0 };
++    assert(a.head != a.tail);
++    assert(pthread_create(&t, NULL, send_text, (void *)text) == 0);
++    uint64_t n = wayland_drop_read(&a, NULL, 0u);
++    pthread_join(t, NULL);
++    assert(n == strlen(text) && wayland_drop_read(&a, out, n) == n && memcmp(out, text, n) == 0);
++    assert(wayland_drop_state(&a) == state && wayland_drop_read(&a, NULL, 0u) == 0u);
++}
++
++int main(void) {
++    open_shell(&a);
++    WlClipState *cs = wl_clip_find(&a);
++
++    // A window that didn't ask for them refuses drops.
++    let_go(cs, enter(cs, "text/uri-list", "text/plain"));
++    assert(a.head == a.tail && !cs->drop.offer && wayland_drop_read(&a, NULL, 0u) == 0u);
++
++    // Files are wanted before text. It takes a while until they come.
++    assert(wayland_chrome_request(&a, 9u) == 1u);
++    let_go(cs, enter(cs, "text/uri-list", "text/plain;charset=utf-8"));
++    expect("file:///tmp/a%20b\r\n", at(1u, 60u, 30u));
++    let_go(cs, enter(cs, "text/html", "text/plain"));
++    expect("some text", at(0u, 60u, 30u));
++
++    // Nothing else is taken, nor what left again.
++    let_go(cs, enter(cs, "image/png", "text/html"));
++    assert(a.head == a.tail && !cs->drop.offer);
++    enter(cs, "text/uri-list", "text/plain");
++    wl_clip_dd_leave(cs, cs->dev);
++    wl_clip_dd_drop(cs, cs->dev);
++    assert(!cs->drop.offer && !cs->dnd_offer);
++
++    // A program that never answers doesn't stop the window for long.
++    let_go(cs, enter(cs, "text/uri-list", "text/plain"));
++    uint64_t start = mono_ns();
++    assert(wayland_drop_read(&a, NULL, 0u) == 0u && mono_ns() - start < 2u * WL_DROP_WAIT_NS);
++
++    // A window can close before the drop was read.
++    let_go(cs, enter(cs, "text/uri-list", "text/plain"));
++    assert(cs->drop.offer);
++    wl_clip_release(&a);
++    assert(!cs->drop.offer);
++    return 0;
++}
++"##
++        assert run_wayland_probe(probe)?
++    }
++}
++
+ test "a Wayland window with its own title bar moves, resizes, minimizes and maximizes, and blurs inside its corners" {
+     if std.os.target_os() != 0 { return }
+     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+diff --git a/pkg/ui/window/chrome.blood b/pkg/ui/window/chrome.blood
+index b1ab6d3..170774f 100644
+--- a/pkg/ui/window/chrome.blood
++++ b/pkg/ui/window/chrome.blood
+@@ -36,6 +36,8 @@ pub extern service ChromeHost {
+     priv fn state(handle: u64) -> u64 = "blood_linux_chrome_state"
+     priv fn activate(handle: u64, token: [u8]) -> u64 = "blood_linux_activate"
+     priv fn drag(handle: u64) -> u64 = "blood_linux_drag_state"
++    priv fn drop_state(handle: u64) -> u64 = "blood_linux_drop_state"
++    priv fn drop_read(handle: u64, mut out: [u8]) -> u64 = "blood_linux_drop_read"
+     priv fn stage_app_id(id: [u8]) = "blood_linux_stage_app_id"
+     priv fn stage_snapshot(path: [u8], frames: u64) = "blood_linux_stage_snapshot"
+     priv fn blend_srgb(on: u64) = "blood_linux_blend_srgb"
+@@ -148,6 +150,38 @@ pub fn window_drag(handle: u64) -> ui.WindowDrag needs { ui.ChromeHost } {
+     ui.WindowDrag { phase, at }
+ }
+ 
++/// What another program let go over a window.
++@derive(Eq, Show)
++pub struct Drop {
++    /// Files and links as they come: one address per line, such as `file:///tmp/My%20File.txt`, and
++    /// comments that start with `#`. Otherwise plain text.
++    pub text: str
++    pub is_list: bool = false
++    /// Where in the window, in points.
++    pub x: f32 = 0.0
++    pub y: f32 = 0.0
++}
++
++/// Lets other programs drop files, links and text on the window, or refuses them again, as every
++/// window does at first. What is dropped is always a copy. Ask `take_drop` after each turn of the
++/// loop. False where the system can't: on X11 and outside Linux.
++pub fn accept_drops(handle: u64, on: bool) -> bool needs { ui.ChromeHost } {
++    handle != 0 && ui.ChromeHost.request(handle, if on { 9 } else { 10 }) == 1
++}
++
++/// What was dropped on the window since the last call. A drop wakes the loop. The other program sends
++/// it only now, and gets up to a second for that.
++pub fn take_drop(handle: u64) -> Option<ui.Drop> needs { ui.ChromeHost } {
++    if handle == 0 { return .None }
++    let none: Vec<u8> = []
++    let size = ui.ChromeHost.drop_read(handle, mut none)
++    if size == 0 { return .None }
++    let bytes: Vec<u8> = Vec.filled(size, 0)
++    if ui.ChromeHost.drop_read(handle, mut bytes) != size { return .None }
++    let bits = ui.ChromeHost.drop_state(handle)
++    .Some(ui.Drop { text: std.text.from_utf8_lossy(bytes), is_list: (bits & 1) != 0, x: ((bits >> 8) & 0xfffffff).to_f32() / 16.0, y: (bits >> 36).to_f32() / 16.0 })
++}
++
+ /// Asks to minimize the window; the compositor may ignore it.
+ pub fn minimize_window(handle: u64) -> bool needs { ui.ChromeHost } {
+     handle != 0 && ui.ChromeHost.request(handle, 2) == 1

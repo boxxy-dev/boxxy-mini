@@ -14,6 +14,9 @@ test "dropped files become paths, and text stays text" {
     assert dropped_text(list) == "/tmp/project/image.png '/tmp/My Docs/-flag.md'"
     assert dropped_text("https://example.com/docs?a=1&b=2") == "https://example.com/docs?a=1&b=2"
     assert dropped_text("echo hello") == "echo hello"
+    assert dropped_text(list, true) == dropped_text(list)
+    assert dropped_text("https://example.com/docs\r\nfile:///tmp/a%20b\r\n", true) == "https://example.com/docs '/tmp/a b'"
+    assert dropped_text("# nothing\r\n", true) == ""
 }
 
 test "marked text in an editor leaves out line numbers and the rest of the screen" {

@@ -29,10 +29,12 @@ pub fn path_of(address: str) -> Option<str> {
     .Some(out)
 }
 
-/// Dropped text as it goes into the terminal. A list of files becomes their paths.
-pub fn dropped_text(text: str) -> str {
+/// Dropped text as it goes into the terminal. A list of files becomes their paths. With `is_list`, all of
+/// it are addresses, and no line break is left that would run them as a command.
+pub fn dropped_text(text: str, is_list: bool = false) -> str {
     let lines = [l.trim().clone() for l in std.text.lines(text)]
     lines.retain(|l| !l.is_empty() && !l.starts_with("#"))
+    if is_list { return std.text.join([if path_of(l) is .Some(p) { quote_path(p) } else { l.clone() } for l in lines], " ") }
     if lines.is_empty() { return text.clone() }
     for l in lines { if !l.starts_with("file://") { return text.clone() } }
     dropped_files([path_of(l) ?? l.clone() for l in lines])

@@ -18,6 +18,7 @@ Changes we need in Blood until upstream has them. Blood takes issues, but no out
 | `blood/0012-hold-frames.patch` | Lets the loop go on while the desktop shows the last frame, instead of stopping it (`ui.frame_waits`, `Runner.hold`). Wayland only | None found |
 | `blood/0013-fast-unicode.patch` | Faster ways in `vt` for arrows over letters, flags, hearts, Hebrew and Arabic, with the same result as the slow ones | None found |
 | `blood/0014-own-pointer.patch` | The app chooses the shape of the pointer over a window (`Runner.set_cursor`). Since `0.0.29` or `0.0.30`, Blood sets it before each turn of the loop, from what buttons and fields ask for | Not checked |
+| `blood/0015-drops.patch` | Files, links and text that other programs drop on a window (`ui.accept_drops`, `ui.take_drop`), always as a copy. Wayland only | [#166](https://github.com/anomalyco/blood/issues/166), with patches of others in the comments |
 
 `tools/setup.sh` applies them all, then adds the headers of `wgpu-native`, which a package used by another project has to bring along.
 

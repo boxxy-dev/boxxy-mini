@@ -252,7 +252,7 @@ pub fn Pane.paste(mut p: Pane, text: str) {
 }
 
 /// Pastes what was dropped on the pane: files as quoted paths, and text as it is.
-pub fn Pane.drop_text(mut p: Pane, text: str) { p.paste(dropped_text(text)) }
+pub fn Pane.drop_text(mut p: Pane, text: str, is_list: bool = false) { p.paste(dropped_text(text, is_list)) }
 
 /// Pastes the clipboard, at the next `work`.
 pub fn Pane.paste_clipboard(mut p: Pane) { p.tasks.push(.Paste) }
