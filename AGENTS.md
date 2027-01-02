@@ -2,7 +2,7 @@
 
 A fast, GPU-drawn Linux terminal written in [Blood](https://github.com/anomalyco/blood). It has the terminal features and the look of Boxxy, without the AI. The full Boxxy will later use Mini's packages and add the AI on top.
 
-**Read the `AGENTS.md` of every folder you change.** The maintainer also keeps a plan in `DEV/MASTER_PLAN.md`, with the scope, decisions, steps and findings. It is not in the repository. If you have it, read it first.
+**Read the `AGENTS.md` of every folder you change.** The maintainer also keeps a plan in `DEV/MASTER_PLAN.md`, with the scope, decisions, steps and findings. It is not in the repository. If you have it, read its status (section 1) and the step you work on, and search the rest. It is too long to read whole.
 
 **State:** everything below is built, with a few gaps that the **State** lines name.
 
@@ -30,13 +30,20 @@ A fast, GPU-drawn Linux terminal written in [Blood](https://github.com/anomalyco
 - `./dev package PREFIX`: builds for a package of a system, without self-update. `nix/package.nix` uses it.
 - `./dev snap SCENE`: draws a screen into `build/SCENE.png` without opening a window.
 
+## Working fast
+- **Small loop:** `./dev blood check` and `./dev test pkg/NAME` take about a second. `./dev verify` takes about a minute, so run it once at the end, and not for changes of documents only.
+- **Pictures:** look only at the scenes you changed, with `./dev snap`. Put several into one picture before you look at it. After a change of the header or sidebar, compare the numbers first and look at a few.
+- **Little output:** search before reading, read parts of long files, and cut long output with `tail`. Send independent commands together.
+- **Repeat nothing:** if something takes more than two manual steps and will come again, make it a script in `tools/`.
+- **Real windows:** scenes stand still. For the pointer, the keyboard, sliding and resizing, use one script of `tools/headless-gnome`, not all.
+- **Upgrading Blood** has its own steps in `patches/AGENTS.md`. Start with `./dev upgrade VERSION`, never by hand.
+
 ## Writing Blood
 Blood's own guide for agents comes with the pinned version, in `.deps/blood/share/skill/`. If it is missing, run `./dev setup`. Don't use the one on GitHub, it may describe another version.
 - Read `SKILL.md` before you write or change `.blood` files. When stuck, see `errors.md`, `language.md` and `traps.md` in its `references/`.
 - Look up signatures in `std.sig` and `pkg.sig` instead of guessing. Search them, never read them whole.
 - `pkg.sig` doesn't know our patches. For those, look in `patches/blood` or `.deps/blood-src/pkg`.
 - Run Blood through `./dev`, for example `./dev blood guide ui`, and skip the skill's install steps.
-- While working, run only the tests you need, for example `./dev test pkg/core`. Run `./dev verify` once at the end.
 
 ## Traps
 - A module gets its `package.blood` together with its first code. Blood refuses a package without any.

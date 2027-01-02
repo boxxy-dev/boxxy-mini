@@ -3,6 +3,7 @@
 Programs for developing Mini. None of them ship with it.
 
 - `setup.sh`: downloads the pinned Blood and `wgpu-native` into `.deps/` and applies `patches/blood`. `./dev` runs it.
+- `upgrade.sh`: moves the patches and pins to another version of Blood. `./dev upgrade`, see `patches/AGENTS.md`.
 - `release/`: builds the archive for users, and installs it. `./dev release`, `./dev install` and `./dev package`.
 - `systems/`: clean Linux systems to build and try releases in.
 - `compare/`: compares two pictures. `./dev compare --help`.
@@ -12,6 +13,6 @@ Programs for developing Mini. None of them ship with it.
 - `icons/`: writes `pkg/icons/generated/` from Boxxy's `resources/icons`, in the same way: `./dev blood run tools/icons -- ICONS pkg/icons/generated`.
 
 ## Rules
-- New tools are written in Blood. `setup.sh` is Bash because it runs before Blood is there, and `release/` and `systems/` because they only call other programs. `headless-gnome` uses Bash and Python because it drives GNOME over D-Bus.
+- New tools are written in Blood. `setup.sh` and `upgrade.sh` are Bash because they run before Blood is there, and `release/` and `systems/` because they only call other programs. `headless-gnome` uses Bash and Python because it drives GNOME over D-Bus.
 - Generators give the same output for the same input.
 - No local paths in scripts.

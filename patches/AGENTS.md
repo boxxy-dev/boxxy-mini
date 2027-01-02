@@ -22,11 +22,17 @@ Changes we need in Blood until upstream has them. Blood takes issues, but no out
 `tools/setup.sh` applies them all, then adds the headers of `wgpu-native`, which a package used by another project has to bring along.
 
 ## Upgrading Blood
-1. Change the version, commit and checksum in `tools/setup.sh`, and `toolchain` in `workspace.blood`.
-2. Rebase the patches on the new tag, then run Blood's `ui` tests and `blood check pkg/ui`, with and without them. Watch for tests that both sides added in the same place, and look at the demos in `tools/headless-gnome`.
-3. Run `./dev blood pkg update`, then `./dev blood rewrite --to NEW --from OLD`, one version at a time. Read the silent changes in each `UPGRADE.md`.
-4. Set the new hash of `bloodSource` in `nix/package.nix`.
-5. Run `./dev verify` and check whether Blood now has what our patches add.
+Do it in a session of its own, with nothing else to commit. Stop after each step that fails.
+
+1. **Before:** run `./dev verify`, so that `build/scenes` has the screens of the old version.
+2. **Move the patches:** `./dev upgrade VERSION`. It rebases them, sets the version, checksums, the hash for Nix and `package.lock`, and shows what `check` and `rewrite` find. At a conflict it names the folder and files. Resolve them, continue the rebase, and run it again.
+   - Read only the parts in conflict. Keep Blood's new code and add ours to it. If Blood now does what a patch adds, drop the patch.
+   - Change a patch in that folder too: commit there as `fixup!`, and squash it with `git rebase --autosquash`.
+3. **Notes:** the script downloads those of every version on the way, also skipped ones, and names them. Search them for what we use, never read a long one whole: `ui`, `ui.app`, `ui.terminal`, `vt`, `pty`, `std.sys`. Look for **silent** changes of defaults, sizes and limits. They compile, and were the worst in every upgrade so far: wheel steps, pictures from files, the shape of the pointer.
+4. **Mini:** fix what `check` names, then `./dev verify`. Its screens have to be the same as in `~/.cache/boxxy-mini-dev/upgrade/before`. Compare the files with `cmp`, and look only at those that differ.
+5. **Real window:** run `pointer.py`, `titlebar.py` with `MON=1920x1080`, `scale.py` and `splits.py` of `tools/headless-gnome`. Ask the user to try blur and the mouse wheel.
+6. **Blood's own tests:** only for patches that had conflicts, and once. Run `blood test pkg/ui` with the patches, and compare the names of the failing tests with those under Rules. Run it without the patches only for names that are new.
+7. Update this file and the plan.
 
 ## Rules
 - Each patch applies with `git am` to the pinned Blood version (`v0.0.30`), in order of its number.

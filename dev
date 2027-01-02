@@ -19,6 +19,7 @@ usage: ./dev COMMAND
   snap SCENE [OUT]  draw a scene into a PNG without opening a window
   compare A B       compare two PNGs (--help for the options)
   blood ARGS        run the pinned Blood
+  upgrade VERSION   move the patches and pins to another Blood, see patches/AGENTS.md
 END
 }
 
@@ -34,6 +35,7 @@ command=${1:-help}
 case $command in
     help | -h | --help) usage; exit ;;
 esac
+[ "$command" != upgrade ] || exec tools/upgrade.sh "$@"
 tools/setup.sh
 case $command in
     setup) ;;
@@ -56,7 +58,8 @@ case $command in
     blood) blood "$@" ;;
     verify)
         blood check
-        blood lint
+        # Advice fails nothing. `./dev blood lint` shows it.
+        lint=$(blood lint 2>&1) || { grep -v ': advice lint\[' <<<"$lint" >&2; exit 1; }
         build bx.rules rules
         build/rules .
         blood test
